@@ -126,7 +126,7 @@ MESSAGE_START = sse(
             "type": "message",
             "role": "assistant",
             "content": [],
-            "model": "claude-opus-5-5",
+            "model": "claude-opus-5-6",
             "stop_reason": None,
             "stop_sequence": None,
             "usage": {

@@ -18,7 +18,7 @@ from ppi._types import (
 type Listener = Callable[[AgentEvent], None]
 
 
-async def create_agent_session(*, model: str = "claude-opus-5-5") -> "AgentSession":
+async def create_agent_session(*, model: str = "claude-opus-5-6") -> "AgentSession":
     """Create a session that is kept in memory only.
 
     Nothing is discovered, trusted or written to disk unless you ask for it.

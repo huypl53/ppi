@@ -96,7 +96,7 @@ async def test_answer_is_a_complete_pi_message(server: FakeServer) -> None:
         "content": [{"type": "text", "text": "Hello"}],
         "api": "anthropic-messages",
         "provider": "anthropic",
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "responseId": "msg_1",
         "usage": {
             "input": 25,
@@ -327,7 +327,7 @@ async def test_nothing_is_discovered_written_or_installed(
     assert all(during)
     assert files_under(tmp_path) == planted
     assert server.requests[0].body == {
-        "model": "claude-opus-5-5",
+        "model": "claude-opus-5-6",
         "max_tokens": 32000,
         "stream": True,
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
