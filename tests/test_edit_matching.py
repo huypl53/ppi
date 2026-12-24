@@ -7,7 +7,7 @@ from ppi._changes import apply_edits
 
 def edit(content: str, *edits: tuple[str, str]) -> str:
     pairs = [{"oldText": old, "newText": new} for old, new in edits]
-    return apply_edits(content, pairs, "a.txt")
+    return apply_edits(content, pairs, "a.txt")[0]
 
 
 def test_edits_are_matched_against_the_original_in_any_order() -> None:
