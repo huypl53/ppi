@@ -8,6 +8,7 @@ from ppi._extensions import (
     Extension,
     ExtensionAPI,
     FlagInfo,
+    ToolInfo,
 )
 from ppi._guidance import Resource, ResourceKind
 from ppi._models import Model, ModelCost, load_settings
@@ -163,6 +164,7 @@ __all__ = [
     "ToolExecutionEnd",
     "ToolExecutionStart",
     "ToolExecutionUpdate",
+    "ToolInfo",
     "ToolResult",
     "ToolResultEvent",
     "ToolResultMessage",
