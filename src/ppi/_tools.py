@@ -7,9 +7,10 @@ import os
 import shlex
 import shutil
 import signal
+import subprocess
 import tempfile
+import threading
 import time
-from asyncio.subprocess import DEVNULL, STDOUT, Process
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
@@ -242,6 +243,7 @@ async def _bash(
     loop = asyncio.get_running_loop()
     output = _Output()
     ended = asyncio.Event()
+    exited = asyncio.Event()
     # Our own pipe, because on some Python versions a process with asyncio's pipes does
     # not count as finished while a background process still holds them.
     read_end, write_end = os.pipe()
@@ -253,25 +255,43 @@ async def _bash(
             loop.remove_reader(read_end)
             ended.set()
 
-    async def finish(process: Process) -> None:
-        await process.wait()
+    def reap() -> None:
+        process.wait()
+        # The event loop is gone if it did not wait for us.
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(exited.set)
+
+    async def finish() -> None:
+        await exited.wait()
         size = -1
         while not ended.is_set() and size != output.size:
             size = output.size
             await _wait(ended)
 
+    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
+    try:
+        # Not asyncio's way to start it, which loses the process if it is cancelled.
+        process = subprocess.Popen(  # noqa: ASYNC220
+            [shell, "-c", command],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=write_end,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except BaseException:
+        os.close(read_end)
+        raise
+    finally:
+        os.close(write_end)
+    threading.Thread(target=reap, daemon=True).start()
     loop.add_reader(read_end, receive)
-    starting = asyncio.create_task(_start_shell(command, cwd, write_end))
-    aborting = asyncio.create_task(signal.wait())
-    tasks: list[asyncio.Task[None]] = [aborting]
+    finishing = asyncio.create_task(finish())
+    tasks = [finishing, asyncio.create_task(signal.wait())]
     finished = False
     aborted = False
     try:
         try:
-            # Shielded, so that a shell that has just started cannot be lost.
-            process = await asyncio.shield(starting)
-            finishing = asyncio.create_task(finish(process))
-            tasks.append(finishing)
             await asyncio.wait(
                 tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
             )
@@ -283,12 +303,11 @@ async def _bash(
         finally:
             for task in tasks:
                 task.cancel()
-            process = await starting
             status = process.returncode
             # As in pi, a command that ends by itself leaves its background processes
             # running, for later commands to use.
             alive = not finished and _kill_group(process.pid)
-            await process.wait()
+            await exited.wait()
             # Again, because macOS misses a process that is just being forked. Bounded,
             # because nothing can end a process that hangs in the kernel.
             for _ in range(100):
@@ -325,21 +344,6 @@ async def _bash(
         code = status if status > 0 else 128 - status
         raise ToolError(f"{text}\n\nCommand exited with code {code}")
     return text
-
-
-async def _start_shell(command: str, cwd: str, output: int) -> Process:
-    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
-    try:
-        return await asyncio.create_subprocess_exec(
-            *(shell, "-c", command),
-            cwd=cwd,
-            stdin=DEVNULL,
-            stdout=output,
-            stderr=STDOUT,
-            start_new_session=True,
-        )
-    finally:
-        os.close(output)
 
 
 async def _wait(event: asyncio.Event) -> None:

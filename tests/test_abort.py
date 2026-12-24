@@ -2,12 +2,13 @@ import asyncio
 import io
 import os
 import re
+import select
 import signal
 import subprocess
 import threading
 import time
 from collections.abc import Generator, Iterator
-from contextlib import contextmanager
+from contextlib import contextmanager, suppress
 from pathlib import Path
 from typing import Any
 
@@ -316,6 +317,24 @@ async def test_tool_that_does_not_return_is_given_up(
     ]
 
 
+async def test_cancelling_all_the_time_does_not_extend_the_wait(
+    server: FakeServer, drive: HungDrive
+) -> None:
+    server.reply(*anthropic_tools(("read", {"path": "stuck"})))
+    async with await create_agent_session() as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.to_thread(drive.reached.wait, 5)
+        began = time.monotonic()
+        while not prompt.done() and time.monotonic() - began < 5:
+            prompt.cancel()
+            await asyncio.wait([prompt], timeout=0.02)
+        drive.answer.set()
+        assert time.monotonic() - began < 1
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+        assert [text(result) for result in results(session)] == ["Operation aborted"]
+
+
 @pytest.mark.parametrize("failing", ["tool_execution_end", "message_start"])
 async def test_failing_subscriber_does_not_lose_results(
     server: FakeServer, failing: str
@@ -377,6 +396,81 @@ def test_end_of_the_event_loop_leaves_the_same_session(
     assert messages[-1]["stopReason"] == "aborted"
 
 
+def test_end_of_the_event_loop_leaves_tools_the_whole_time(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    # In a process group of its own, the background process is not killed, and holds the
+    # output. So the tool needs longer to return than after a second interrupt.
+    command = "set -m; sleep 100 & echo $! > pid; echo half; mkdir up; wait"
+    server.reply(*anthropic_tools(("bash", {"command": command})))
+    sessions: list[AgentSession] = []
+
+    async def ask() -> None:
+        async with await create_agent_session() as session:
+            sessions.append(session)
+            await session.prompt("Go")
+
+    async def main() -> asyncio.Task[None]:
+        prompt = asyncio.create_task(ask())
+        while not (tmp_path / "project" / "up").exists():  # noqa: ASYNC110, ASYNC240
+            await asyncio.sleep(0.01)
+        return prompt
+
+    try:
+        assert asyncio.run(main()).cancelled()
+    finally:
+        os.kill(int((tmp_path / "project" / "pid").read_text("utf-8")), signal.SIGKILL)
+    (result,) = results(sessions[0])
+    assert text(result) == "half\n\n\nCommand aborted"
+
+
+@pytest.mark.parametrize("steps", range(4))
+def test_end_of_the_event_loop_leaves_no_process_that_just_started(
+    server: FakeServer, tmp_path: Path, steps: int
+) -> None:
+    server.reply(*anthropic_tools(*[("bash", {"command": f"{LINGER}wait"})] * 3))
+    # Every process of the commands inherits it, so its end proves that all are gone.
+    read_end, write_end = os.pipe()
+    os.set_inheritable(write_end, True)
+    groups: list[int] = []
+    popen = subprocess.Popen
+
+    class Inheriting(popen[bytes]):
+        def __init__(self, command: list[str], **options: Any) -> None:
+            super().__init__(command, **options, pass_fds=[write_end])
+            groups.append(self.pid)
+
+    async def ask() -> None:
+        async with await create_agent_session() as session:
+            session.subscribe(listener)
+            await session.prompt("Go")
+
+    begun = asyncio.Event()
+
+    def listener(event: AgentEvent) -> None:
+        if event["type"] == "tool_execution_start" and event["toolCallId"] == "toolu_2":
+            begun.set()
+
+    async def main() -> asyncio.Task[None]:
+        prompt = asyncio.create_task(ask())
+        await begun.wait()
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        return prompt
+
+    try:
+        with pytest.MonkeyPatch.context() as patch:
+            patch.setattr(subprocess, "Popen", Inheriting)
+            assert asyncio.run(main()).cancelled()
+        os.close(write_end)
+        assert select.select([read_end], [], [], 3)[0], "a process is still running"
+    finally:
+        for group in groups:
+            with suppress(ProcessLookupError, PermissionError):
+                os.killpg(group, signal.SIGKILL)
+        os.close(read_end)
+
+
 @contextmanager
 def started(*command: str | Path) -> Generator[subprocess.Popen[bytes]]:
     # Tests started in the background ignore SIGINT, and the command would inherit that.
@@ -420,7 +514,7 @@ def test_signal_during_an_answer_records_it(
 
 
 STUCK = """
-import sys, threading
+import signal, sys, threading
 from pathlib import Path
 from ppi.cli import main
 
@@ -428,11 +522,15 @@ opens = Path.open
 
 def stuck(path, *args, **options):
     if path.name == "stuck":
+        # The system may hand a signal to any thread. Here it is always this one, so the
+        # main thread is not interrupted while it waits.
+        signal.pthread_sigmask(signal.SIG_UNBLOCK, [signal.SIGTERM])
         print("stuck", flush=True)
         threading.Event().wait()
     return opens(path, *args, **options)
 
 Path.open = stuck
+signal.pthread_sigmask(signal.SIG_BLOCK, [signal.SIGTERM])
 sys.argv = ["ppi", "-p", "Go"]
 sys.exit(main())
 """
@@ -457,7 +555,6 @@ def test_command_ends_although_a_tool_does_not(
         patient.send_signal(signal.SIGTERM)
         began = time.monotonic()
         impatient.send_signal(signal.SIGINT)
-        # Two signals that arrive together count as one.
         time.sleep(0.05)
         impatient.send_signal(signal.SIGINT)
         assert impatient.communicate(timeout=10) == (b"", b"")
@@ -472,6 +569,37 @@ def test_command_ends_although_a_tool_does_not(
         assert answer["stopReason"] == "aborted"
 
 
+@pytest.mark.parametrize("how", ["together", "held"])
+def test_many_signals_do_not_lose_results(
+    server: FakeServer, tmp_path: Path, how: str
+) -> None:
+    (tmp_path / "project" / "stuck").touch()
+    server.reply(*anthropic_tools(("read", {}), ("read", {"path": "stuck"})))
+    with started(PPI.with_name("python"), "-c", STUCK) as process:
+        assert process.stdout
+        assert process.stdout.readline() == b"stuck\n"
+        began = time.monotonic()
+        if how == "together":
+            # So that the event loop finds both when it goes on.
+            process.send_signal(signal.SIGSTOP)
+            process.send_signal(signal.SIGHUP)
+            process.send_signal(signal.SIGINT)
+            process.send_signal(signal.SIGCONT)
+        else:
+            while process.poll() is None and time.monotonic() - began < 5:
+                process.send_signal(signal.SIGINT)
+                time.sleep(0.02)
+        assert process.communicate(timeout=10) == (b"", b"")
+        # The second one cuts the two seconds short.
+        assert time.monotonic() - began < 1.5
+    assert process.returncode in ((129, -2) if how == "together" else (-2,))
+    (path,) = (tmp_path / "home").rglob("*.jsonl")
+    done, given_up, answer = [entry["message"] for entry in read(path)[-3:]]
+    assert "path: is required" in done["content"][0]["text"]
+    assert given_up["content"][0]["text"] == "Operation aborted"
+    assert answer["stopReason"] == "aborted"
+
+
 def test_second_interrupt_ends_a_command_that_nobody_reads(server: FakeServer) -> None:
     server.reply(*anthropic_reply("x" * 1_000_000))
     with started(PPI, "-p", "Hi") as process:
@@ -481,7 +609,7 @@ def test_second_interrupt_ends_a_command_that_nobody_reads(server: FakeServer) -
         process.send_signal(signal.SIGINT)
         time.sleep(0.05)
         process.send_signal(signal.SIGINT)
-        assert process.wait(5) == 130
+        assert process.wait(5) == -signal.SIGINT
 
 
 async def test_aborted_session_goes_on_in_ppi_and_in_pi(

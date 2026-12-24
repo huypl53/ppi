@@ -4,13 +4,19 @@ import io
 import os
 import signal
 import sys
-import threading
 from importlib.metadata import version
+from typing import NoReturn
 
 from ppi import AgentEvent, PpiError, Usage, create_agent_session, load_settings
 
+STUCK_SECONDS = 1.0
+"""How long the event loop may not answer after a second signal before we are killed."""
+
 
 def main() -> int:
+    if signal.getsignal(signal.SIGINT) == signal.default_int_handler:
+        # Until there is something to save, Ctrl-C ends us without a traceback.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     parser = argparse.ArgumentParser(
         description="A small coding agent for the terminal."
     )
@@ -67,15 +73,20 @@ async def _print_answer(
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
     assert task
 
-    def stop(number: int, _: object) -> None:
+    def receive(number: int, _: object) -> None:
         received.append(number)
-        if len(received) == 2:
-            # Usually too late to matter, because the second cancel ends the prompt. But
-            # the event loop may be stuck, for example if nobody reads our output.
-            timer = threading.Timer(0.5, os._exit, [128 + number])
-            timer.daemon = True
-            timer.start()
-        loop.call_soon_threadsafe(task.cancel)
+        # The event loop may be stuck, for example if nobody reads our output. A second
+        # signal ends us then, unless the loop calls stop() in time.
+        if len(received) > 1 and not signal.getitimer(signal.ITIMER_REAL)[0]:
+            signal.setitimer(signal.ITIMER_REAL, STUCK_SECONDS)
+
+    def stop() -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if task.cancelling():
+            # Not at once, because two cancels at the same time count as one.
+            loop.call_soon(task.cancel)
+        else:
+            task.cancel()
 
     # Under nohup a signal is ignored, and has to stay so.
     numbers = [
@@ -83,9 +94,11 @@ async def _print_answer(
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         if signal.getsignal(number) != signal.SIG_IGN
     ]
-    # Not loop.add_signal_handler(), which does nothing while the event loop is stuck.
+    signal.signal(signal.SIGALRM, lambda *_: _die(received[0]))
     for number in numbers:
-        signal.signal(number, stop)
+        # This wakes the event loop up, and the other one also runs while it is stuck.
+        loop.add_signal_handler(number, stop)
+        signal.signal(number, receive)
     try:
         return await _run_prompt(
             prompt, model=model, persist=persist, show_usage=show_usage
@@ -94,13 +107,20 @@ async def _print_answer(
         if not received:
             raise
     finally:
+        signal.setitimer(signal.ITIMER_REAL, 0)
         for number in numbers:
+            loop.remove_signal_handler(number)
             signal.signal(number, signal.SIG_DFL)
     # Returning would first wait for the threads of tools that hang.
-    if received[0] == signal.SIGINT:
+    _die(received[0])
+
+
+def _die(number: int) -> NoReturn:
+    if number == signal.SIGINT:
         # As in pi. A shell script that runs us stops only if the signal ended us.
-        os.kill(os.getpid(), signal.SIGINT)
-    os._exit(128 + received[0])
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGINT)
+    os._exit(128 + number)
 
 
 async def _run_prompt(

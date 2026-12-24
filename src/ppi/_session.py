@@ -92,6 +92,7 @@ class AgentSession:
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
         self._signal = CancelSignal()
+        self._hurry = False
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -177,6 +178,7 @@ class AgentSession:
             )
         self._key = _key(self._model)
         signal = self._signal = CancelSignal()
+        self._hurry = False
         # Its own task, so that the run can record how it ended before the caller goes on.
         run = self._run = asyncio.create_task(self._answer(text, signal))
         cancelled = None
@@ -185,6 +187,7 @@ class AgentSession:
                 await asyncio.wait([run])
             except asyncio.CancelledError as error:
                 if cancelled:
+                    self._hurry = True
                     run.cancel()
                 cancelled = error
                 self._stop()
@@ -392,8 +395,10 @@ class AgentSession:
                 )
             except asyncio.CancelledError:
                 signal.set()
-                wait = GRACE_SECONDS if deadline is None else HURRY_SECONDS
-                deadline = now() + wait
+                # The end of the event loop cancels us too, more than once, but only the
+                # caller of the prompt can shorten the time. Nothing extends it.
+                limit = now() + (HURRY_SECONDS if self._hurry else GRACE_SECONDS)
+                deadline = min(deadline or limit, limit)
                 continue
             for task in done:
                 if not task.cancelled() and (error := task.exception()):
