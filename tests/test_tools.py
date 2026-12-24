@@ -119,7 +119,20 @@ async def test_shell_output_and_failure_reach_the_model(
         ("read", {"path": "."}, "is not a regular file"),
         ("read", {"path": "notes.txt", "limit": -1}, "Invalid limit"),
         ("read", {"path": "notes.txt", "offset": 9}, "beyond end of file (2 lines"),
+        ("read", {"path": "notes.txt", "limit": "two"}, "limit: must be a number"),
+        ("read", {"path": "notes.txt", "limit": "true"}, "limit: must be a number"),
         ("bash", {"command": "true", "timeout": 0}, "Invalid timeout"),
+        ("bash", {"command": "true", "timeout": "NaN"}, "Invalid timeout"),
+        (
+            "bash",
+            {"command": "true", "timeout": 2_147_484},
+            "Invalid timeout: maximum is 2147483.647 seconds",
+        ),
+        (
+            "bash",
+            {"command": "true", "timeout": 10**400},
+            "Invalid timeout: maximum is 2147483.647 seconds",
+        ),
         ("bash", {"command": "a\0b"}, "null byte"),
     ],
 )
@@ -156,6 +169,98 @@ async def test_arguments_that_are_not_text_are_an_error_result(
         (result,) = [m for m in session.messages if m["role"] == "toolResult"]
     assert result["isError"]
     assert "Invalid arguments" in text(result)
+
+
+async def test_tool_name_that_is_not_text_is_an_error_result(
+    server: FakeServer,
+) -> None:
+    server.reply(
+        MESSAGE_START,
+        *anthropic_block(
+            0, {"type": "tool_use", "id": "toolu_0", "name": ["read"], "input": {}}
+        ),
+        *anthropic_stop("tool_use"),
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        (result,) = [m for m in session.messages if m["role"] == "toolResult"]
+    assert result["isError"]
+    assert "not found. Available tools" in text(result)
+
+
+def refuse(constant: str) -> None:
+    raise AssertionError(f"pi cannot read {constant}")
+
+
+@pytest.mark.parametrize("where", ["start", "delta"])
+async def test_arguments_that_json_cannot_hold_are_error_results(
+    server: FakeServer, where: str
+) -> None:
+    # Python gives up on lists nested about 10,000 deep, a little earlier or later
+    # depending on what is around them.
+    inputs = [
+        *('{"path": NaN}', '{"path": "a", "offset": -Infinity}', '{"path": 1e999}'),
+        *(
+            f'{{"path": {"[" * depth}{"]" * depth}}}'
+            for depth in (
+                (2_000, 9_980, 9_985, 9_990) if where == "delta" else (2_000,)
+            )
+        ),
+    ]
+    for input_ in inputs:
+        block = {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}}
+        if where == "start":
+            parts = [
+                str(part).replace('"input": {}', f'"input": {input_}')
+                for part in anthropic_block(0, block)
+            ]
+        else:
+            delta = {"type": "input_json_delta", "partial_json": input_}
+            parts = anthropic_block(0, block, delta)
+        server.reply(MESSAGE_START, *parts, *anthropic_stop("tool_use"))
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session() as session:
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+        errors = [m["isError"] for m in session.messages if m["role"] == "toolResult"]
+    assert errors == [True] * len(inputs)
+    assert session.session_file
+    for line in session.session_file.read_bytes().splitlines():
+        json.loads(line, parse_constant=refuse)
+
+
+async def test_reply_too_deep_to_read_is_a_failed_answer(server: FakeServer) -> None:
+    block = {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}}
+    deep = f'"input": {{"path": {"[" * 100_000}{"]" * 100_000}}}'
+    parts = [str(p).replace('"input": {}', deep) for p in anthropic_block(0, block)]
+    server.reply(MESSAGE_START, *parts, *anthropic_stop("tool_use"))
+    async with await create_agent_session() as session:
+        await session.prompt("Go")
+        answer = session.messages[-1]
+    assert answer["role"] == "assistant"
+    assert "unexpected response" in answer.get("errorMessage", "")
+
+
+async def test_number_may_be_sent_as_text(server: FakeServer, project: Path) -> None:
+    (project / "notes.txt").write_text("a\nb\nc", encoding="utf-8")
+    range_, late = await call(
+        server,
+        ("read", {"path": "notes.txt", "offset": "2", "limit": "1.0"}),
+        ("bash", {"command": "sleep 100", "timeout": "0.1"}),
+    )
+    assert text(range_).startswith("b\n\n[1 more lines")
+    assert text(late) == "Command timed out after 0.1 seconds"
+
+
+async def test_hint_for_a_long_line_works_from_the_home_directory(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    (tmp_path / "home" / "one line.txt").write_text("x" * 60_000, encoding="utf-8")
+    (result,) = await call(server, ("read", {"path": "~/one line.txt"}))
+    command = text(result).split("Use bash: ")[1].removesuffix("]")
+    (shown,) = await call(server, ("bash", {"command": command}))
+    assert text(shown) == "x" * 50 * 1024
 
 
 async def test_optional_argument_may_be_null(server: FakeServer, project: Path) -> None:
@@ -274,14 +379,14 @@ async def test_read_shows_a_range_and_says_what_is_left(
     )
     assert text(one_line) == (
         "[Line 1 is 58.6KB, exceeds 50.0KB limit. "
-        "Use bash: sed -n '1p' 'one line.txt' | head -c 51200]"
+        f"Use bash: sed -n '1p' '{project}/one line.txt' | head -c 51200]"
     )
     assert text(empty) == ""
 
 
-def private_text(path: Path) -> str:
+def private_bytes(path: Path) -> bytes:
     assert stat.S_IMODE(path.stat().st_mode) == 0o600
-    return path.read_text(encoding="utf-8")
+    return path.read_bytes()
 
 
 async def test_long_shell_output_keeps_the_end_and_a_full_copy(
@@ -302,7 +407,7 @@ async def test_long_shell_output_keeps_the_end_and_a_full_copy(
         notice,
     )
     assert match
-    assert private_text(Path(match[1])) == numbered(1, 5000) + "\n"
+    assert private_bytes(Path(match[1])).decode() == numbered(1, 5000) + "\n"
 
     shown, notice = text(wide).split("\n\n[")
     assert shown.split("\n") == ["7".zfill(1000)] * 51
@@ -312,6 +417,18 @@ async def test_long_shell_output_keeps_the_end_and_a_full_copy(
     assert (len(shown), shown[-2:]) == (50 * 1024, "7\n")
     assert notice.startswith("Showing last 50.0KB of line 1. Full output:")
     assert text(fits) == numbered(1, 2000) + "\n"
+
+
+async def test_full_copy_holds_the_bytes_as_they_came(server: FakeServer) -> None:
+    # The first part is still short, and the second one ends within a character.
+    command = (
+        r"printf 'caf\351\n'; sleep 0.05; yes $'\377' | head -30000; printf '\303'"
+    )
+    (result,) = await call(server, ("bash", {"command": command}))
+    assert "\ufffd\n\ufffd" in text(result)
+    copy = re.search(r"Full output: (.+)\]$", text(result))
+    assert copy
+    assert private_bytes(Path(copy[1])) == b"caf\xe9\n" + b"\xff\n" * 30_000 + b"\xc3"
 
 
 async def test_full_copy_that_cannot_be_saved_is_reported(

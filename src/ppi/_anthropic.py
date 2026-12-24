@@ -89,6 +89,8 @@ async def stream(
                     open_index = event["index"] if block else None
                     if block:
                         message = {**message, "content": [*message["content"], block]}
+                    if given := event["content_block"].get("input"):
+                        message = _with_input(message, json.dumps(given))
                 elif kind == "content_block_delta" and event["index"] == open_index:
                     # Replace, never mutate: subscribers may keep earlier messages.
                     *done, block = message["content"]
@@ -132,7 +134,10 @@ async def stream(
             f"The request to Anthropic failed: {detail}. "
             "Check the network and ANTHROPIC_BASE_URL."
         )
-    except (ValueError, LookupError, TypeError, AttributeError) as error:
+    except (
+        *(ValueError, LookupError, TypeError, AttributeError),
+        RecursionError,
+    ) as error:
         failure = (
             f"Anthropic sent an unexpected response: {error!r}. "
             "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
@@ -229,6 +234,11 @@ def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:
         )
         if not isinstance(arguments, dict):
             raise ValueError("Tool arguments must be a JSON object")
+        # The session and later requests hold them some levels deeper, and must be able to.
+        nested: object = arguments
+        for _ in range(50):
+            nested = [nested]
+        json.dumps(nested)
         call["arguments"] = arguments
     except (ValueError, RecursionError) as error:
         call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
@@ -275,9 +285,9 @@ def _from_anthropic(
         case "tool_use":
             return {
                 "type": "toolCall",
-                "id": block["id"],
-                "name": block["name"],
-                "arguments": dict(block.get("input") or {}),
+                "id": str(block["id"]),
+                "name": str(block["name"]),
+                "arguments": {},
             }
     return None
 

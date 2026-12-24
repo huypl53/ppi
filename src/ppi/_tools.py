@@ -20,6 +20,8 @@ from ppi._types import Message, Tool, ToolCall
 
 MAX_LINES = 2000
 MAX_BYTES = 50 * 1024
+MAX_TIMEOUT = 2_147_483.647
+"""In seconds, the same as in pi."""
 
 IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""
@@ -52,6 +54,10 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
     errors: list[str] = []
     for key, schema in parameters["properties"].items():
         value = call["arguments"].get(key)
+        if schema["type"] == "number" and isinstance(value, str):
+            # As in pi, because models often send "5" for 5.
+            with suppress(ValueError, RecursionError):
+                value = json.loads(value)
         if value is None:
             if key in parameters["required"]:
                 errors.append(f"  - {key}: is required")
@@ -67,7 +73,7 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
         raise ToolError(
             f'Validation failed for tool "{name}":\n'
             + "\n".join(errors)
-            + f"\n\nReceived arguments:\n{json.dumps(call['arguments'], indent=2)}"
+            + f"\n\nReceived arguments:\n{json.dumps(call['arguments'])}"
         )
     return arguments
 
@@ -163,7 +169,7 @@ async def _read(
     if cut and not shown:
         return (
             f"[Line {start + 1} is {cut}, exceeds {_size(MAX_BYTES)} limit. Use bash: "
-            f"sed -n '{start + 1}p' {shlex.quote(path)} | head -c {MAX_BYTES}]"
+            f"sed -n '{start + 1}p' {shlex.quote(str(stream.name))} | head -c {MAX_BYTES}]"
         )
     content = "\n".join(shown)
     last = start + len(shown)
@@ -193,8 +199,10 @@ async def _bash(
     command: str,
     timeout: float | None = None,  # noqa: ASYNC109, the model sets it
 ) -> str:
-    if timeout is not None and timeout <= 0:
+    if timeout is not None and not timeout > 0:
         raise ToolError("Invalid timeout: must be more than 0 seconds")
+    if timeout is not None and timeout > MAX_TIMEOUT:
+        raise ToolError(f"Invalid timeout: maximum is {MAX_TIMEOUT} seconds")
     loop = asyncio.get_running_loop()
     output = _Output()
     ended = asyncio.Event()
@@ -305,15 +313,19 @@ class _Output:
         self.size = 0
         self._newlines = 0
         self._end = b""
+        self._unsaved = b""
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._file: BinaryIO | None = None
         self._saved = ""
 
     def add(self, data: bytes, *, final: bool = False) -> None:
-        data = self._decoder.decode(data, final).encode()
-        self.size += len(data)
-        self._newlines += data.count(b"\n")
-        self._end += data
+        # What the model sees is always valid text, and the saved copy is what came.
+        text = self._decoder.decode(data, final).encode()
+        self.size += len(text)
+        self._newlines += text.count(b"\n")
+        self._end = (self._end + text)[-2 * MAX_BYTES :]
+        if not self._saved:
+            self._unsaved += data
         if self._file:
             self._save(data)
         elif not self._saved and self._is_long():
@@ -325,8 +337,8 @@ class _Output:
             else:
                 self._file = os.fdopen(descriptor, "wb", buffering=0)
                 self._saved = f"Full output: {path}"
-                self._save(self._end)
-        self._end = self._end[-2 * MAX_BYTES :]
+                self._save(self._unsaved)
+            self._unsaved = b""
 
     def close(self) -> None:
         self.add(b"", final=True)
