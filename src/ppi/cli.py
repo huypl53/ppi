@@ -4,17 +4,26 @@ import io
 import os
 import signal
 import sys
+from collections.abc import Callable
+from contextlib import suppress
 from functools import partial
 from importlib.metadata import version
+from pathlib import Path
 from typing import NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
     ExtensionError,
     PpiError,
+    SessionInfo,
     Usage,
     create_agent_session,
+    fork_session,
+    import_session,
+    latest_session,
+    list_sessions,
     load_settings,
+    session_info,
 )
 
 STUCK_SECONDS = 1.0
@@ -34,9 +43,42 @@ def main() -> int:
     parser.add_argument(
         "-p", "--print", action="store_true", help="answer the prompt and exit"
     )
-    parser.add_argument(
+    sessions = parser.add_mutually_exclusive_group()
+    sessions.add_argument(
         "--no-session", action="store_true", help="do not save the conversation"
     )
+    sessions.add_argument(
+        *("-c", "--continue"),
+        dest="latest",
+        action="store_true",
+        help="continue the latest session of this directory, or start a new one",
+    )
+    sessions.add_argument(
+        *("-r", "--resume"),
+        action="store_true",
+        help="choose a session of this directory to continue",
+    )
+    sessions.add_argument(
+        "--session",
+        metavar="PATH|ID",
+        type=_not_empty,
+        help="continue this session, where the start of an ID is enough",
+    )
+    sessions.add_argument(
+        "--fork",
+        metavar="PATH|ID",
+        type=_not_empty,
+        help="choose a message of this session, and go on in a new one from before it, "
+        "or copy the whole session",
+    )
+    sessions.add_argument(
+        "--import",
+        dest="source",
+        metavar="PATH",
+        type=_not_empty,
+        help="copy a session of pi, and continue the copy",
+    )
+    parser.add_argument("-n", "--name", help="name the session, to find it later")
     parser.add_argument(
         "--model",
         metavar="PROVIDER/MODEL",
@@ -55,7 +97,7 @@ def main() -> int:
     )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
-    if not args.print and args.prompt is None:
+    if len(sys.argv) == 1:
         parser.print_help()
         return 0
     if not (args.print and args.prompt):
@@ -69,6 +111,8 @@ def main() -> int:
             _print_answer(
                 args.prompt,
                 answer,
+                source=_session(args),
+                name=args.name,
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
@@ -76,7 +120,7 @@ def main() -> int:
             )
         )
     except PpiError as error:
-        print(error, file=sys.stderr)
+        _report(str(error))
     except BrokenPipeError:
         # The reader has gone. Python would fail again when it flushes stdout at exit.
         if answer:
@@ -89,12 +133,16 @@ def _reserve_stdout() -> TextIO | None:
 
     So does the output of other programs that an extension runs, unlike in pi.
     """
-    if not sys.stderr:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-        # Otherwise the next file that is opened would get what programs print there.
-        os.dup2(sys.stderr.fileno(), 2)
-        # It may already be 2, and then dup2 does not make programs inherit it.
-        os.set_inheritable(2, True)
+    for number, name in ((1, "stdout"), (2, "stderr")):
+        if not getattr(sys, name):
+            null = os.open(os.devnull, os.O_WRONLY)
+            # Stays open when sys.stdout is replaced below.
+            stream = open(null, "w", encoding="utf-8", closefd=False)
+            setattr(sys, name, stream)
+            # Otherwise the next file that is opened would get what programs print there.
+            os.dup2(null, number)
+            # It may be the same one, and then dup2 does not make programs inherit it.
+            os.set_inheritable(number, True)
     answer = sys.stdout
     if isinstance(answer, io.TextIOWrapper):
         number = answer.fileno()
@@ -106,10 +154,94 @@ def _reserve_stdout() -> TextIO | None:
     return answer
 
 
+def _not_empty(value: str) -> str:
+    # An empty variable in a script must not start a new session without a word.
+    if not value:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
+def _session(args: argparse.Namespace) -> Path | Callable[[], Path] | None:
+    """The session to continue, or how to copy it, or None for a new one."""
+    if args.source is not None:
+        return partial(import_session, args.source)
+    if args.session is not None:
+        return _find_session(args.session)
+    if args.fork is not None:
+        info = session_info(_find_session(args.fork))
+        options = [_one_line(text) for text in info.user_messages.values()]
+        index = _choose("message", [*options, "(the whole session)"])
+        return partial(fork_session, info.path, [*info.user_messages, None][index])
+    if args.resume:
+        found = list(list_sessions())
+        if not found:
+            raise PpiError("This directory has no session yet.")
+        # The latest one last, where the user is looking.
+        found.reverse()
+        return found[_choose("session", [_title(info) for info in found])].path
+    if args.latest and (latest := latest_session()):
+        return latest.path
+    return None
+
+
+def _find_session(name: str) -> Path:
+    # As in pi. An ID has none of these.
+    if "/" in name or name.endswith(".jsonl"):
+        return Path(name)
+    found = [info for info in list_sessions() if info.id.startswith(name)]
+    found = [info for info in found if info.id == name] or found
+    if len(found) > 1:
+        paths = "\n".join(str(info.path) for info in found)
+        raise PpiError(f"Several sessions have the ID {name}. Give a path:\n{paths}")
+    if not found:
+        raise PpiError(
+            f"This directory has no session with the ID {name}. Use --resume to choose "
+            "one, or give the path of a session of another directory."
+        )
+    return found[0].path
+
+
+def _title(info: SessionInfo) -> str:
+    title = info.name or next(iter(info.user_messages.values()), "(no messages)")
+    time = info.modified.astimezone().strftime("%Y-%m-%d %H:%M")
+    return f"{time}  {_one_line(info.id)[:8]}  {_one_line(title)}"
+
+
+def _one_line(text: str) -> str:
+    """A start of the text that cannot control the terminal, also if it was imported."""
+    return _printable(" ".join(text[:500].split())[:80])
+
+
+def _printable(text: str) -> str:
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+def _report(text: str) -> None:
+    """Show an error or a warning, which can quote a server or an imported file."""
+    print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+
+
+def _choose(what: str, options: list[str]) -> int:
+    # On stderr, because stdout is for the answer.
+    for number, option in enumerate(options, 1):
+        print(f"{number:4}  {option}", file=sys.stderr)
+    print(f"Number of the {what}: ", end="", file=sys.stderr, flush=True)
+    try:
+        # It is None if it was closed.
+        chosen = int(sys.stdin.readline()) if sys.stdin else 0
+    except (OSError, ValueError):
+        chosen = 0
+    if 1 <= chosen <= len(options):
+        return chosen - 1
+    raise PpiError(f"No {what} was chosen. Enter a number from 1 to {len(options)}.")
+
+
 async def _print_answer(
     prompt: str,
     answer: TextIO | None,
     *,
+    source: Path | Callable[[], Path] | None,
+    name: str | None,
     model: str | None,
     persist: bool,
     show_usage: bool,
@@ -118,6 +250,8 @@ async def _print_answer(
     # Dying at once would leave the shell commands of the agent running, and the end of
     # the conversation unsaved.
     received: list[int] = []
+    unused: list[Path] = []
+    """The copy that was made for this prompt, until the prompt is part of it."""
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
     assert task
 
@@ -127,6 +261,16 @@ async def _print_answer(
         # signal ends us then, unless the loop calls stop() in time.
         if len(received) > 1 and not signal.getitimer(signal.ITIMER_REAL)[0]:
             signal.setitimer(signal.ITIMER_REAL, STUCK_SECONDS)
+
+    def discard() -> None:
+        # It would be the latest session, and hold nothing that its source lacks.
+        for copy in unused:
+            with suppress(OSError):
+                os.unlink(copy)
+
+    def force(*_: object) -> None:
+        discard()
+        _die(received[0])
 
     def stop() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -142,7 +286,7 @@ async def _print_answer(
         for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
         if signal.getsignal(number) != signal.SIG_IGN
     ]
-    signal.signal(signal.SIGALRM, lambda *_: _die(received[0]))
+    signal.signal(signal.SIGALRM, force)
     for number in numbers:
         # This wakes the event loop up, and the other one also runs while it is stuck.
         loop.add_signal_handler(number, stop)
@@ -151,6 +295,9 @@ async def _print_answer(
         return await _run_prompt(
             prompt,
             answer,
+            source=source,
+            unused=unused,
+            name=name,
             model=model,
             persist=persist,
             show_usage=show_usage,
@@ -160,6 +307,7 @@ async def _print_answer(
         if not received:
             raise
     finally:
+        discard()
         signal.setitimer(signal.ITIMER_REAL, 0)
         for number in numbers:
             loop.remove_signal_handler(number)
@@ -180,6 +328,9 @@ async def _run_prompt(
     prompt: str,
     answer: TextIO | None,
     *,
+    source: Path | Callable[[], Path] | None,
+    unused: list[Path],
+    name: str | None,
     model: str | None,
     persist: bool,
     show_usage: bool,
@@ -188,28 +339,47 @@ async def _run_prompt(
     unloaded: list[ExtensionError] = []
 
     def report(error: ExtensionError) -> None:
-        print(error, file=sys.stderr)
+        _report(str(error))
         if error.event is None:
             unloaded.append(error)
 
+    def note_start(event: AgentEvent) -> None:
+        if event["type"] == "message_end" and event["message"]["role"] == "user":
+            unused.clear()
+
+    if isinstance(source, Path | None):
+        session_file = source
+    else:
+        # Only now, because from here on a signal cannot leave the copy behind.
+        session_file = source()
+        unused.append(session_file)
     async with await create_agent_session(
         model=model,
         settings=load_settings(),
         persist=persist,
+        session_file=session_file,
         extensions=extensions,
         on_extension_error=report,
     ) as session:
         if unloaded:
             # As in pi. One of them may be the gate that the user relies on.
             return 1
+        if name is not None:
+            session.set_name(name)
         if session.model.cost is None:
-            print(
+            _report(
                 f"Warning: the prices of {session.model.provider}/{session.model.id} "
                 "are not known, so its cost is recorded as zero. Set them in "
-                "~/.ppi/settings.json.",
-                file=sys.stderr,
+                "~/.ppi/settings.json."
+            )
+        if session.lost_lines:
+            _report(
+                f"Warning: the last {session.lost_lines} line(s) of "
+                f"{session.session_file} cannot be read. They stay there, but the "
+                "conversation goes on without them."
             )
         session.subscribe(partial(_print_event, answer))
+        session.subscribe(note_start)
         await session.prompt(prompt)
         last = session.messages[-1]
         if show_usage:
@@ -219,7 +389,7 @@ async def _run_prompt(
             )
     if last["role"] == "assistant":
         if last["stopReason"] in ("error", "aborted"):
-            print(last.get("errorMessage"), file=sys.stderr)
+            _report(last.get("errorMessage", ""))
             return 1
         if last["stopReason"] == "length":
             print(

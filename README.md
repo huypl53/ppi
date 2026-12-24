@@ -42,6 +42,12 @@ As in pi, nothing asks before a command runs or a file changes: the model can do
 
 Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, and what the tools returned. Only your user account can read the files. Use `--no-session` to save nothing.
 
+- `ppi -c -p "..."` continues the latest session of the current directory. `-r` lets you choose one, and `--session` takes a path or the start of an ID. `-n` gives a session a name.
+- `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
+- `--import` copies a session of pi, and continues the copy. `ppi` never writes to pi's own files.
+
+A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
+
 Ctrl-C stops the agent. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
 It is published as `ppi-agent`, because an unrelated project owns the name `ppi` on PyPI. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).

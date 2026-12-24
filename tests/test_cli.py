@@ -16,9 +16,14 @@ from fake_server import (
 PPI = Path(sysconfig.get_path("scripts"), "ppi")
 
 
-def run(*args: str) -> subprocess.CompletedProcess[str]:
+def run(*args: str, typed: str = "") -> subprocess.CompletedProcess[str]:
     return subprocess.run(
-        [PPI, *args], check=False, capture_output=True, text=True, timeout=30
+        [PPI, *args],
+        input=typed,
+        check=False,
+        capture_output=True,
+        text=True,
+        timeout=30,
     )
 
 

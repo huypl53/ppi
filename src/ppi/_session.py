@@ -2,6 +2,7 @@ import asyncio
 import logging
 import math
 import os
+import re
 import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
@@ -11,6 +12,13 @@ from typing import Any, Literal, Self
 import httpx
 
 from ppi import _anthropic, _changes, _openai, _responses, _tools
+from ppi._context import (
+    Restored,
+    restore,
+    system_change,
+    with_one_system_message,
+    with_user_first,
+)
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
@@ -21,19 +29,19 @@ from ppi._contract import (
 from ppi._extensions import Extension, ExtensionHost
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
-from ppi._session_file import SessionFile
+from ppi._session_file import SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     AssistantMessage,
     ExtensionError,
     Message,
+    ModelNotFoundError,
     PpiError,
     QueuedMessages,
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
-    Tool,
     ToolCall,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -73,6 +81,7 @@ async def create_agent_session(
     model: str | None = None,
     settings: Mapping[str, object] | None = None,
     persist: bool = True,
+    session_file: str | os.PathLike[str] | None = None,
     extensions: Sequence[Extension | str | os.PathLike[str]] = (),
     on_extension_error: Callable[[ExtensionError], None] = _log_error,
 ) -> "AgentSession":
@@ -83,6 +92,9 @@ async def create_agent_session(
     Nothing is discovered or trusted unless you ask for it: pass `load_settings()` to
     use the settings file of the user.
 
+    With `session_file` the session continues the one in that file, in the directory and
+    with the model of that session. `list_sessions`, `fork_session` and `import_session`
+    give such files. Until it is closed, nobody else can continue the same file.
     An extension is a function that takes the ExtensionAPI, or the path of a Python file
     that defines one named `extension`. They load in the given order. One that fails is
     left out, and the session works without it. `on_extension_error` is told about that,
@@ -90,18 +102,42 @@ async def create_agent_session(
     with that exception. By default the error is logged.
     """
     models = Models(settings or {})
-    chosen = models.default() if model is None else models.find(model)
+    chosen = None if model is None else models.find(model)
+    if session_file is None:
+        chosen = chosen or models.default()
+        cwd = current_directory()
+        host = await _load(extensions, on_extension_error)
+        file = SessionFile.new(cwd) if persist else None
+        return AgentSession(chosen, models, cwd, file, host)
+    if not persist:
+        raise PpiError("A session that continues a file is saved: use persist=True.")
+    file, entries, branch = SessionFile.open(session_file)
     try:
-        cwd = os.getcwd()
-    except FileNotFoundError:
-        raise PpiError(
-            "The current directory no longer exists. Change to another one."
-        ) from None
-    host = ExtensionHost(on_extension_error)
+        restored = restore(entries, branch)
+        if not chosen and restored.model:
+            try:
+                chosen = models.find(restored.model)
+            except ModelNotFoundError as error:
+                raise ModelNotFoundError(
+                    f"The session cannot go on with its own model. {error} Or choose "
+                    "another model for the session: use --model, or model= in the SDK."
+                ) from None
+        chosen = chosen or models.default()
+        host = await _load(extensions, on_extension_error)
+        return AgentSession(chosen, models, file.cwd, file, host, restored)
+    except BaseException:
+        file.close()
+        raise
+
+
+async def _load(
+    extensions: Sequence[Extension | str | os.PathLike[str]],
+    report: Callable[[ExtensionError], None],
+) -> ExtensionHost:
+    host = ExtensionHost(report)
     for extension in extensions:
         await host.load(extension)
-    file = SessionFile(cwd) if persist else None
-    return AgentSession(chosen, models, cwd, file, host)
+    return host
 
 
 class AgentSession:
@@ -114,26 +150,31 @@ class AgentSession:
         cwd: str,
         file: SessionFile | None,
         extensions: ExtensionHost,
+        restored: Restored | None = None,
     ) -> None:
+        restored = restored or Restored()
         self._model = model
         self._models = models
         self._key = ""
         self._cwd = cwd
         self._file = file
-        if file:
+        if file and restored.model != f"{model.provider}/{model.id}":
             file.append(
                 "model_change",
                 save=False,
                 provider=model.provider,
                 modelId=model.id,
             )
+        if file and restored.thinking_level != "medium":
             # shortcut: requests leave the level out, and "medium" is what the default
             # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._extensions = extensions
         self._tools: dict[str, RegisteredTool] = {}
-        self._messages: list[Message] = []
+        self._messages = restored.messages
+        self._usage = restored.usage
+        self._name = restored.name
         self._steering: list[UserMessage] = []
         self._follow_up: list[UserMessage] = []
         self._listeners: list[Listener] = []
@@ -161,12 +202,27 @@ class AgentSession:
 
     @property
     def usage(self) -> Usage:
-        """Tokens and cost of the whole session, in USD."""
-        return total_usage(
-            message["usage"]
-            for message in self._messages
-            if message["role"] == "assistant"
-        )
+        """Tokens and cost of the whole session, in USD, with all that its file holds."""
+        return total_usage([self._usage])
+
+    @property
+    def name(self) -> str | None:
+        """What the user calls the session."""
+        return self._name
+
+    def set_name(self, name: str) -> None:
+        """Name the session, to find it later. An empty name takes the name away.
+
+        In a new session, the name is saved together with the first message.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Open it again to give it a name."
+            )
+        name = re.sub(r"[\r\n]+", " ", name).strip()
+        if self._file:
+            self._file.append("session_info", save=self._file.exists, name=name)
+        self._name = name or None
 
     @property
     def messages(self) -> list[Message]:
@@ -179,6 +235,15 @@ class AgentSession:
         The file exists once the first prompt has been sent.
         """
         return self._file.path if self._file else None
+
+    @property
+    def lost_lines(self) -> int:
+        """How many lines at the end of the file could not be read when it was opened.
+
+        They stay in the file, but the conversation goes on without them, so warn your
+        users. Half a line at the very end is not counted: a crash can leave one.
+        """
+        return self._file.lost_lines if self._file else 0
 
     @property
     def last_assistant_text(self) -> str | None:
@@ -340,6 +405,8 @@ class AgentSession:
         """
         self._closed = True
         await self.abort()
+        if self._file:
+            self._file.close()
         await self._client.aclose()
 
     def _stop(self) -> None:
@@ -386,6 +453,10 @@ class AgentSession:
             save = message["role"] != "system" or bool(self._messages)
             self._file.append("message", save=save, message=message)
         self._messages.append(message)
+        if message["role"] == "assistant" or message["role"] == "toolResult":
+            # As in pi, what a tool spent on model calls counts too.
+            if usage := message.get("usage"):
+                self._usage = total_usage([self._usage, usage])
         self._emit({"type": "message_end", "message": message})
 
     async def _answer(self, text: str, signal: CancelSignal) -> None:
@@ -419,8 +490,9 @@ class AgentSession:
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
             provider = PROVIDERS[model.api]
-            complete = _tools.with_missing_results(self._messages)
-            context = for_model(_with_one_system_message(complete), model)
+            context = with_one_system_message(self._messages)
+            context = with_user_first(_tools.with_missing_results(context))
+            context = for_model(context, model)
             stream = provider.stream(self._client, key, model, context)
             async with aclosing(stream):
                 async for event in stream:
@@ -448,34 +520,18 @@ class AgentSession:
         return signal.cancelled or answer["stopReason"] == "aborted"
 
     def _declare_tools(self) -> None:
-        """Tell the model which tools and prompt text are new since the last request."""
+        """Tell the model what became of the tools and the prompt since the last request."""
         self._tools = {**_tools.TOOLS, **self._extensions.tools()}
-        now = _current_system_message(self._messages)
-        before = {tool["name"]: tool for tool in now.get("toolsAdded", [])}
-        added = [
-            tool.declaration
-            for name, tool in self._tools.items()
-            if before.get(name) != tool.declaration
-        ]
-        sections = {
-            name: section
-            for name, section in _prompt_sections(self._cwd, self._tools).items()
-            if now["sections"].get(name) != section
-        }
-        if not added and not sections:
-            return
-        system: SystemMessage = {
+        wanted: SystemMessage = {
             "role": "system",
             "content": "",
-            "sections": sections,
+            "sections": _prompt_sections(self._cwd, self._tools),
+            "toolsAdded": [tool.declaration for tool in self._tools.values()],
             "timestamp": time.time_ns() // 1_000_000,
         }
-        if added:
-            system["toolsAdded"] = added
-        if replaced := [tool["name"] for tool in added if tool["name"] in before]:
-            system["toolsRemoved"] = [{"name": name} for name in replaced]
-        self._emit({"type": "message_start", "message": system})
-        self._record(system)
+        if change := system_change(self._messages, wanted):
+            self._emit({"type": "message_start", "message": change})
+            self._record(change)
 
     async def _run_tools(
         self, answer: AssistantMessage, signal: CancelSignal
@@ -842,34 +898,9 @@ def _key(model: Model) -> str:
     return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
-def _current_system_message(messages: list[Message]) -> SystemMessage:
-    """What all system messages together say, as pi replays them."""
-    sections: dict[str, str] = {}
-    tools: dict[str, Tool] = {}
-    timestamp = 0
-    for message in messages:
-        if message["role"] == "system":
-            timestamp = timestamp or message["timestamp"]
-            sections |= message["sections"]
-            for removed in message.get("toolsRemoved", []):
-                tools.pop(removed["name"], None)
-            for tool in message.get("toolsAdded", []):
-                tools[tool["name"]] = tool
-    return {
-        "role": "system",
-        "content": "",
-        "sections": sections,
-        "toolsAdded": list(tools.values()),
-        "timestamp": timestamp,
-    }
-
-
-def _with_one_system_message(messages: list[Message]) -> list[Message]:
-    others = [message for message in messages if message["role"] != "system"]
-    return [_current_system_message(messages), *others]
-
-
-def _prompt_sections(cwd: str, tools: dict[str, RegisteredTool]) -> dict[str, str]:
+def _prompt_sections(
+    cwd: str, tools: dict[str, RegisteredTool]
+) -> dict[str, str | None]:
     snippets = [
         f"- {name}: {tool.snippet}" for name, tool in tools.items() if tool.snippet
     ]

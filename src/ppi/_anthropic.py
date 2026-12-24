@@ -141,7 +141,10 @@ def _events(
         ),
         "stream": True,
         "system": "\n\n".join(
-            section for message in system for section in message["sections"].values()
+            section
+            for message in system
+            for section in message["sections"].values()
+            if section
         ),
         "messages": _to_anthropic(messages),
     }
