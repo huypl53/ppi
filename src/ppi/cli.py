@@ -15,6 +15,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
+    AssistantMessage,
     ExtensionError,
     PpiError,
     SessionInfo,
@@ -250,7 +251,12 @@ def printable(text: str) -> str:
 
 def _report(text: str) -> None:
     """Show an error or a warning, which can quote a server or an imported file."""
-    print(printable(text), file=sys.stderr)
+    try:
+        print(printable(text), file=sys.stderr)
+    except OSError:
+        # Nobody can read it, which must not end the run. Python would fail again when it
+        # flushes stderr at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
 
 
 def _choose(what: str, options: list[str]) -> int:
@@ -388,15 +394,19 @@ async def _run_prompt(
     extensions: list[str],
 ) -> int:
     unloaded: list[ExtensionError] = []
+    answers: list[AssistantMessage] = []
 
     def report(error: ExtensionError) -> None:
         _report(str(error))
         if error.event is None:
             unloaded.append(error)
 
-    def note_start(event: AgentEvent) -> None:
-        if event["type"] == "message_end" and event["message"]["role"] == "user":
-            unused.clear()
+    def note(event: AgentEvent) -> None:
+        if event["type"] == "message_end":
+            if event["message"]["role"] in ("user", "assistant"):
+                unused.clear()
+            if event["message"]["role"] == "assistant":
+                answers.append(event["message"])
 
     if isinstance(source, Path | None):
         session_file = source
@@ -429,28 +439,25 @@ async def _run_prompt(
                 f"{session.session_file} cannot be read. They stay there, but the "
                 "conversation goes on without them."
             )
-        session.subscribe(note_start)
+        session.subscribe(note)
         if terminal:
             from ppi.interactive import Conversation
 
             return await Conversation(terminal, session).run()
         session.subscribe(partial(_print_event, answer))
         await session.prompt(prompt)
-        last = session.messages[-1]
         if show_usage:
-            print(
-                _describe(session.usage, session.model.cost is not None),
-                file=sys.stderr,
-            )
-    if last["role"] == "assistant":
+            _report(_describe(session.usage, session.model.cost is not None))
+    # There is none if an extension took care of the prompt.
+    if answers:
+        last = answers[-1]
         if last["stopReason"] in ("error", "aborted"):
             _report(last.get("errorMessage", ""))
             return 1
         if last["stopReason"] == "length":
-            print(
-                "The answer was truncated: the model reached its output "
-                "limit. Ask for a shorter one.",
-                file=sys.stderr,
+            _report(
+                "The answer was truncated: the model reached its output limit. Ask for "
+                "a shorter one."
             )
             return 1
     return 0
@@ -464,9 +471,17 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
-            block["type"] == "text" for block in message["content"]
+            block["type"] == "text" and block["text"] for block in message["content"]
         ):
             print(file=answer, flush=True)
+            if message["stopReason"] == "error":
+                # It cannot be taken back, and that of a retry would seem to continue it.
+                _report("The text above is incomplete, because the request failed.")
+    elif event["type"] == "auto_retry_start":
+        _report(
+            f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
+            f"{event['maxAttempts']}): {event['errorMessage']}"
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

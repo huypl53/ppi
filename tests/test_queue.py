@@ -11,6 +11,7 @@ from fake_server import (
     anthropic_reply,
     anthropic_text,
     anthropic_tools,
+    sse,
 )
 from test_abort import recorded
 
@@ -162,8 +163,9 @@ async def test_cleared_messages_are_returned_and_not_sent(server: FakeServer) ->
 
 
 async def test_failed_answer_does_not_hold_the_queue_up(server: FakeServer) -> None:
+    error = {"type": "authentication_error", "message": "No"}
     parts = [MESSAGE_START, *anthropic_text(0, "Hel")]
-    asking = Asking(server, *parts)
+    asking = Asking(server, *parts, sse({"type": "error", "error": error}))
     server.reply(*anthropic_reply("Two"))
     async with await create_agent_session() as session:
         await asking.start(session)

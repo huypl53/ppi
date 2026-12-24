@@ -4,39 +4,102 @@ import asyncio
 import itertools
 import os
 import sys
-from collections.abc import Awaitable, Callable
+import time
+from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
-from typing import Any, Literal, overload
+from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, overload
 
-from pydantic import TypeAdapter
+from pydantic import Field, TypeAdapter, ValidationError
 
+from ppi import _tools
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
     ToolError,
     ToolFunction,
     call,
+    contained,
     define_tool,
     json_copy,
+    problems,
 )
+from ppi._signal import CancelSignal
+from ppi._tools import ExecResult
 from ppi._types import (
+    AgentEndEvent,
+    AgentSettled,
+    AgentStart,
+    AssistantMessage,
+    BeforeAgentStartEvent,
+    BeforeAgentStartResult,
+    BeforeProviderRequestEvent,
+    ContextEvent,
+    ContextReplacement,
+    CustomMessage,
     ExtensionError,
+    InputDecision,
+    InputEvent,
+    MessageEnd,
+    MessageReplacement,
+    MessageStart,
+    MessageUpdate,
+    NewCustomMessage,
+    PpiError,
+    SessionClosedError,
+    SessionShutdownEvent,
+    SessionStartEvent,
     ToolCallDecision,
     ToolCallEvent,
     ToolExecutionEnd,
     ToolExecutionStart,
     ToolExecutionUpdate,
     ToolResultEvent,
+    ToolResultMessage,
     ToolResultPatch,
+    TurnEndEvent,
+    TurnStartEvent,
+    UserMessage,
 )
+
+if TYPE_CHECKING:
+    from ppi._session import AgentSession
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
 type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
-type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
+type Notice = (
+    SessionStartEvent
+    | SessionShutdownEvent
+    | AgentStart
+    | AgentEndEvent
+    | AgentSettled
+    | TurnStartEvent
+    | TurnEndEvent
+    | MessageStart
+    | MessageUpdate
+    | ToolExecutionStart
+    | ToolExecutionUpdate
+    | ToolExecutionEnd
+)
+"""The events that handlers only observe."""
 
 EVENTS = (
+    "session_start",
+    "session_shutdown",
+    "input",
+    "before_agent_start",
+    "agent_start",
+    "agent_end",
+    "agent_settled",
+    "turn_start",
+    "turn_end",
+    "message_start",
+    "message_update",
+    "message_end",
+    "context",
+    "before_provider_request",
     "tool_call",
     "tool_result",
     "tool_execution_start",
@@ -46,7 +109,48 @@ EVENTS = (
 
 _DECISION = TypeAdapter(ToolCallDecision | None)
 _PATCH = TypeAdapter(ToolResultPatch | None)
+_INPUT = TypeAdapter(InputDecision | None)
+_START = TypeAdapter(BeforeAgentStartResult | None)
+_REPLACEMENT = TypeAdapter(MessageReplacement | None)
+_CONTEXT = TypeAdapter(ContextReplacement | None)
+_NEW_MESSAGE = TypeAdapter(NewCustomMessage)
+type _Conversation = UserMessage | AssistantMessage | ToolResultMessage | CustomMessage
+_CONVERSATION: TypeAdapter[list[_Conversation]] = TypeAdapter(
+    list[Annotated[_Conversation, Field(discriminator="role")]]
+)
+_PAYLOAD = TypeAdapter(dict[str, Any] | None)
 _modules = itertools.count(1)
+
+
+class EventBus:
+    """Lets the extensions of a session talk to each other, on channels they agree on."""
+
+    def __init__(self, host: "ExtensionHost", name: str) -> None:
+        self._host = host
+        self._name = name
+
+    def emit(self, channel: str, data: object = None) -> None:
+        """Call the handlers of the channel. They get the same object, not a copy.
+
+        Those that are not async have run when this returns. It does not wait for others.
+        """
+        self._host.check()
+        self._host.publish(channel, data)
+
+    def on[H: Callable[[Any], object]](self, channel: str, /) -> Callable[[H], H]:
+        """Decorate a function to be called with all data sent on the channel.
+
+        It may be async. What still runs when the session closes is cancelled.
+        """
+
+        def register(handler: H) -> H:
+            if not callable(handler):
+                raise TypeError(f'events.on("{channel}") needs a function')
+            self._host.check()
+            self._host.channels.setdefault(channel, []).append((self._name, handler))
+            return handler
+
+        return register
 
 
 class ExtensionAPI:
@@ -54,9 +158,19 @@ class ExtensionAPI:
 
     Each session calls the function again, so keep the state of an extension inside of
     it, and not in the module.
+
+    Call the actions on the event loop, as handlers and async tools do. A tool that is not
+    async runs in a thread, where they raise a PpiError. After the session has closed they
+    raise a SessionClosedError. Those that need the session also raise a PpiError while
+    the extension loads: use `session_start` for them.
     """
 
-    def __init__(self, name: str) -> None:
+    events: EventBus
+    """Shared by all extensions of the session."""
+
+    def __init__(self, host: "ExtensionHost", name: str) -> None:
+        self.events = EventBus(host, name)
+        self._host = host
         self._name = name
         self._tools: dict[str, RegisteredTool] = {}
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
@@ -138,6 +252,94 @@ class ExtensionAPI:
 
     @overload
     def on(
+        self, event: Literal["session_start"], /
+    ) -> Callable[
+        [Handler[SessionStartEvent, None]], Handler[SessionStartEvent, None]
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["session_shutdown"], /
+    ) -> Callable[
+        [Handler[SessionShutdownEvent, None]], Handler[SessionShutdownEvent, None]
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["input"], /
+    ) -> Callable[
+        [Handler[InputEvent, InputDecision]], Handler[InputEvent, InputDecision]
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["before_agent_start"], /
+    ) -> Callable[
+        [Handler[BeforeAgentStartEvent, BeforeAgentStartResult]],
+        Handler[BeforeAgentStartEvent, BeforeAgentStartResult],
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["agent_start"], /
+    ) -> Callable[[Handler[AgentStart, None]], Handler[AgentStart, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["agent_end"], /
+    ) -> Callable[[Handler[AgentEndEvent, None]], Handler[AgentEndEvent, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["agent_settled"], /
+    ) -> Callable[[Handler[AgentSettled, None]], Handler[AgentSettled, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["turn_start"], /
+    ) -> Callable[[Handler[TurnStartEvent, None]], Handler[TurnStartEvent, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["turn_end"], /
+    ) -> Callable[[Handler[TurnEndEvent, None]], Handler[TurnEndEvent, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["message_start"], /
+    ) -> Callable[[Handler[MessageStart, None]], Handler[MessageStart, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["message_update"], /
+    ) -> Callable[[Handler[MessageUpdate, None]], Handler[MessageUpdate, None]]: ...
+
+    @overload
+    def on(
+        self, event: Literal["message_end"], /
+    ) -> Callable[
+        [Handler[MessageEnd, MessageReplacement]],
+        Handler[MessageEnd, MessageReplacement],
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["context"], /
+    ) -> Callable[
+        [Handler[ContextEvent, ContextReplacement]],
+        Handler[ContextEvent, ContextReplacement],
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["before_provider_request"], /
+    ) -> Callable[
+        [Handler[BeforeProviderRequestEvent, dict[str, Any]]],
+        Handler[BeforeProviderRequestEvent, dict[str, Any]],
+    ]: ...
+
+    @overload
+    def on(
         self, event: Literal["tool_call"], /
     ) -> Callable[
         [Handler[ToolCallEvent, ToolCallDecision]],
@@ -177,8 +379,33 @@ class ExtensionAPI:
         """Decorate a function to be called with every such event and the context.
 
         Handlers run one after another, in the order in which extensions were loaded. One
-        that is not async runs on the event loop, so it must be quick.
+        that is not async runs on the event loop, so it must be quick. Each gets its own
+        copy of the event, with what earlier handlers changed. An error in a handler is
+        reported, and its change does not count.
 
+        - `session_start`: the session is ready. `session_shutdown`: it closes, also after
+          Ctrl-C or a termination signal. Release processes and connections there. All
+          handlers of it together get two seconds.
+        - `input`: the user, or `send_user_message`, sent a text. Return
+          `{"action": "transform", "text": "..."}` to change it, or
+          `{"action": "handled"}` so that the agent does not see it.
+        - `before_agent_start`: return a `message` to add, a `systemPrompt` to use until
+          the agent settles, or both.
+        - `agent_start`, `agent_end`: only for information. They come again if queued
+          messages go on after `agent_end`, or if the request is sent again because the
+          provider failed for now. `input` and `before_agent_start` do not come again
+          then. `agent_settled` comes once, at the very end.
+        - `turn_start`, `turn_end`: only for information. A turn is one answer and its
+          tools.
+        - `message_start`, `message_update`: only for information. `message_end`: return
+          `{"message": {...}}` to replace the message before it is saved. It must keep
+          its role, and the result of a tool its `toolCallId`. If the handler fails or is
+          interrupted, the message is saved as it was.
+        - `context`: before each request. Change `event["messages"]`, or return
+          `{"messages": [...]}`, to send something else. The session stays as it is.
+          System messages are not included.
+        - `before_provider_request`: the body of the request, in the format of the API.
+          Change `event["payload"]` or return another one.
         - `tool_call`: before a tool runs. Change `event["input"]`, or block the call by
           returning `{"block": True, "reason": "..."}`. An error in the handler blocks it.
           The input includes the defaults of the function's own arguments, if JSON can
@@ -203,11 +430,210 @@ class ExtensionAPI:
 
         return register
 
+    def send_message(
+        self,
+        message: NewCustomMessage,
+        *,
+        trigger_turn: bool | None = None,
+        deliver_as: Literal["steer", "followUp", "nextTurn"] = "steer",
+    ) -> None:
+        """Add a message to the conversation. The model reads it, as if from the user.
+
+        While the agent works, `deliver_as` says when the model gets it: with `steer`
+        before its next answer, with `followUp` once it would otherwise stop, and with
+        `nextTurn` together with the next prompt. With `trigger_turn=False` it is only
+        added at the end of the turn, and does not make the agent go on.
+
+        If the agent does not work, the message is added at once. The model answers it
+        only with `trigger_turn=True`. `nextTurn` waits for the next prompt here, too.
+        """
+        self._session._send_message(
+            self._name, new_message(message), trigger_turn, deliver_as
+        )
+
+    def send_user_message(
+        self, text: str, *, deliver_as: Literal["steer", "followUp"] | None = None
+    ) -> None:
+        """Send a message as if the user had typed it. The model always answers it.
+
+        While the agent works, `deliver_as` is needed: `steer` sends it before the next
+        answer, `followUp` once the agent would otherwise stop. `input` handlers get the
+        text first, with the source "extension". What goes wrong then is reported.
+        """
+        self._session._send_user_message(self._name, text, deliver_as)
+
+    def append_entry(self, custom_type: str, data: object = None) -> None:
+        """Save data in the session. It must fit in JSON. The model does not see it.
+
+        As with all entries, the file is only created with the first prompt.
+        """
+        if not isinstance(custom_type, str):
+            raise TypeError("append_entry needs the name of a type and then the data")
+        self._session._append_entry(custom_type, _fitting(data, "The data"))
+
+    def get_active_tools(self) -> list[str]:
+        """The names of the tools that the model may call."""
+        return list(self._session._active_tools())
+
+    def set_active_tools(self, names: Sequence[str]) -> None:
+        """Choose the tools that the model may call from the next turn on.
+
+        As in pi, unknown names are ignored, and a tool that is registered later is
+        active.
+        """
+        if isinstance(names, str):
+            raise TypeError("set_active_tools needs a list of names, not one string")
+        self._session._set_active_tools(names)
+
+    async def exec(
+        self,
+        command: str,
+        args: Sequence[str] = (),
+        *,
+        signal: CancelSignal | None = None,
+        timeout: float | None = None,  # noqa: ASYNC109, it does not raise
+        cwd: str | None = None,
+    ) -> ExecResult:
+        """Run a program without a shell, and return its output and exit code.
+
+        It does not raise if the program fails, takes too long or cannot be started. Pass
+        `ctx.signal` so that it stops when the user interrupts. After that, and after
+        `timeout` seconds, it and all it started get one second to clean up.
+        """
+        self._host.check()
+        if isinstance(args, str):
+            raise TypeError("exec needs a list of arguments, not one string")
+        if timeout is not None and not timeout > 0:
+            raise ValueError("The timeout must be more than 0 seconds")
+        return await _tools.execute(
+            [command, *args], cwd or self._host.cwd, signal, timeout
+        )
+
+    @property
+    def _session(self) -> "AgentSession":
+        self._host.check()
+        if not self._host.session:
+            raise PpiError(
+                "The session does not exist while its extensions load. Do this in a "
+                "handler, for example of session_start."
+            )
+        return self._host.session
+
+
+def new_message(message: NewCustomMessage) -> CustomMessage:
+    """Raises TypeError if the extension passed something else."""
+    try:
+        given = _NEW_MESSAGE.validate_python(message)
+    except ValidationError as error:
+        raise TypeError(
+            f"This is not a message: {'; '.join(problems(error))}"
+        ) from None
+    content = given["content"]
+    custom: CustomMessage = {
+        "role": "custom",
+        "customType": given["customType"],
+        "content": [{"type": "text", "text": content}]
+        if isinstance(content, str)
+        else content,
+        "display": given["display"],
+        "timestamp": time.time_ns() // 1_000_000,
+    }
+    if "details" in given:
+        custom["details"] = _fitting(given["details"], "The details of the message")
+    return custom
+
+
+def _fitting[T](value: T, what: str) -> T:
+    try:
+        return json_copy(value)
+    except (TypeError, ValueError, RecursionError) as error:
+        raise TypeError(f"{what} must fit in JSON: {error}") from None
+
+
+@dataclass
+class AgentStartChanges:
+    """What `before_agent_start` handlers want."""
+
+    messages: list[CustomMessage] = field(default_factory=list)
+    system_prompt: str | None = None
+
 
 class ExtensionHost:
-    def __init__(self, report: Callable[[ExtensionError], None]) -> None:
+    def __init__(self, report: Callable[[ExtensionError], None], cwd: str) -> None:
         self._report = report
         self._loaded: list[ExtensionAPI] = []
+        self._loop = asyncio.get_running_loop()
+        self.cwd = cwd
+        self.session: AgentSession | None = None
+        self.channels: dict[str, list[tuple[str, Callable[[Any], object]]]] = {}
+        self._tasks: set[asyncio.Task[None]] = set()
+        self._closed = False
+
+    def check(self) -> None:
+        """Raise if an extension cannot use its API here and now."""
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            loop = None
+        if loop is not self._loop:
+            raise PpiError(
+                "An extension called ppi from another thread, which is also where a tool "
+                "runs that is not async. Make the tool async, or use the event loop's "
+                "call_soon_threadsafe()."
+            )
+        if self._closed:
+            raise SessionClosedError(
+                "The session of this extension is closed. End what the extension does in "
+                "the background in a session_shutdown handler."
+            )
+
+    def publish(self, channel: str, data: object) -> None:
+        for name, handler in list(self.channels.get(channel, ())):
+            try:
+                with contained():
+                    result = handler(data)
+            except Exception as error:  # noqa: BLE001
+                self.report(name, channel, error)
+            else:
+                if isinstance(result, Awaitable):
+                    self.spawn(name, channel, call(lambda result=result: result))
+
+    def spawn(
+        self, name: str, doing: str, work: Coroutine[Any, Any, object]
+    ) -> asyncio.Task[None]:
+        """Run work of an extension until the session closes, and report its failure."""
+
+        async def run() -> None:
+            try:
+                await work
+            except Exception as error:  # noqa: BLE001
+                self.report(name, doing, error)
+
+        def finish(task: asyncio.Task[None]) -> None:
+            self._tasks.discard(task)
+            # If it did not start before it was cancelled.
+            work.close()
+
+        task = asyncio.create_task(run())
+        self._tasks.add(task)
+        task.add_done_callback(finish)
+        return task
+
+    def report(self, name: str, doing: str, error: Exception) -> None:
+        """Report a failure that no caller waits for."""
+        try:
+            self._report(ExtensionError(name, doing, error))
+        except Exception as failure:  # noqa: BLE001
+            if self.session:
+                self.session._fail(failure)
+
+    async def close(self, seconds: float) -> None:
+        """Refuse all calls from now on, and end what runs in the background."""
+        self._closed = True
+        for task in self._tasks:
+            task.cancel()
+        if self._tasks:
+            await asyncio.wait(self._tasks, timeout=seconds)
 
     async def load(self, source: str | os.PathLike[str] | Extension) -> None:
         """Add one extension, or report why that is not possible and add nothing."""
@@ -216,7 +642,7 @@ class ExtensionHost:
         else:
             module = getattr(source, "__module__", "")
             name = f"{module}.{getattr(source, '__qualname__', repr(source))}"
-        api = ExtensionAPI(name)
+        api = ExtensionAPI(self, name)
         try:
             if isinstance(source, str | os.PathLike):
                 source = await _call(_from_file, name)
@@ -234,19 +660,104 @@ class ExtensionHost:
                 tools.setdefault(name, tool)
         return tools
 
+    def handles(self, event: str) -> bool:
+        return bool(self._handlers(event))
+
     async def notify(
         self,
-        event: _ToolExecutionEvent,
+        event: Notice,
         ctx: ExtensionContext,
-        is_wanted: Callable[[], bool],
+        is_wanted: Callable[[], bool] = lambda: True,
     ) -> None:
         for api, handler in self._handlers(event["type"]):
             if not is_wanted():
                 return
+            # shortcut: `message_update` copies the whole answer for each piece of it, send
+            # only the piece when long answers get slow.
             try:
                 await _call(handler, json_copy(event), ctx)
             except Exception as error:  # noqa: BLE001
                 self._report(ExtensionError(api._name, event["type"], error))
+
+    # The next ones put what each handler wants into the event at once, so that it counts
+    # although a later handler is given up. The caller reads it from there.
+
+    async def input(self, event: InputEvent, ctx: ExtensionContext) -> bool:
+        """Returns whether a handler took care of the input, so nothing is sent."""
+        for api, handler in self._handlers("input"):
+            try:
+                decision = _INPUT.validate_python(
+                    await _call(handler, json_copy(event), ctx)
+                )
+                if decision and decision["action"] == "handled":
+                    return True
+                if decision and decision["action"] == "transform":
+                    if "text" not in decision:
+                        raise TypeError('"transform" needs the new "text"')
+                    event["text"] = decision["text"]
+            except Exception as error:  # noqa: BLE001
+                self._report(ExtensionError(api._name, "input", error))
+        return False
+
+    async def before_agent_start(
+        self,
+        event: BeforeAgentStartEvent,
+        ctx: ExtensionContext,
+        current_prompt: Callable[[], str],
+        changes: AgentStartChanges,
+    ) -> None:
+        for api, handler in self._handlers("before_agent_start"):
+            if changes.system_prompt is None:
+                # An earlier handler may have changed the active tools.
+                event["systemPrompt"] = current_prompt()
+            try:
+                result = _START.validate_python(
+                    await _call(handler, json_copy(event), ctx)
+                )
+                if result and "message" in result:
+                    changes.messages.append(new_message(result["message"]))
+                if result and "systemPrompt" in result:
+                    changes.system_prompt = result["systemPrompt"]
+                    event["systemPrompt"] = result["systemPrompt"]
+            except Exception as error:  # noqa: BLE001
+                self._report(ExtensionError(api._name, "before_agent_start", error))
+
+    async def message_end(self, event: MessageEnd, ctx: ExtensionContext) -> None:
+        for api, handler in self._handlers("message_end"):
+            try:
+                result = await _call(handler, json_copy(event), ctx)
+                if replacement := _checked(_REPLACEMENT, result):
+                    message = replacement["message"]
+                    for key in ("role", "toolCallId"):
+                        if message.get(key) != event["message"].get(key):
+                            raise ValueError(f'the new message has another "{key}"')
+                    event["message"] = message
+            except Exception as error:  # noqa: BLE001
+                self._report(ExtensionError(api._name, "message_end", error))
+
+    async def context(self, event: ContextEvent, ctx: ExtensionContext) -> None:
+        for api, handler in self._handlers("context"):
+            try:
+                given = json_copy(event)
+                result = _checked(_CONTEXT, await _call(handler, given, ctx))
+                messages = result["messages"] if result else given["messages"]
+                event["messages"] = [*_checked(_CONVERSATION, messages)]
+            except Exception as error:  # noqa: BLE001
+                self._report(ExtensionError(api._name, "context", error))
+
+    async def before_provider_request(
+        self, event: BeforeProviderRequestEvent, ctx: ExtensionContext
+    ) -> None:
+        for api, handler in self._handlers("before_provider_request"):
+            try:
+                given = json_copy(event)
+                result = _checked(_PAYLOAD, await _call(handler, given, ctx))
+                payload = given["payload"] if result is None else result
+                event["payload"] = _fitting(payload, "The payload")
+            except Exception as error:  # noqa: BLE001
+                self._report(
+                    ExtensionError(api._name, "before_provider_request", error)
+                )
 
     async def before_call(
         self,
@@ -311,6 +822,18 @@ class ExtensionHost:
             for api in self._loaded
             for handler in api._handlers.get(event, ())
         ]
+
+
+def _checked[T](adapter: TypeAdapter[T], value: object) -> T:
+    """A copy of the value, with the fields that ppi does not know, such as pi's."""
+    try:
+        # Strict, because the value is used and not what Pydantic would make of it.
+        adapter.validate_python(value, strict=True)
+    except ValidationError as error:
+        raise TypeError(
+            f"it did not return what it should: {'; '.join(problems(error)[:3])}"
+        ) from None
+    return _fitting(cast(T, value), "What it returns")
 
 
 async def _call[**P, T](

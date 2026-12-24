@@ -1,4 +1,5 @@
 import asyncio
+import itertools
 import logging
 import math
 import os
@@ -6,17 +7,19 @@ import re
 import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
+from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self
+from typing import Any, Literal, Self, cast
 
 import httpx
 
 from ppi import _anthropic, _changes, _openai, _responses, _tools
 from ppi._context import (
     Restored,
+    for_provider,
+    request_system_message,
     restore,
     system_change,
-    with_one_system_message,
     with_user_first,
 )
 from ppi._contract import (
@@ -26,16 +29,23 @@ from ppi._contract import (
     ToolError,
     to_result,
 )
-from ppi._extensions import Extension, ExtensionHost
+from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
+    AgentMessage,
     AssistantMessage,
+    AutoRetryEnd,
+    BeforeAgentStartEvent,
+    BeforeProviderRequestEvent,
+    ContextEvent,
+    CustomMessage,
     ExtensionError,
-    Message,
+    InputEvent,
+    MessageEnd,
     ModelNotFoundError,
     PpiError,
     QueuedMessages,
@@ -61,6 +71,14 @@ PROVIDERS = {
 
 type Listener = Callable[[AgentEvent], None]
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
+
+MAX_RETRIES = 3
+"""How often a request is sent again if the provider fails only for now, as in pi."""
+
+# shortcut: as in pi by default, a retry-after header is not read, honour it when limits
+# that last longer than the 14 seconds of all waits turn out to be common.
+RETRY_SECONDS = 2.0
+"""How long to wait before the first retry. Each later wait is twice as long."""
 
 GRACE_SECONDS = 2.0
 """How long tools may take to clean up and return once the run is cancelled."""
@@ -106,9 +124,9 @@ async def create_agent_session(
     if session_file is None:
         chosen = chosen or models.default()
         cwd = current_directory()
-        host = await _load(extensions, on_extension_error)
+        host = await _load(extensions, on_extension_error, cwd)
         file = SessionFile.new(cwd) if persist else None
-        return AgentSession(chosen, models, cwd, file, host)
+        return await _started(AgentSession(chosen, models, cwd, file, host))
     if not persist:
         raise PpiError("A session that continues a file is saved: use persist=True.")
     file, entries, branch = SessionFile.open(session_file)
@@ -123,21 +141,48 @@ async def create_agent_session(
                     "another model for the session: use --model, or model= in the SDK."
                 ) from None
         chosen = chosen or models.default()
-        host = await _load(extensions, on_extension_error)
-        return AgentSession(chosen, models, file.cwd, file, host, restored)
+        host = await _load(extensions, on_extension_error, file.cwd)
+        session = AgentSession(chosen, models, file.cwd, file, host, restored)
+        return await _started(session)
     except BaseException:
         file.close()
         raise
 
 
+async def _started(session: "AgentSession") -> "AgentSession":
+    try:
+        await session._start()
+    except BaseException:
+        with suppress(Exception):
+            await session.close()
+        raise
+    return session
+
+
 async def _load(
     extensions: Sequence[Extension | str | os.PathLike[str]],
     report: Callable[[ExtensionError], None],
+    cwd: str,
 ) -> ExtensionHost:
-    host = ExtensionHost(report)
+    host = ExtensionHost(report, cwd)
     for extension in extensions:
         await host.load(extension)
     return host
+
+
+type _Delivery = Literal["steer", "followUp"]
+
+
+@dataclass
+class _Queued:
+    """A message that waits until the agent gets to it."""
+
+    message: UserMessage | CustomMessage
+    behavior: _Delivery | None = None
+    extension: str | None = None
+    """The one that sent it, if it was not the user."""
+    is_seen: bool = False
+    """Whether the `input` handlers are done with it."""
 
 
 class AgentSession:
@@ -171,16 +216,32 @@ class AgentSession:
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._extensions = extensions
+        extensions.session = self
         self._tools: dict[str, RegisteredTool] = {}
+        """Those that the model was told about."""
+        self._inactive: set[str] = set()
         self._messages = restored.messages
         self._usage = restored.usage
         self._name = restored.name
-        self._steering: list[UserMessage] = []
-        self._follow_up: list[UserMessage] = []
+        self._steering: list[_Queued] = []
+        self._follow_up: list[_Queued] = []
+        self._taken: list[_Queued] = []
+        """Out of a queue, but not saved yet."""
+        self._next_prompt: list[CustomMessage] = []
+        self._after_turn: list[CustomMessage] = []
+        self._forced_prompt: str | None = None
+        """What extensions send instead of the system prompt, until the agent settles."""
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
+        self._is_starting = True
+        self._retries = 0
+        """How often the last request was sent again."""
+        self._is_active = False
+        """Whether the agent works, and will still look at the queues."""
+        self._ending: asyncio.Task[None] | None = None
         self._signal = CancelSignal()
         self._hurry = False
+        self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -225,7 +286,8 @@ class AgentSession:
         self._name = name or None
 
     @property
-    def messages(self) -> list[Message]:
+    def messages(self) -> list[AgentMessage]:
+        """The conversation. As in pi, it lacks failed answers that were retried."""
         return list(self._messages)
 
     @property
@@ -260,7 +322,8 @@ class AgentSession:
     def subscribe(self, listener: Listener) -> Callable[[], None]:
         """Call `listener` with every event, and return a function that stops it.
 
-        An exception in a listener ends the prompt and is raised from it.
+        An exception in a listener ends the prompt and is raised from it. What extensions
+        do in `session_start` happens before anyone can subscribe: see `messages`.
         """
         self._listeners.append(listener)
 
@@ -282,8 +345,10 @@ class AgentSession:
         says how to queue the message: then it does that and returns at once.
 
         As in pi, a provider failure is not raised: the last message then has the
-        stopReason "error" and an errorMessage. A message that cannot be saved raises
-        SessionFileError, and is then not part of the conversation.
+        stopReason "error" and an errorMessage. If it may be over soon, the request is
+        first sent again, up to three times. Subscribers get "auto_retry_start" before
+        each wait. A message that cannot be saved raises SessionFileError, and is then
+        not part of the conversation. If it was queued, it is in the queue again.
 
         Cancelling the task that awaits this stops the run like `abort()`, and only then
         raises CancelledError. Cancelling it again cuts the time for tools short.
@@ -292,19 +357,16 @@ class AgentSession:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
-        if self._run and not self._run.done():
+        if self._is_running:
             if not streaming_behavior:
                 raise SessionBusyError(
                     "The session is still answering another prompt. Wait for that one "
                     "first, or pass streaming_behavior to queue this one."
                 )
-            self._enqueue(text, streaming_behavior)
+            self._enqueue(_Queued(_user_message(text), streaming_behavior))
             return
-        self._key = _key(self._model)
-        signal = self._signal = CancelSignal()
-        self._hurry = False
-        # Its own task, so that the run can record how it ended before the caller goes on.
-        run = self._run = asyncio.create_task(self._answer(text, signal))
+        run = self._begin(_Queued(_user_message(text)))
+        signal = self._signal
         cancelled = None
         while not run.done():
             try:
@@ -329,25 +391,25 @@ class AgentSession:
         That is after the tools of the current one have run. As in pi, it gets one such
         message at a time. If no prompt runs, the message is sent along with the next one.
         """
-        self._enqueue(text, "steer")
+        self._enqueue(_Queued(_user_message(text), "steer"))
 
     async def follow_up(self, text: str) -> None:
         """Queue a message that is sent once the agent would otherwise stop.
 
         Messages from `steer` go first. If no prompt runs, it waits for the next one.
         """
-        self._enqueue(text, "followUp")
+        self._enqueue(_Queued(_user_message(text), "followUp"))
 
     def get_steering_messages(self) -> list[str]:
-        """The messages from `steer` that have not been sent yet."""
-        return [_text(message) for message in self._steering]
+        """The user's messages from `steer` that have not been sent yet."""
+        return _texts(self._steering)
 
     def get_follow_up_messages(self) -> list[str]:
-        """The messages from `follow_up` that have not been sent yet."""
-        return [_text(message) for message in self._follow_up]
+        """The user's messages from `follow_up` that have not been sent yet."""
+        return _texts(self._follow_up)
 
     def clear_queue(self) -> QueuedMessages:
-        """Drop the messages that have not been sent yet, and return them.
+        """Drop the messages that have not been sent yet, and return the user's.
 
         A user interface can give them back to the user, for example before it aborts.
         """
@@ -391,23 +453,100 @@ class AgentSession:
         if self._file:
             self._file.append(
                 "model_change",
-                # The file starts with the first user message.
-                save=any(message["role"] == "user" for message in self._messages),
+                save=self._file.exists,
                 provider=model.provider,
                 modelId=model.id,
             )
         self._model, self._key = model, key
 
     async def close(self) -> None:
-        """Stop a running prompt and release the connections. Safe to repeat.
+        """Stop a running prompt and release all that the session holds. Safe to repeat.
+
+        `session_shutdown` handlers of extensions get two seconds. Cancelling the task
+        that awaits this cuts that short.
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
         self._closed = True
-        await self.abort()
-        if self._file:
-            self._file.close()
-        await self._client.aclose()
+        is_first = not self._ending
+        # Its own task, so that a cancelled caller leaves nothing open.
+        ending = self._ending = self._ending or asyncio.create_task(self._shut_down())
+        cancelled = None
+        while not ending.done():
+            try:
+                await asyncio.wait([ending])
+            except asyncio.CancelledError as error:
+                cancelled = error
+                self._hurry = True
+                (self._run if self._run and self._is_running else ending).cancel()
+        failure = None if ending.cancelled() else ending.exception()
+        if cancelled:
+            raise cancelled from failure
+        if failure and is_first:
+            raise failure
+
+    async def _shut_down(self) -> None:
+        self._stop()
+        while self._run and not self._run.done():
+            # The end of the event loop cancels this as well. The time of the run is
+            # limited, and extensions must not hear of the end before it is over.
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait([self._run])
+        self._signal = CancelSignal()
+        supervisor = self._supervisor = _Supervisor(
+            self._signal, lambda: self._hurry, GRACE_SECONDS
+        )
+        try:
+            await self._notify({"type": "session_shutdown", "reason": "quit"})
+            await self._extensions.close(HURRY_SECONDS)
+        finally:
+            if self._file:
+                self._file.close()
+            await self._client.aclose()
+        supervisor.check()
+
+    async def _start(self) -> None:
+        """Let the extensions begin, and then the runs that they asked for."""
+        await self._notify({"type": "session_start", "reason": "startup"})
+        self._supervisor.check()
+        if self._signal.cancelled:
+            # The supervisor took note of it and went on.
+            raise asyncio.CancelledError
+        self._is_starting = False
+        if self._steering:
+            self._begin_alone(self._steering.pop(0))
+
+    @property
+    def _is_running(self) -> bool:
+        return bool(self._run and not self._run.done())
+
+    def _begin(self, first: _Queued) -> asyncio.Task[None]:
+        self._key = _key(self._model)
+        self._signal = CancelSignal()
+        self._hurry = False
+        self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
+        # Its own task, so that the run can record how it ended before the caller goes on.
+        self._run = asyncio.create_task(self._work(first))
+        return self._run
+
+    def _begin_alone(self, first: _Queued) -> None:
+        """Start a run that nobody waits for, so the extension answers for its errors."""
+
+        is_custom = first.message["role"] == "custom"
+        action = "send_message" if is_custom else "send_user_message"
+
+        def report(error: BaseException | None) -> None:
+            if isinstance(error, Exception):
+                self._extensions.report(first.extension or "", action, error)
+
+        try:
+            run = self._begin(first)
+        except PpiError as error:
+            report(error)
+        else:
+            run.add_done_callback(
+                lambda run: None if run.cancelled() else report(run.exception())
+            )
 
     def _stop(self) -> None:
         if self._run and not self._run.done() and not self._signal.cancelled:
@@ -416,9 +555,19 @@ class AgentSession:
             # the user's message.
             asyncio.get_running_loop().call_soon(self._run.cancel)
 
+    def _fail(self, error: Exception) -> None:
+        """End the run with an error that something else than the run came upon."""
+        if not self._is_running or asyncio.current_task() is self._run:
+            raise error
+        self._supervisor.failures.append(error)
+        self._stop()
+
     def _emit(self, event: AgentEvent) -> None:
         for listener in list(self._listeners):
-            listener(event)
+            try:
+                listener(event)
+            except Exception as error:  # noqa: BLE001
+                self._fail(error)
 
     def _emit_queue(self) -> None:
         self._emit(
@@ -429,109 +578,495 @@ class AgentSession:
             }
         )
 
-    def _enqueue(self, text: str, behavior: Literal["steer", "followUp"]) -> None:
+    def _context(self) -> ExtensionContext:
+        return ExtensionContext(self._cwd, self._signal, self._abort)
+
+    def _abort(self) -> None:
+        self._extensions.check()
+        self._stop()
+
+    async def _notify(self, event: Notice) -> None:
+        if self._extensions.handles(event["type"]):
+            await self._supervisor.finish(
+                self._extensions.notify(event, self._context())
+            )
+
+    async def _tell(self, event: AgentEvent, notice: Notice | None = None) -> None:
+        """Tell the extensions and then, as in pi, the subscribers.
+
+        `notice` is what the extensions get if they are told more.
+        """
+        await self._notify(notice or cast(Notice, event))
+        self._emit(event)
+        self._supervisor.check()
+
+    def _enqueue(self, queued: _Queued) -> None:
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a message."
             )
-        queue = self._steering if behavior == "steer" else self._follow_up
-        queue.append(_user_message(text))
+        if queued.behavior not in (None, "steer", "followUp"):
+            raise ValueError(
+                f'A message is sent as "steer" or "followUp", not {queued.behavior!r}'
+            )
+        is_last = queued.behavior == "followUp"
+        (self._follow_up if is_last else self._steering).append(queued)
         self._emit_queue()
 
-    def _next_queued(self, queue: list[UserMessage]) -> list[UserMessage]:
+    async def _next_queued(
+        self, queue: list[_Queued]
+    ) -> list[UserMessage | CustomMessage]:
         """Take the first message out, because as in pi each one gets its own turn."""
-        if not queue:
-            return []
-        message = queue.pop(0)
-        self._emit_queue()
-        return [message]
+        while queue:
+            queued = queue.pop(0)
+            self._taken.append(queued)
+            self._emit_queue()
+            # shortcut: unlike in pi, `input` handlers see a message only when it is its
+            # turn. Ask them at once when a user interface has commands that must work
+            # while the agent does.
+            if message := await self._input(queued):
+                return [message]
+            self._taken.remove(queued)
+        return []
 
-    def _record(self, message: Message) -> None:
-        """Save a message, and only then tell the subscribers, who may fail."""
+    def _put_back(self) -> None:
+        """Queue what was taken and not saved, because the run failed before that."""
+        if taken := self._taken:
+            self._taken = []
+            for queued in reversed(taken):
+                is_last = queued.behavior == "followUp"
+                (self._follow_up if is_last else self._steering).insert(0, queued)
+            self._emit_queue()
+
+    async def _input(self, queued: _Queued) -> UserMessage | CustomMessage | None:
+        """What extensions make of a message, or None if one took care of it."""
+        message = queued.message
+        if (
+            message["role"] == "custom"
+            or queued.is_seen
+            or not self._extensions.handles("input")
+        ):
+            return message
+        event: InputEvent = {
+            "type": "input",
+            "text": _text(message),
+            "source": "extension" if queued.extension else "interactive",
+        }
+        if queued.behavior:
+            event["streamingBehavior"] = queued.behavior
+        is_handled = False
+
+        async def ask() -> None:
+            nonlocal is_handled
+            is_handled = await self._extensions.input(event, self._context())
+
+        await self._supervisor.finish(ask())
+        self._supervisor.check()
+        queued.is_seen = True
+        message["content"] = [{"type": "text", "text": event["text"]}]
+        return None if is_handled else message
+
+    # The next methods are for ExtensionAPI, which describes them.
+
+    def _send_message(
+        self,
+        extension: str,
+        message: CustomMessage,
+        trigger_turn: bool | None,
+        deliver_as: Literal["steer", "followUp", "nextTurn"],
+    ) -> None:
+        if deliver_as not in ("steer", "followUp", "nextTurn"):
+            raise ValueError(
+                'A message is delivered as "steer", "followUp" or "nextTurn", not '
+                f"{deliver_as!r}"
+            )
+        if deliver_as == "nextTurn":
+            self._next_prompt.append(message)
+        elif self._is_active and trigger_turn is not False:
+            self._enqueue(_Queued(message, deliver_as, extension))
+        elif trigger_turn:
+            self._start_with(_Queued(message, extension=extension))
+        elif self._is_active:
+            # Now it could come between a tool call and its result.
+            self._after_turn.append(message)
+        else:
+            self._add(message)
+
+    def _send_user_message(
+        self, extension: str, text: str, deliver_as: _Delivery | None
+    ) -> None:
+        if not isinstance(text, str):
+            raise TypeError(f"The message must be a string, not {text!r}")
+        queued = _Queued(_user_message(text), deliver_as, extension)
+        if not self._is_active:
+            queued.behavior = None
+            self._start_with(queued)
+        elif deliver_as:
+            self._enqueue(queued)
+        else:
+            raise SessionBusyError(
+                'The agent is working. Pass deliver_as="steer" to send the message '
+                'before its next answer, or "followUp" to send it after the last one.'
+            )
+
+    def _start_with(self, queued: _Queued) -> None:
+        if self._closed or self._is_starting or self._is_running:
+            # The run that ends, or the session that starts, goes on with it.
+            self._enqueue(queued)
+        else:
+            self._begin_alone(queued)
+
+    def _append_entry(self, custom_type: str, data: object) -> None:
         if self._file:
-            # The file starts with the first user message, as in pi.
-            save = message["role"] != "system" or bool(self._messages)
-            self._file.append("message", save=save, message=message)
+            fields = {} if data is None else {"data": data}
+            self._file.append(
+                "custom", save=self._file.exists, customType=custom_type, **fields
+            )
+
+    def _all_tools(self) -> dict[str, RegisteredTool]:
+        return {**_tools.TOOLS, **self._extensions.tools()}
+
+    def _active_tools(self) -> dict[str, RegisteredTool]:
+        return {
+            name: tool
+            for name, tool in self._all_tools().items()
+            if name not in self._inactive
+        }
+
+    def _set_active_tools(self, names: Sequence[str]) -> None:
+        self._inactive = self._all_tools().keys() - set(names)
+
+    def _add(self, message: CustomMessage) -> None:
+        """Add a message to the conversation that is not part of a turn."""
+        self._emit({"type": "message_start", "message": message})
+        self._save(message)
+        self._emit({"type": "message_end", "message": message})
+
+    def _save(self, message: AgentMessage) -> str | None:
+        """Returns the ID of the entry, if the session is saved."""
+        entry_id = None
+        if self._file:
+            # The file starts with the first message of the user or the model, as in pi.
+            save = self._file.exists or message["role"] in ("user", "assistant")
+            if message["role"] == "custom":
+                fields = {
+                    name: value
+                    for name, value in message.items()
+                    if name not in ("role", "timestamp")
+                }
+                entry_id = self._file.append("custom_message", save=save, **fields)
+            else:
+                entry_id = self._file.append("message", save=save, message=message)
         self._messages.append(message)
         if message["role"] == "assistant" or message["role"] == "toolResult":
             # As in pi, what a tool spent on model calls counts too.
             if usage := message.get("usage"):
                 self._usage = total_usage([self._usage, usage])
-        self._emit({"type": "message_end", "message": message})
+        return entry_id
 
-    async def _answer(self, text: str, signal: CancelSignal) -> None:
-        queued = [_user_message(text), *self._next_queued(self._steering)]
-        aborted = False
-        # As in pi, what is queued goes on after an error, but not after an abort.
-        while queued and not aborted:
-            aborted = await self._run_agent(queued, signal)
-            if not aborted:
-                queued = self._next_queued(self._steering)
-                queued = queued or self._next_queued(self._follow_up)
-        self._emit({"type": "agent_settled", "aborted": aborted})
+    async def _record[M: AgentMessage](self, message: M) -> tuple[M, str | None]:
+        """Let the extensions replace a message, and add what they made of it.
+
+        Returns that, and the ID of its entry.
+        """
+        given = message
+        if self._extensions.handles("message_end"):
+            event: MessageEnd = {"type": "message_end", "message": message}
+            await self._supervisor.finish(
+                self._extensions.message_end(event, self._context())
+            )
+            if event["message"] is not message:
+                # The audit (ticket 18) can record here that it was replaced.
+                replaced = with_unique_ids(event["message"], self._messages)
+                message = cast(M, replaced)
+        entry_id = self._save(message)
+        # Only now, because a message that cannot be saved must not be lost.
+        self._taken = [queued for queued in self._taken if queued.message is not given]
+        self._next_prompt = [item for item in self._next_prompt if item is not given]
+        # Subscribers come last, because they may fail.
+        self._emit({"type": "message_end", "message": message})
+        self._supervisor.check()
+        return message, entry_id
+
+    async def _work(self, first: _Queued) -> None:
+        """All that a prompt leads to, until nothing is left to do."""
+        try:
+            message = await self._input(first)
+            while True:
+                aborted = message is not None and await self._answer(message)
+                if aborted or self._signal.cancelled:
+                    break
+                # What extensions sent after the agent was done, or while the first
+                # message was looked at.
+                queued = await self._next_queued(self._steering)
+                queued = queued or await self._next_queued(self._follow_up)
+                if not queued:
+                    break
+                message = queued[0]
+        finally:
+            self._put_back()
+        self._supervisor.check()
+
+    async def _answer(self, first: UserMessage | CustomMessage) -> bool:
+        """Work until the agent settles. Returns whether it was aborted."""
+        self._is_active = True
+        self._retries = 0
+        outcome = "done"
+        try:
+            waiting = list(self._next_prompt)
+            added = await self._before_start(first)
+            self._add_waiting()
+            queued = [first, *waiting, *added, *await self._next_queued(self._steering)]
+            # As in pi, what is queued goes on after an error, but not after an abort.
+            while queued or outcome == "retry":
+                outcome = await self._run_agent(queued)
+                if outcome == "aborted":
+                    break
+                queued = []
+                if not self._signal.cancelled:
+                    queued = await self._next_queued(self._steering)
+                if not queued and outcome == "done":
+                    queued = await self._next_queued(self._follow_up)
+        finally:
+            self._is_active = False
+            self._forced_prompt = None
+            self._add_waiting()
+        aborted = outcome == "aborted"
+        await self._tell({"type": "agent_settled", "aborted": aborted})
+        return aborted
+
+    def _add_waiting(self, count: int | None = None) -> None:
+        for message in self._after_turn[:count]:
+            self._after_turn.remove(message)
+            self._add(message)
+
+    async def _before_start(
+        self, first: UserMessage | CustomMessage
+    ) -> list[CustomMessage]:
+        if not self._extensions.handles("before_agent_start"):
+            return []
+        event: BeforeAgentStartEvent = {
+            "type": "before_agent_start",
+            "messageType": first["role"],
+            "systemPrompt": "",
+        }
+        if first["role"] == "user":
+            event["prompt"] = _text(first)
+        else:
+            event["message"] = first
+        changes = AgentStartChanges()
+
+        def current_prompt() -> str:
+            change = self._system_change(self._active_tools())
+            changed = [*self._messages, *([change] if change else [])]
+            sections = request_system_message(changed)["sections"]
+            return "\n\n".join(filter(None, sections.values()))
+
+        await self._supervisor.finish(
+            self._extensions.before_agent_start(
+                event, self._context(), current_prompt, changes
+            )
+        )
+        self._supervisor.check()
+        self._forced_prompt = changes.system_prompt
+        return changes.messages
 
     async def _run_agent(
-        self, messages: list[UserMessage], signal: CancelSignal
-    ) -> bool:
-        """Work until there is nothing left to do. Returns whether it was aborted."""
-        start = len(self._messages)
-        self._emit({"type": "agent_start"})
-        while True:
-            self._emit({"type": "turn_start"})
+        self, messages: list[UserMessage | CustomMessage]
+    ) -> Literal["done", "aborted", "retry"]:
+        """Work until there is nothing left to do, or the provider fails."""
+        signal, start = self._signal, len(self._messages)
+        run = asyncio.current_task()
+        assert run
+        await self._tell({"type": "agent_start"})
+        for index in itertools.count():
+            await self._tell(
+                {"type": "turn_start"},
+                {"type": "turn_start", "turnIndex": index, "timestamp": _now()},
+            )
             if messages or not signal.cancelled:
-                self._declare_tools()
+                await self._declare_tools()
             for message in messages:
-                self._emit({"type": "message_start", "message": message})
-                self._record(message)
-            if signal.cancelled and (run := asyncio.current_task()):
+                await self._tell({"type": "message_start", "message": message})
+                await self._record(message)
+            others = await self._sent_messages()
+            if signal.cancelled:
                 # As in pi, a run that ends during its tools ends with an empty answer.
                 # The provider gives up at its first wait, before it sends anything.
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
             provider = PROVIDERS[model.api]
-            context = with_one_system_message(self._messages)
+            system = request_system_message(self._messages)
+            if self._forced_prompt is not None:
+                system["sections"] = {"": self._forced_prompt}
+            context = [system, *map(for_provider, others)]
             context = with_user_first(_tools.with_missing_results(context))
             context = for_model(context, model)
-            stream = provider.stream(self._client, key, model, context)
+            stream = provider.stream(self._client, key, model, context, self._prepare)
+            entry_id, transient = None, False
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
-                        self._record(with_unique_ids(event["message"], self._messages))
+                        # From the provider, whatever extensions make of the message.
+                        transient = event["transient"]
+                        _, entry_id = await self._record(
+                            with_unique_ids(event["message"], self._messages)
+                        )
                     else:
-                        self._emit(event)
+                        await self._tell(event)
+                        if signal.cancelled:
+                            # The provider missed it if handlers were running.
+                            run.cancel()
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
             assert answer["role"] == "assistant"
-            failed = answer["stopReason"] in ("error", "aborted")
+            can_retry = transient and self._retries < MAX_RETRIES
+            failed = can_retry or answer["stopReason"] in ("error", "aborted")
+            if self._retries and not can_retry and answer["stopReason"] != "error":
+                self._end_retries(answer)
             if not failed:
                 results = await self._run_tools(answer, signal)
-            self._emit({"type": "turn_end", "message": answer, "toolResults": results})
+            await self._tell(
+                {"type": "turn_end", "message": answer, "toolResults": results},
+                {
+                    "type": "turn_end",
+                    "turnIndex": index,
+                    "message": answer,
+                    "toolResults": results,
+                },
+            )
+            if can_retry and not signal.cancelled:
+                return await self._retry(answer, entry_id, start)
+            self._add_waiting()
             if failed:
                 break
             messages = []
             if not signal.cancelled:
-                messages = self._next_queued(self._steering)
+                messages = await self._next_queued(self._steering)
                 if not messages and not results:
-                    messages = self._next_queued(self._follow_up)
+                    messages = await self._next_queued(self._follow_up)
             if not messages and not results:
                 break
-        self._emit({"type": "agent_end", "messages": self._messages[start:]})
-        return signal.cancelled or answer["stopReason"] == "aborted"
+        await self._end_agent(start)
+        if self._retries:
+            self._end_retries(answer)
+        aborted = signal.cancelled or answer["stopReason"] == "aborted"
+        return "aborted" if aborted else "done"
 
-    def _declare_tools(self) -> None:
+    async def _end_agent(self, start: int, *, can_retry: bool = False) -> bool:
+        """Returns whether another run follows. As in pi, extensions are not told."""
+        messages = self._messages[start:]
+        await self._notify({"type": "agent_end", "messages": messages})
+        # A handler may have ended it all.
+        will_retry = can_retry and not self._signal.cancelled
+        self._emit({"type": "agent_end", "messages": messages, "willRetry": will_retry})
+        self._supervisor.check()
+        return will_retry
+
+    async def _retry(
+        self, failed: AssistantMessage, entry_id: str | None, start: int
+    ) -> Literal["aborted", "retry"]:
+        """Take the failed answer out of the conversation, and wait.
+
+        If the wait is cancelled, the next attempt ends as aborted before it sends
+        anything.
+        """
+        # As in pi, what comes later waits for the end of the next turn.
+        waiting = len(self._after_turn)
+        # As in pi, each attempt is a run of its own.
+        if not await self._end_agent(start, can_retry=True):
+            if self._retries:
+                self._end_retries(failed)
+            return "aborted"
+        if self._file:
+            self._file.append("context_edit", targetId=entry_id, replacement=None)
+        self._messages.pop()
+        # Not before, because it would come between the answer and its edit.
+        self._add_waiting(waiting)
+        self._retries += 1
+        seconds = RETRY_SECONDS * 2 ** (self._retries - 1)
+        self._emit(
+            {
+                "type": "auto_retry_start",
+                "attempt": self._retries,
+                "maxAttempts": MAX_RETRIES,
+                "delayMs": round(seconds * 1000),
+                "errorMessage": failed.get("errorMessage", ""),
+            }
+        )
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            # The end of the event loop cancels us too.
+            self._signal._set()
+        self._supervisor.check()
+        return "retry"
+
+    def _end_retries(self, answer: AssistantMessage) -> None:
+        failed = answer["stopReason"] == "error"
+        is_aborted = answer["stopReason"] == "aborted" or (
+            failed and self._signal.cancelled
+        )
+        end: AutoRetryEnd = {
+            "type": "auto_retry_end",
+            "success": not failed and not is_aborted,
+            "attempt": self._retries,
+        }
+        if is_aborted:
+            end["finalError"] = "Retry cancelled"
+        elif failed:
+            end["finalError"] = answer.get("errorMessage", "")
+        self._retries = 0
+        self._emit(end)
+
+    async def _sent_messages(self) -> list[AgentMessage]:
+        """The conversation as extensions want it in the next request."""
+        event: ContextEvent = {
+            "type": "context",
+            "messages": [
+                message for message in self._messages if message["role"] != "system"
+            ],
+        }
+        if self._extensions.handles("context") and not self._signal.cancelled:
+            await self._supervisor.finish(
+                self._extensions.context(event, self._context())
+            )
+            self._supervisor.check()
+        return event["messages"]
+
+    async def _prepare(self, payload: dict[str, Any]) -> dict[str, Any]:
+        """The body of a request as extensions want it."""
+        if self._extensions.handles("before_provider_request"):
+            event: BeforeProviderRequestEvent = {
+                "type": "before_provider_request",
+                "payload": payload,
+            }
+            await self._supervisor.finish(
+                self._extensions.before_provider_request(event, self._context())
+            )
+            payload = event["payload"]
+            if self._signal.cancelled:
+                # The supervisor took note of it and went on.
+                raise asyncio.CancelledError
+        return payload
+
+    async def _declare_tools(self) -> None:
         """Tell the model what became of the tools and the prompt since the last request."""
-        self._tools = {**_tools.TOOLS, **self._extensions.tools()}
+        self._tools = self._active_tools()
+        if change := self._system_change(self._tools):
+            await self._tell({"type": "message_start", "message": change})
+            await self._record(change)
+
+    def _system_change(self, tools: dict[str, RegisteredTool]) -> SystemMessage | None:
         wanted: SystemMessage = {
             "role": "system",
             "content": "",
-            "sections": _prompt_sections(self._cwd, self._tools),
-            "toolsAdded": [tool.declaration for tool in self._tools.values()],
-            "timestamp": time.time_ns() // 1_000_000,
+            "sections": _prompt_sections(self._cwd, tools),
+            "toolsAdded": [tool.declaration for tool in tools.values()],
+            "timestamp": _now(),
         }
-        if change := system_change(self._messages, wanted):
-            self._emit({"type": "message_start", "message": change})
-            self._record(change)
+        return system_change(self._messages, wanted)
 
     async def _run_tools(
         self, answer: AssistantMessage, signal: CancelSignal
@@ -544,17 +1079,16 @@ class AgentSession:
             for call in calls
         )
         results: list[ToolResultMessage] = []
-        supervisor = _Supervisor(signal, lambda: self._hurry)
+        supervisor = self._supervisor
         for batch in [[call] for call in calls] if in_order else [calls]:
             truncated = answer["stopReason"] == "length"
             for result in await self._run_batch(batch, truncated, supervisor):
                 with supervisor.keep_going():
-                    self._emit({"type": "message_start", "message": result})
+                    await self._tell({"type": "message_start", "message": result})
                 with supervisor.keep_going():
-                    self._record(result)
+                    result, _ = await self._record(result)
                 results.append(result)
-        if supervisor.failures:
-            raise supervisor.failures[0]
+        supervisor.check()
         return results
 
     async def _run_batch(
@@ -562,7 +1096,7 @@ class AgentSession:
     ) -> list[ToolResultMessage]:
         """Check the calls in order, run them together, return results in that order."""
         signal = supervisor.signal
-        ctx = ExtensionContext(self._cwd, signal)
+        ctx = self._context()
         results: dict[int, ToolResultMessage] = {}
         announced: set[int] = set()
         started: dict[int, float] = {}
@@ -629,7 +1163,7 @@ class AgentSession:
                 "toolName": call["name"],
                 **result,
                 "isError": is_error,
-                "timestamp": time.time_ns() // 1_000_000,
+                "timestamp": _now(),
             }
             if index in started:
                 duration = round((time.perf_counter() - started[index]) * 1000)
@@ -689,7 +1223,8 @@ class AgentSession:
             is_error = False
             try:
                 result = await tool.run(
-                    arguments, ToolContext(self._cwd, signal, call["id"], progress)
+                    arguments,
+                    ToolContext(self._cwd, signal, self._abort, call["id"], progress),
                 )
             except ToolError as error:
                 result, is_error = to_result(str(error)), True
@@ -788,14 +1323,20 @@ class _Supervisor:
     In the task of the run itself, an extension could swallow its cancellation.
     """
 
-    def __init__(self, signal: CancelSignal, is_hurried: Callable[[], bool]) -> None:
+    def __init__(
+        self,
+        signal: CancelSignal,
+        is_hurried: Callable[[], bool],
+        seconds: float = math.inf,
+    ) -> None:
+        """`seconds` is the time for all work, also if nothing is cancelled."""
         self.signal = signal
         self.changes: dict[asyncio.Task[Any] | None, asyncio.Event] = {}
         """Set once the tool of the task, which changes a file, has returned."""
         self._is_hurried = is_hurried
         self.failures: list[BaseException] = []
         """What subscribers and saving raised. For the caller to raise in the end."""
-        self._deadline = math.inf
+        self._deadline = asyncio.get_running_loop().time() + seconds
         self._overtime = False
 
     @contextmanager
@@ -805,6 +1346,11 @@ class _Supervisor:
         except Exception as error:  # noqa: BLE001
             self.failures.append(error)
             self.signal._set()
+
+    def check(self) -> None:
+        """Raise the first failure."""
+        if self.failures:
+            raise self.failures[0]
 
     async def finish(self, *work: Coroutine[None, None, None]) -> None:
         """Wait for the work. Once the run is cancelled, only for a limited time."""
@@ -883,12 +1429,22 @@ def _user_message(text: str) -> UserMessage:
     return {
         "role": "user",
         "content": [{"type": "text", "text": text}],
-        "timestamp": time.time_ns() // 1_000_000,
+        "timestamp": _now(),
     }
 
 
 def _text(message: UserMessage) -> str:
     return "".join(block["text"] for block in message["content"])
+
+
+def _texts(queue: list[_Queued]) -> list[str]:
+    return [
+        _text(queued.message) for queued in queue if queued.message["role"] == "user"
+    ]
+
+
+def _now() -> int:
+    return time.time_ns() // 1_000_000
 
 
 def _key(model: Model) -> str:
@@ -905,7 +1461,11 @@ def _prompt_sections(
         f"- {name}: {tool.snippet}" for name, tool in tools.items() if tool.snippet
     ]
     rules = [
-        "Use bash for file operations like ls, rg, find",
+        *(
+            ["Use bash for file operations like ls, rg, find"]
+            if "bash" in tools
+            else []
+        ),
         *(rule for tool in tools.values() for rule in tool.guidelines),
         "Be concise in your responses",
         "Show file paths clearly when working with files",
@@ -915,7 +1475,9 @@ def _prompt_sections(
     return {
         "preamble": "You are a coding assistant running inside ppi, a coding agent "
         "harness. Help users inspect files, run commands, and modify code.",
-        "tools": "<tools>\n" + "\n".join(snippets) + "\n\nAdditional tools may be "
+        "tools": "<tools>\n"
+        + ("\n".join(snippets) or "(none)")
+        + "\n\nAdditional tools may be "
         "available.\n</tools>",
         "rules": f"<rules>\n{listed}\n</rules>",
         "cwd": f"<cwd>\n{cwd}\n</cwd>",

@@ -13,16 +13,19 @@ import httpx
 from ppi._http import (
     ABORTED,
     FAILURES,
+    Prepare,
     ProviderError,
+    ReplyEnd,
     events,
     explain,
+    failure_kind,
+    is_transient,
     with_arguments,
 )
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
-    MessageEnd,
     MessageStart,
     MessageUpdate,
     TextContent,
@@ -40,8 +43,12 @@ type _Block = TextContent | ThinkingContent | ToolCall
 
 
 async def stream(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
-) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
+) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
     Cancelling it ends it with an "aborted" message, which holds the reply so far.
@@ -56,13 +63,13 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = False
+    started = transient = False
     positions: dict[int, int] = {}
     """Where the content has each output item that is not done yet."""
     arguments: dict[int, str] = {}
     """The JSON text of each tool call, by its position in the content."""
     try:
-        async with aclosing(_events(client, key, model, messages)) as replies:
+        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
             # Read past the last event to the end, so that the connection is reused.
             async for event in replies:
                 kind = event.get("type")
@@ -150,7 +157,8 @@ async def stream(
                     }
         if message["stopReason"] == "pending":
             raise ProviderError(
-                f"The {model.provider} stream ended before the reply did. Try again."
+                f"The {model.provider} stream ended before the reply did.",
+                kind="transient",
             )
         for position in positions.values():
             block = message["content"][position]
@@ -160,8 +168,12 @@ async def stream(
                     block["name"],
                 )
     except FAILURES as error:
-        failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
+        failure = explain(
+            *(error, model.provider, "OpenAI", model.address_setting, key),
+            model.key_variable,
+        )
         message = {**message, "stopReason": "error", "errorMessage": failure}
+        transient = is_transient(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     for position, text in arguments.items():
@@ -170,11 +182,15 @@ async def stream(
             message = _with_block(message, position, with_arguments(block, text))
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message}
+    yield {"type": "message_end", "message": message, "transient": transient}
 
 
 def _events(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     # shortcut: no prompt_cache_key, which could find more of the input in the cache, add
     # it when the cache is missed too often: a provider does not know the session ID.
@@ -208,6 +224,7 @@ def _events(
         f"{model.base_url}/responses",
         {"Authorization": f"Bearer {key}"} if key else {},
         request,
+        prepare,
     )
 
 
@@ -281,10 +298,11 @@ def _compact(value: object) -> str:
 
 
 def _failure(model: Model, error: object) -> ProviderError:
+    kind = failure_kind(error)
     if isinstance(error, dict):
         parts = [str(error[name]) for name in ("code", "message") if error.get(name)]
         error = ": ".join(parts) or error
-    return ProviderError(f"{model.provider} error: ", error)
+    return ProviderError(f"{model.provider} error: ", error, kind)
 
 
 def _stop_reason(

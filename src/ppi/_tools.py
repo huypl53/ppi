@@ -12,13 +12,13 @@ import threading
 import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import replace
-from typing import BinaryIO
+from dataclasses import dataclass, replace
+from typing import BinaryIO, Literal, NamedTuple
 
 from ppi import _changes
 from ppi._contract import RegisteredTool, ToolContext, ToolError, define_tool
 from ppi._signal import CancelSignal
-from ppi._types import Message, Tool, ToolCall
+from ppi._types import Message, Tool, ToolCall, describe
 
 MAX_LINES = 2000
 MAX_BYTES = 50 * 1024
@@ -32,6 +32,12 @@ HUNG_CHANGE = (
 
 IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""
+
+MAX_CAPTURE = 128 * 1024 * 1024
+"""How many bytes of its output, and of its errors, a command of an extension may write."""
+
+TERM_SECONDS = 1.0
+"""How long such a command has to clean up. A tool that is interrupted has two seconds."""
 
 
 def _builtin(
@@ -183,20 +189,142 @@ async def _bash(
         raise ToolError("Invalid timeout: must be more than 0 seconds")
     if timeout is not None and timeout > MAX_TIMEOUT:
         raise ToolError(f"Invalid timeout: maximum is {MAX_TIMEOUT} seconds")
-    loop = asyncio.get_running_loop()
     output = _Output()
+    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
+    try:
+        ended = await _run_process(
+            [shell, "-c", command], cwd, [signal], timeout, output
+        )
+    except asyncio.CancelledError:
+        # Given up while cleaning up, so nobody will read the result that names the file.
+        output.close()
+        output.delete()
+        raise
+    finally:
+        output.close()
+
+    text = output.text()
+    if ended.how in ("stopped", "cancelled"):
+        raise ToolError(f"{text}\n\nCommand aborted" if text else "Command aborted")
+    if ended.how == "timed out":
+        timed_out = f"Command timed out after {timeout} seconds"
+        if ended.had_exited:
+            timed_out += (
+                f". The shell itself exited with code {ended.status}, but processes it "
+                "left in the background kept writing output."
+            )
+        raise ToolError(f"{text}\n\n{timed_out}" if text else timed_out)
+    text = text or "(no output)"
+    if ended.status:
+        raise ToolError(f"{text}\n\nCommand exited with code {_code(ended.status)}")
+    return text
+
+
+def _code(status: int) -> int:
+    # A command that a signal ended counts as 128 and the signal, as shells do it.
+    return status if status >= 0 else 128 - status
+
+
+@dataclass(frozen=True)
+class ExecResult:
+    """How a command ended that an extension ran."""
+
+    stdout: str
+    stderr: str
+    code: int
+    """The exit code, or 128 and the number of the signal that ended the command."""
+    killed: bool
+    """Whether ppi ended it: after the timeout, the signal, or too much output."""
+    truncated: bool
+    """Whether there was too much output, so that some is missing."""
+
+
+async def execute(
+    args: list[str],
+    cwd: str,
+    signal: CancelSignal | None,
+    timeout: float | None,  # noqa: ASYNC109, the extension sets it
+) -> ExecResult:
+    full = CancelSignal()
+    out, err = _Capture(full), _Capture(full)
+    stops = [full, signal] if signal else [full]
+    try:
+        ended = await _run_process(
+            args, cwd, stops, timeout, out, err, term_seconds=TERM_SECONDS
+        )
+    except (OSError, ValueError) as error:
+        # As in pi, a command that cannot be started is one that failed.
+        return ExecResult("", describe(error), 1, killed=False, truncated=False)
+    if ended.how == "cancelled":
+        raise asyncio.CancelledError
+    return ExecResult(
+        out.data.decode("utf-8", "replace"),
+        err.data.decode("utf-8", "replace"),
+        # Output that is incomplete must not look like a success.
+        _code(ended.status) or int(full.cancelled),
+        killed=ended.how != "exited",
+        truncated=full.cancelled,
+    )
+
+
+class _Capture:
+    """Keeps output in memory, up to a limit."""
+
+    def __init__(self, full: CancelSignal) -> None:
+        self.data = bytearray()
+        self.size = 0
+        self._full = full
+
+    def add(self, data: bytes) -> None:
+        self.size += len(data)
+        self.data += data[: MAX_CAPTURE - len(self.data)]
+        if self.size > MAX_CAPTURE:
+            self._full._set()
+
+
+class _Ended(NamedTuple):
+    status: int
+    how: Literal["exited", "timed out", "stopped", "cancelled"]
+    had_exited: bool
+    """Whether the process itself was over, though others still wrote its output."""
+
+
+async def _run_process(
+    args: list[str],
+    cwd: str,
+    stops: list[CancelSignal],
+    timeout: float | None,  # noqa: ASYNC109, the caller passes it on
+    out: "_Output | _Capture",
+    err: "_Output | _Capture | None" = None,
+    *,
+    term_seconds: float = 0,
+) -> _Ended:
+    """Run a program, and end it with all it started if it takes too long or must stop.
+
+    Without `err`, its errors are part of `out`. With `term_seconds` it gets SIGTERM and
+    that time to clean up, before SIGKILL.
+    """
+    loop = asyncio.get_running_loop()
     ended = asyncio.Event()
     exited = asyncio.Event()
-    # Our own pipe, because on some Python versions a process with asyncio's pipes does
+    # Our own pipes, because on some Python versions a process with asyncio's pipes does
     # not count as finished while a background process still holds them.
-    read_end, write_end = os.pipe()
+    sinks = {}
+    write_ends = []
+    for sink in (out, err) if err else (out,):
+        read_end, write_end = os.pipe()
+        sinks[read_end] = sink
+        write_ends.append(write_end)
+    reading = set(sinks)
 
-    def receive() -> None:
+    def receive(read_end: int) -> None:
         if data := os.read(read_end, 1 << 16):
-            output.add(data)
+            sinks[read_end].add(data)
         else:
             loop.remove_reader(read_end)
-            ended.set()
+            reading.remove(read_end)
+            if not reading:
+                ended.set()
 
     def reap() -> None:
         process.wait()
@@ -206,50 +334,62 @@ async def _bash(
 
     async def finish() -> None:
         await exited.wait()
-        size = -1
-        while not ended.is_set() and size != output.size:
-            size = output.size
+        size, before = 0, -1
+        while not ended.is_set() and size != before:
+            before = size
             await _wait(ended)
+            size = sum(sink.size for sink in sinks.values())
 
-    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
     try:
         # Not asyncio's way to start it, which loses the process if it is cancelled.
         process = subprocess.Popen(  # noqa: ASYNC220
-            [shell, "-c", command],
+            args,
             cwd=cwd,
             stdin=subprocess.DEVNULL,
-            stdout=write_end,
-            stderr=subprocess.STDOUT,
+            stdout=write_ends[0],
+            stderr=write_ends[1] if err else subprocess.STDOUT,
             start_new_session=True,
         )
     except BaseException:
-        os.close(read_end)
+        for read_end in sinks:
+            os.close(read_end)
         raise
     finally:
-        os.close(write_end)
+        for write_end in write_ends:
+            os.close(write_end)
     threading.Thread(target=reap, daemon=True).start()
-    loop.add_reader(read_end, receive)
+    for read_end in sinks:
+        loop.add_reader(read_end, receive, read_end)
     finishing = asyncio.create_task(finish())
-    tasks = [finishing, asyncio.create_task(signal.wait())]
-    finished = False
-    aborted = False
+    stopping = [asyncio.create_task(stop.wait()) for stop in stops]
+    how: Literal["exited", "timed out", "stopped", "cancelled"] = "exited"
     try:
         try:
             await asyncio.wait(
-                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+                [finishing, *stopping],
+                timeout=timeout,
+                return_when=asyncio.FIRST_COMPLETED,
             )
-            finished = finishing.done()
-            aborted = not finished and signal.cancelled
+            if not finishing.done():
+                is_stopped = any(stop.cancelled for stop in stops)
+                how = "stopped" if is_stopped else "timed out"
+                if term_seconds:
+                    # What macOS says about zombies counts as gone, too.
+                    with suppress(ProcessLookupError, PermissionError):
+                        os.killpg(process.pid, signal.SIGTERM)
+                    with suppress(TimeoutError):
+                        await asyncio.wait_for(exited.wait(), term_seconds)
         except asyncio.CancelledError:
-            # The event loop is shutting down, which ends every task at once.
-            aborted = True
+            # The event loop is shutting down, which ends every task at once, or the
+            # caller has been given up.
+            how = "cancelled"
         finally:
-            for task in tasks:
+            for task in (finishing, *stopping):
                 task.cancel()
-            status = process.returncode
+            had_exited = process.returncode is not None
             # As in pi, a command that ends by itself leaves its background processes
             # running, for later commands to use.
-            alive = not finished and _kill_group(process.pid)
+            alive = how != "exited" and _kill_group(process.pid)
             await exited.wait()
             # Again, because macOS misses a process that is just being forked. Bounded,
             # because nothing can end a process that hangs in the kernel.
@@ -258,35 +398,13 @@ async def _bash(
                     break
                 await asyncio.sleep(0.01)
                 alive = _kill_group(process.pid)
-            if not finished:
+            if how != "exited":
                 await _wait(ended)
-    except asyncio.CancelledError:
-        # Given up while cleaning up, so nobody will read the result that names the file.
-        output.close()
-        output.delete()
-        raise
     finally:
-        loop.remove_reader(read_end)
-        os.close(read_end)
-        output.close()
-
-    text = output.text()
-    if aborted:
-        raise ToolError(f"{text}\n\nCommand aborted" if text else "Command aborted")
-    if not finished:
-        timed_out = f"Command timed out after {timeout} seconds"
-        if status is not None:
-            timed_out += (
-                f". The shell itself exited with code {status}, but processes it left "
-                "in the background kept writing output."
-            )
-        raise ToolError(f"{text}\n\n{timed_out}" if text else timed_out)
-    text = text or "(no output)"
-    if status:
-        # A shell that a signal ended counts as 128 and the signal, as shells do it.
-        code = status if status > 0 else 128 - status
-        raise ToolError(f"{text}\n\nCommand exited with code {code}")
-    return text
+        for read_end in sinks:
+            loop.remove_reader(read_end)
+            os.close(read_end)
+    return _Ended(process.returncode or 0, how, had_exited)
 
 
 async def _wait(event: asyncio.Event) -> None:

@@ -51,7 +51,9 @@ Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file
 
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
-Ctrl-C stops the agent, and in a conversation you can go on typing. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
+If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds, as in pi. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request, an empty account and a full context are not tried again. A `retry-after` header is not read.
+
+Ctrl-C stops the agent, also while it waits to try again, and in a conversation you can go on typing. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
 It is published as `ppi-agent`, because an unrelated project owns the name `ppi` on PyPI. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
 
@@ -88,7 +90,44 @@ def extension(pi: ExtensionAPI) -> None:
 uv run ppi -e my_extension.py -p "How many words does README.md have?"
 ```
 
-`register_tool` and `on` document the rest: a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and the other events. An application passes the same function to `create_agent_session(extensions=[extension])`.
+`register_tool` and `on` document the rest: a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and what each event is for and may change. An application passes the same function to `create_agent_session(extensions=[extension])`.
+
+Besides the events of tools, there are those of the session, the user's input, the agent, its turns and messages, and each request to the model. An extension also acts on its own:
+
+```python
+from typing import Any
+
+from ppi import ExtensionAPI, ExtensionContext, SessionStartEvent
+
+
+def extension(pi: ExtensionAPI) -> None:
+    @pi.on("session_start")
+    async def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+        pi.set_active_tools(["read", "bash"])
+        branch = await pi.exec("git", ["branch", "--show-current"], timeout=5)
+        pi.append_entry("my-extension", {"branch": branch.stdout.strip()})
+        pi.send_message(
+            {
+                "customType": "my-extension",
+                "content": f"The branch is {branch.stdout}",
+                "display": False,
+            }
+        )
+
+    @pi.events.on("budget:spent")
+    def stop(data: Any) -> None:
+        pi.send_user_message("Sum up what you have.", deliver_as="steer")
+```
+
+- `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
+- `append_entry` saves data that the model does not see. It is part of the session file, also after you continue or fork the session.
+- `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`.
+- `exec` runs a program, and `events` lets extensions talk to each other.
+- `ctx.abort()` stops the agent, as Ctrl-C does.
+
+When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end.
+
+What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
 
 An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate.
 
@@ -96,6 +135,6 @@ An extension that fails later is reported, and the agent goes on. A `tool_call` 
 
 A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
-On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end.
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
 
-Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing.
+Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing.

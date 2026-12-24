@@ -32,6 +32,10 @@ _Avoid_: Trace, log, history, transcript
 One immutable record in a **Session**, linked to its parent **Entry**. A message is one kind of **Entry**.
 _Avoid_: Event, line
 
+**Retry**:
+Sending a request again because the provider failed for now. The failed answer stays in the **Session** as an **Entry**, and is left out of the context.
+_Avoid_: Resend, reconnect
+
 **Fork**:
 A new **Session** that starts with a copy of another one, whole or up to a chosen message of the user, and names it as its parent.
 _Avoid_: Branch, clone
@@ -47,6 +51,10 @@ _Avoid_: Permission, sandbox
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.
 _Avoid_: Interrupt, interjection
+
+**Custom Message**:
+A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it.
+_Avoid_: Extension message, system message, note
 
 **Follow-up Message**:
 A message sent while the agent works, which waits until the agent would otherwise stop.

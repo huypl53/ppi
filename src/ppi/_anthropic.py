@@ -13,17 +13,20 @@ import httpx
 from ppi._http import (
     ABORTED,
     FAILURES,
+    Prepare,
     ProviderError,
+    ReplyEnd,
     check_address,
     events,
     explain,
+    is_transient,
+    stream_error,
     with_arguments,
 )
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
-    MessageEnd,
     MessageStart,
     MessageUpdate,
     TextContent,
@@ -38,8 +41,12 @@ MAX_TOKENS = 32_000
 
 
 async def stream(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
-) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
+) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
     Cancelling it ends it with an "aborted" message, which holds the reply so far.
@@ -54,12 +61,12 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = False
+    started = transient = False
     tool_input: list[str] = []
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages)) as replies:
+        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
                 kind = event["type"]
@@ -113,25 +120,33 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise ProviderError("Anthropic error: ", event["error"]["message"])
+                    raise stream_error("Anthropic", event.get("error") or event)
         if message["stopReason"] == "pending":
             raise ProviderError(
-                "The Anthropic stream ended before the reply did. Try again."
+                "The Anthropic stream ended before the reply did.", kind="transient"
             )
     except FAILURES as error:
-        failure = explain(error, "Anthropic", "Anthropic", address(model)[1], key)
+        failure = explain(
+            *(error, "Anthropic", "Anthropic", address(model)[1], key),
+            model.key_variable,
+        )
         message = {**message, "stopReason": "error", "errorMessage": failure}
+        transient = is_transient(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     if tool_input:
         message = _with_input(message, "".join(tool_input))
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message}
+    yield {"type": "message_end", "message": message, "transient": transient}
 
 
 def _events(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
     request: dict[str, object] = {
@@ -164,6 +179,7 @@ def _events(
         f"{address(model)[0].rstrip('/')}/v1/messages",
         {"x-api-key": key, "anthropic-version": "2026-10-21"},
         request,
+        prepare,
     )
 
 
