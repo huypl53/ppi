@@ -388,8 +388,7 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
             for block in content:
                 if block["type"] == "toolCall":
                     block = block.copy()
-                    if is_foreign:
-                        block["id"] = _call_id(_own_id(block["id"], api), model)
+                    block["id"] = _sent_id(block["id"], api, model, is_foreign)
                     if block["name"] not in declared:
                         name = re.sub("[^a-zA-Z0-9_-]", "_", block["name"])[:64]
                         block["name"] = name or "unnamed"
@@ -397,13 +396,24 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
                     block: TextContent = {"type": "text", "text": block["text"]}
                 if block["type"] != "thinking" or not is_foreign:
                     message["content"].append(block)
-        elif message["role"] == "toolResult" and is_foreign:
+        elif message["role"] == "toolResult":
             # Results follow the answer that asked for them.
             message = message.copy()
-            own = _own_id(message["toolCallId"], api)
-            message["toolCallId"] = _call_id(own, model)
+            id_ = message["toolCallId"]
+            message["toolCallId"] = _sent_id(id_, api, model, is_foreign)
         result.append(message)
     return result
+
+
+def _sent_id(id_: str, api: str, model: Model, is_foreign: bool) -> str:
+    """The ID as the API takes it, also if a session file has an impossible one."""
+    own = _own_id(id_, api)
+    if is_foreign:
+        return _call_id(own, model)
+    if model.api == "openai-completions":
+        # Only OpenAI has a rule. The other servers accept what they gave.
+        return id_
+    return _call_id(own, model) + id_.removeprefix(own)
 
 
 def _own_id(id_: str, api: str) -> str:

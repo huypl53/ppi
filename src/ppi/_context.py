@@ -321,7 +321,10 @@ def _failed(message: Message) -> bool:
 def _answer_block(raw: Entry) -> Entry | None:
     match raw.get("type"):
         case "text":
-            return {**raw, "text": _text(raw.get("text"))}
+            block = {**raw, "text": _text(raw.get("text"))}
+            if not isinstance(raw.get("textSignature"), str):
+                block.pop("textSignature", None)
+            return block
         case "thinking":
             block = {**raw, "thinking": _text(raw.get("thinking"))}
             if not isinstance(raw.get("thinkingSignature"), str):
@@ -381,7 +384,7 @@ def _user(content: list[TextContent], timestamp: int) -> UserMessage:
 def _usage(value: object) -> Usage:
     raw = _object(value)
     cost = _object(raw.get("cost"))
-    return {
+    usage: Usage = {
         "input": _count(raw.get("input")),
         "output": _count(raw.get("output")),
         "cacheRead": _count(raw.get("cacheRead")),
@@ -395,6 +398,9 @@ def _usage(value: object) -> Usage:
             "total": _number(cost.get("total")),
         },
     }
+    if "reasoning" in raw:
+        usage["reasoning"] = _count(raw["reasoning"])
+    return usage
 
 
 def _time(value: object) -> int:

@@ -15,6 +15,10 @@ from fake_server import (
     anthropic_reply,
     anthropic_tools,
     openai_reply,
+    responses_call,
+    responses_message,
+    responses_reasoning,
+    responses_reply,
 )
 from real_pi import FIXTURES, VERSION, run_pi
 from test_cli import PPI, run
@@ -36,6 +40,13 @@ USAGE = {
     **{"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3},
     "cost": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "total": 2},
 }
+
+LUNA = "openai/gpt-6-luna"
+
+
+@pytest.fixture(autouse=True)
+def openai_key(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setenv("OPENAI_API_KEY", "dummy-key")
 
 
 async def talk(*prompts: str, file: Path | None = None, **options: Any) -> Path:
@@ -586,7 +597,7 @@ async def test_images_become_a_note(server: FakeServer, tmp_path: Path) -> None:
     assert "AAAA" in info.path.read_text(encoding="utf-8")
 
 
-@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "local/m"])
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "local/m", LUNA])
 async def test_broken_conversation_is_valid_for_every_provider(
     server: FakeServer, tmp_path: Path, model: str
 ) -> None:
@@ -615,13 +626,18 @@ async def test_broken_conversation_is_valid_for_every_provider(
             {"type": "toolCall", "id": 7, "arguments": "x"},
         ),
     )
-    settings = {"providers": {"local": {"baseUrl": f"{server.url}/v1"}}}
     is_anthropic = model.startswith("anthropic")
-    server.reply(*(anthropic_reply if is_anthropic else openai_reply)("Sure"))
+    if model == LUNA:
+        server.reply(*responses_reply(responses_message("msg_1", "Sure")))
+    else:
+        server.reply(*(anthropic_reply if is_anthropic else openai_reply)("Sure"))
     path = import_session(source)
-    await talk("Go on", file=path, model=model, settings=settings)
+    options = openai_options(server)
+    await talk("Go on", file=path, **options | {"model": model})
     assert read(path)[-1]["message"]["stopReason"] == "stop"
-    messages = server.requests[-1].body["messages"]
+    body = server.requests[-1].body
+    # In the shape of chat completions, to check both in the same way.
+    messages = body["messages"] if "messages" in body else as_chat(body["input"])
 
     waiting: list[str] = []
     seen: list[str] = []
@@ -651,6 +667,219 @@ async def test_broken_conversation_is_valid_for_every_provider(
     first = next(message for message in messages if message["role"] != "system")
     assert first["role"] == "user"
     assert "aborted" not in str(messages)
+
+
+def openai_options(server: FakeServer) -> dict[str, Any]:
+    address = {"baseUrl": f"{server.url}/v1"}
+    settings = {"providers": {"local": address, "openai": address}}
+    return {"model": LUNA, "settings": settings}
+
+
+def as_chat(items: list[Any]) -> list[Any]:
+    messages: list[Any] = []
+    for item in items:
+        if item.get("type") == "function_call":
+            messages.append(
+                {"role": "assistant", "tool_calls": [{"id": item["call_id"]}]}
+            )
+        elif item.get("type") == "function_call_output":
+            result = {"tool_call_id": item["call_id"], "content": item["output"]}
+            messages.append({"role": "tool", **result})
+        else:
+            messages.append(item)
+    # Calls in a row are of one answer.
+    for index in range(len(messages) - 1, 0, -1):
+        if "tool_calls" in messages[index] and "tool_calls" in messages[index - 1]:
+            messages[index - 1]["tool_calls"] += messages.pop(index)["tool_calls"]
+    return messages
+
+
+async def luna_talk(server: FakeServer) -> Path:
+    """Two turns with encrypted reasoning: one with a call, and one with a text."""
+    server.reply(
+        *responses_reply(
+            responses_reasoning("rs_1", "Hm"),
+            responses_message("msg_1", "Let me look", phase="commentary"),
+            responses_call("fc_1", "call_a", "bash", '{"command": "echo hi"}'),
+        )
+    )
+    final = responses_message("msg_2", "Done", phase="final_answer")
+    server.reply(*responses_reply(responses_reasoning("rs_2"), final))
+    return await talk("Hi", **openai_options(server))
+
+
+async def test_encrypted_reasoning_survives_saving_and_resuming(
+    server: FakeServer,
+) -> None:
+    path = await luna_talk(server)
+    sent = server.requests[-1].body["input"]
+    async with await create_agent_session(
+        session_file=path, **openai_options(server)
+    ) as session:
+        saved = [e["message"] for e in read(path) if e["type"] == "message"]
+        assert session.messages[1:] == saved[1:]
+    for copy in (import_session(path), path):
+        server.reply(*responses_reply(responses_message("msg_3", "Bye")))
+        await talk("More", file=copy, **openai_options(server))
+        # The fake server refuses reasoning that is not exactly what it gave.
+        assert read(copy)[-1]["message"]["stopReason"] == "stop"
+        items = server.requests[-1].body["input"]
+        assert items[: len(sent)] == sent
+        assert items[len(sent) :] == [
+            responses_reasoning("rs_2"),
+            responses_message("msg_2", "Done", phase="final_answer"),
+            {"role": "user", "content": [{"type": "input_text", "text": "More"}]},
+        ]
+
+
+NO_SIGNATURE = [
+    *("", "{", "null", "{}", "msg_1", "[" * 100_000),
+    *('{"type": "reasoning"}', '{"type": "message", "id": "rs_1", "summary": []}'),
+    '{"type": "reasoning", "id": 5, "summary": [], "encrypted_content": "x"}',
+    '{"type": "reasoning", "id": "rs_1", "summary": 5, "encrypted_content": "x"}',
+    '{"type": "reasoning", "id": "rs_1", "summary": [5], "encrypted_content": "x"}',
+    '{"type": "reasoning", "id": "rs_1", "summary": [], "encrypted_content": null}',
+    '{"v": 1, "id": 5, "phase": 5}',
+    '{"v": 1, "id": "msg_/", "phase": "other"}',
+    *(None, 5),
+]
+
+
+@pytest.mark.parametrize("field", ["thinkingSignature", "textSignature"])
+@pytest.mark.parametrize(
+    "value", [pytest.param(v, id=str(v)[:80] or "empty") for v in NO_SIGNATURE]
+)
+async def test_malformed_signature_is_like_a_missing_one(
+    server: FakeServer, tmp_path: Path, field: str, value: object
+) -> None:
+    entries = read(await luna_talk(server))
+    for entry in entries:
+        for block in entry.get("message", {}).get("content", []):
+            if field in block:
+                block[field] = value
+    source = tmp_path / "source.jsonl"
+    lines = [json.dumps(entry) + "\n" for entry in entries]
+    source.write_text("".join(lines), encoding="utf-8")
+    server.reply(*responses_reply(responses_message("msg_3", "Bye")))
+    path = import_session(source)
+    await talk("More", file=path, **openai_options(server))
+    assert read(path)[-1]["message"].get("errorMessage") is None
+    items = server.requests[-1].body["input"]
+    said = [item["content"] for item in items if item.get("role") == "assistant"]
+    calls = [item for item in items if item.get("type") == "function_call"]
+    assert [call["call_id"] for call in calls] == ["call_a"]
+    reasoning = [item for item in items if item.get("type") == "reasoning"]
+    if field == "textSignature":
+        assert said == ["Let me look", "Done"]
+        assert len(reasoning) == 2
+        assert not any("phase" in item for item in items)
+    else:
+        assert len(said) == 2
+        # What followed the reasoning may only come back with it, or as something new.
+        assert not reasoning
+        assert not any("id" in item for item in items)
+
+
+async def test_item_ids_of_an_import_are_sent_once(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """Some servers give every reply the same ones, and OpenAI refuses that."""
+    entries = read(await luna_talk(server))
+    messages = [
+        {"type": "message", "message": entry["message"]}
+        for entry in entries
+        if entry["type"] == "message" and entry["message"]["role"] != "system"
+    ]
+    path = import_session(write(tmp_path / "source.jsonl", *messages, *messages))
+    server.reply(*responses_reply(responses_message("msg_3", "Bye")))
+    await talk("More", file=path, **openai_options(server))
+    assert read(path)[-1]["message"].get("errorMessage") is None
+    items = server.requests[-1].body["input"]
+    ids = [item["id"] for item in items if "id" in item]
+    assert ids == ["rs_1", "msg_1", "fc_1", "rs_2", "msg_2"]
+    assert sum(item.get("type") == "function_call" for item in items) == 2
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "local/m", LUNA])
+@pytest.mark.parametrize("same_message", [True, False])
+async def test_calls_that_share_an_id_get_their_own_results(
+    server: FakeServer, tmp_path: Path, model: str, same_message: bool
+) -> None:
+    ids = ["call_1|fc_1", "call_1|fc_2", "call_1"]
+    author = {"api": "openai-responses", "provider": "openai", "model": "gpt-6-luna"}
+    results = [result(id_, text(id_)) for id_ in ids]
+    if same_message:
+        entries = [answer(*map(call, ids), stop="toolUse", **author), *results[::-1]]
+    else:
+        entries = []
+        for id_, output in zip(ids, results, strict=True):
+            entries += [answer(call(id_), stop="toolUse", **author), output]
+    path = import_session(write(tmp_path / "source.jsonl", user("Hi"), *entries))
+    if model == LUNA:
+        server.reply(*responses_reply(responses_message("msg_1", "Sure")))
+    elif model == "local/m":
+        server.reply(*openai_reply("Sure"))
+    else:
+        server.reply(*anthropic_reply("Sure"))
+    await talk("Go on", file=path, **openai_options(server) | {"model": model})
+    assert read(path)[-1]["message"]["stopReason"] == "stop"
+    body = server.requests[-1].body
+    messages = body["messages"] if "messages" in body else as_chat(body["input"])
+    called: list[str] = []
+    outputs: dict[str, str] = {}
+    for message in messages:
+        blocks = message["content"] if isinstance(message.get("content"), list) else []
+        called += [c["id"] for c in message.get("tool_calls") or []]
+        called += [b["id"] for b in blocks if b["type"] == "tool_use"]
+        if message["role"] == "tool":
+            outputs[message["tool_call_id"]] = message["content"]
+        for block in blocks:
+            if block["type"] == "tool_result":
+                outputs[block["tool_use_id"]] = block["content"]
+    assert len(set(called)) == 3
+    assert [outputs[id_] for id_ in called] == ids
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", LUNA])
+async def test_call_id_that_the_api_refuses_is_replaced(
+    server: FakeServer, tmp_path: Path, model: str
+) -> None:
+    """Also if the file says that the same model gave it."""
+    provider, id_ = model.split("/")
+    api = "openai-responses" if model == LUNA else "anthropic-messages"
+    author = {"api": api, "provider": provider, "model": id_}
+    bad = ["a b", "ä", "x" * 65]
+    entries = [answer(*map(call, bad), stop="toolUse", **author)]
+    entries += [result(id_, text("ok")) for id_ in bad]
+    path = import_session(write(tmp_path / "source.jsonl", user("Hi"), *entries))
+    if model == LUNA:
+        server.reply(*responses_reply(responses_message("msg_1", "Sure")))
+    else:
+        server.reply(*anthropic_reply("Sure"))
+    await talk("Go on", file=path, **openai_options(server) | {"model": model})
+    assert read(path)[-1]["message"].get("errorMessage") is None
+    body = json.dumps(server.requests[-1].body, ensure_ascii=False)
+    assert not any(f'"{id_}"' in body for id_ in bad)
+
+
+async def test_removed_section_is_not_sent_to_the_responses_api(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    def system(sections: dict[str, str | None]) -> Entry:
+        message = {"role": "system", "content": "", "sections": sections}
+        return {"type": "message", "message": message}
+
+    source = write(
+        *(tmp_path / "pi.jsonl", system({"old": "Old"}), user("Hi")),
+        system({"old": None, "never": None}),
+    )
+    server.reply(*responses_reply(responses_message("msg_1", "Sure")))
+    path = import_session(source)
+    await talk("Go on", file=path, **openai_options(server))
+    assert read(path)[-1]["message"]["stopReason"] == "stop"
+    prompt = server.requests[-1].body["input"][0]["content"]
+    assert prompt.startswith("You are a coding assistant")
+    assert "Old" not in prompt
 
 
 async def test_nonsense_in_entries_does_no_harm(
