@@ -1144,11 +1144,14 @@ def _flat(text: str) -> str:
 
 def _describe_call(name: str, arguments: dict[str, object]) -> str:
     """The first argument, such as the command or the path, and the start of the rest."""
+    values = list(arguments.values())
     texts = [
         value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
-        for value in arguments.values()
+        for value in values
     ]
-    parts = [_shorten(text, 1000) for text in texts[:1]]
+    # A list or an object is hard to read, and its result says more.
+    limit = 1000 if isinstance(next(iter(values), None), str) else 60
+    parts = [_shorten(text, limit) for text in texts[:1]]
     for key, text in list(zip(arguments, texts, strict=True))[1:]:
         parts.append(f"{key}={_shorten(_flat(text), 60)}")
     return " ".join([name, *parts])

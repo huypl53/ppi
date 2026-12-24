@@ -45,7 +45,11 @@ from ppi import (
     SessionBusyError,
     SessionClosedError,
     SessionFileError,
+    SessionStartEvent,
     ToolContext,
+    ToolInfo,
+    TurnEndEvent,
+    TurnStartEvent,
     create_agent_session,
     fork_session,
 )
@@ -575,6 +579,60 @@ async def test_second_message_waits_for_the_first_answer(
         await it.session.wait_for_idle()
     assert [text for _, text in it.said] == [*before, "one", "One", "two", "Two"]
     assert not it.errors
+
+
+async def test_an_extension_takes_back_only_its_own_messages(
+    server: FakeServer,
+) -> None:
+    found: list[bool] = []
+
+    def one(pi: ExtensionAPI) -> None:
+        @pi.on("turn_end")
+        def _(event: TurnEndEvent, _: ExtensionContext) -> None:
+            if event["turnIndex"] == 0:
+                pi.send_user_message("gone", deliver_as="steer")
+                pi.send_message(
+                    {"customType": "x", "content": "gone", "display": True},
+                    deliver_as="followUp",
+                )
+                found.extend([pi.clear_queue(), pi.clear_queue()])
+
+    def two(pi: ExtensionAPI) -> None:
+        @pi.on("turn_start")
+        def _(event: TurnStartEvent, _: ExtensionContext) -> None:
+            if event["turnIndex"] == 0:
+                pi.send_user_message("stays", deliver_as="followUp")
+
+    for text in ("One", "Two"):
+        server.reply(*anthropic_reply(text))
+    async with await create_agent_session(extensions=[one, two]) as session:
+        await session.prompt("Hi")
+        texts = [m["content"] for m in session.messages if m["role"] == "user"]
+    assert found == [True, False]
+    assert [content[0]["text"] for content in texts] == ["Hi", "stays"]
+
+
+async def test_an_extension_can_tell_whose_tools_there_are(server: FakeServer) -> None:
+    found: list[list[ToolInfo]] = []
+
+    def own(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        def bash(command: str) -> str:
+            """In a sandbox."""
+            return command
+
+        @pi.on("session_start")
+        def _(_: SessionStartEvent, __: ExtensionContext) -> None:
+            pi.set_active_tools([])
+            found.append(pi.get_all_tools())
+
+    async with await create_agent_session(
+        extensions=[own], tools=["read", "bash"]
+    ) as session:
+        (name,) = session.extensions
+    (read, bash) = found[0]
+    assert (read.name, read.extension) == ("read", None)
+    assert bash == ToolInfo("bash", "In a sandbox.", name)
 
 
 async def test_second_message_steers_or_must_say_when(server: FakeServer) -> None:

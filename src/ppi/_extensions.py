@@ -177,6 +177,16 @@ class FlagInfo:
     """As in `ExtensionError`."""
 
 
+@dataclass(frozen=True)
+class ToolInfo:
+    """A tool that the model can have. See `ExtensionAPI.get_all_tools`."""
+
+    name: str
+    description: str
+    extension: str | None
+    """The one whose tool it is, as in `ExtensionError`. None for a tool of ppi itself."""
+
+
 type Flags = Mapping[str, bool | str]
 type FlagChooser = Callable[[list[FlagInfo]], Flags]
 
@@ -673,7 +683,8 @@ class ExtensionAPI:
         before its next answer, with `followUp` once it would otherwise stop, and with
         `nextTurn` together with the next prompt. As in pi, that one is lost if the
         session closes before. With `trigger_turn=False` it is only
-        added at the end of the turn, and does not make the agent go on.
+        added at the end of the turn, or of a compaction that runs, and does not make the
+        agent go on.
 
         If the agent does not work, the message is added at once. The model answers it
         only with `trigger_turn=True`. `nextTurn` waits for the next prompt here, too.
@@ -693,6 +704,15 @@ class ExtensionAPI:
         source "extension". What goes wrong then is reported.
         """
         self._session._send_user_message(self._name, text, deliver_as)
+
+    def clear_queue(self) -> bool:
+        """Take back what this extension has sent and the agent has not got to yet.
+
+        Returns whether there was anything. That is what waits as `steer` or `followUp`,
+        which stays after an interrupt and would come with the next prompt. What was sent
+        with `nextTurn` stays.
+        """
+        return self._session._clear_queue_of(self._name)
 
     def append_entry(self, custom_type: str, data: object = None) -> None:
         """Save data in the session. It must fit in JSON. The model does not see it.
@@ -742,6 +762,17 @@ class ExtensionAPI:
     def get_active_tools(self) -> list[str]:
         """The names of the tools that the model may call."""
         return list(self._session._active_tools())
+
+    def get_all_tools(self) -> list[ToolInfo]:
+        """The tools of ppi and of all extensions, also those that are not active.
+
+        If several have the same name, it is the one that counts. Those that `--tools`
+        leaves out are missing.
+        """
+        return [
+            ToolInfo(name, tool.declaration["description"], tool.extension)
+            for name, tool in self._session._all_tools().items()
+        ]
 
     def set_active_tools(self, names: Sequence[str]) -> None:
         """Choose the tools that the model may call from the next turn on.
