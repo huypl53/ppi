@@ -282,6 +282,12 @@ def _system_message(cwd: str) -> SystemMessage:
             "tools": f"<tools>\n{snippets}\n</tools>",
             "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
             "- Use read to examine files instead of cat or sed.\n"
+            "- Use edit for targeted changes. Batch changes to one file in a single "
+            "call.\n"
+            "- Each edits[].oldText must exactly and uniquely match the original file. "
+            "Keep matches short and non-overlapping; merge nearby changes without "
+            "including large unchanged regions.\n"
+            "- Use write only for new files or complete rewrites.\n"
             "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n</rules>",
             "cwd": f"<cwd>\n{cwd}\n</cwd>",

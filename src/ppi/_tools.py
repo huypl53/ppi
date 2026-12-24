@@ -14,8 +14,9 @@ from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import BinaryIO
+from typing import Any, BinaryIO
 
+from ppi import _changes
 from ppi._types import Message, Tool, ToolCall
 
 MAX_LINES = 2000
@@ -47,17 +48,20 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
         raise ToolError(
             f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
         )
-    # shortcut: knows only the flat strings and numbers of the built-in tools, replace
+    # shortcut: knows only the strings, numbers and lists of the built-in tools, replace
     # it with a schema validator when extensions bring their own (issue #7).
     parameters = TOOLS[name].declaration["parameters"]
     arguments: dict[str, object] = {}
     errors: list[str] = []
     for key, schema in parameters["properties"].items():
         value = call["arguments"].get(key)
-        if schema["type"] == "number" and isinstance(value, str):
+        if schema["type"] in ("number", "array") and isinstance(value, str):
             # As in pi, because models often send "5" for 5.
             with suppress(ValueError, RecursionError):
                 value = json.loads(value)
+        if schema["type"] == "array" and isinstance(value, dict):
+            # Also as in pi, for models that send a single item without its list.
+            value = [value]
         if value is None:
             if key in parameters["required"]:
                 errors.append(f"  - {key}: is required")
@@ -67,6 +71,8 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
             isinstance(value, bool) or not isinstance(value, int | float)
         ):
             errors.append(f"  - {key}: must be a number")
+        elif schema["type"] == "array" and (wrong := _wrong_items(key, value, schema)):
+            errors += wrong
         else:
             arguments[key] = value
     if errors:
@@ -76,6 +82,22 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
             + f"\n\nReceived arguments:\n{json.dumps(call['arguments'])}"
         )
     return arguments
+
+
+def _wrong_items(key: str, items: object, schema: dict[str, Any]) -> list[str]:
+    if not isinstance(items, list):
+        return [f"  - {key}: must be an array"]
+    errors: list[str] = []
+    for index, item in enumerate(items):
+        if not isinstance(item, dict):
+            errors.append(f"  - {key}.{index}: must be an object")
+            continue
+        errors += [
+            f"  - {key}.{index}.{name}: must be a string"
+            for name in schema["items"]["required"]
+            if not isinstance(item.get(name), str)
+        ]
+    return errors
 
 
 async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
@@ -462,6 +484,17 @@ TOOLS = {
             },
             snippet="Execute bash commands (ls, grep, find, etc.)",
             run=_bash,
+        ),
+        _BuiltinTool(
+            declaration=_changes.EDIT,
+            snippet="Make precise file edits with exact text replacement, including "
+            "multiple disjoint edits in one call",
+            run=_changes.edit,
+        ),
+        _BuiltinTool(
+            declaration=_changes.WRITE,
+            snippet="Create or overwrite files",
+            run=_changes.write,
         ),
     ]
 }
