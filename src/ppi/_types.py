@@ -194,6 +194,19 @@ class AgentSettled(TypedDict):
     aborted: bool
 
 
+class QueuedMessages(TypedDict):
+    """The texts of the user that wait to be sent, in order."""
+
+    steering: list[str]
+    followUp: list[str]
+
+
+class QueueUpdate(QueuedMessages):
+    """Only for subscribers: a message was queued, sent or cleared."""
+
+    type: Literal["queue_update"]
+
+
 type AgentEvent = (
     AgentStart
     | TurnStart
@@ -206,6 +219,7 @@ type AgentEvent = (
     | TurnEnd
     | AgentEnd
     | AgentSettled
+    | QueueUpdate
 )
 
 

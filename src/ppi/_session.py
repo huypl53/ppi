@@ -7,7 +7,7 @@ import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from pathlib import Path
-from typing import Any, Self
+from typing import Any, Literal, Self
 
 import httpx
 
@@ -38,6 +38,7 @@ from ppi._types import (
     Message,
     ModelNotFoundError,
     PpiError,
+    QueuedMessages,
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
@@ -174,6 +175,8 @@ class AgentSession:
         self._messages = restored.messages
         self._usage = restored.usage
         self._name = restored.name
+        self._steering: list[UserMessage] = []
+        self._follow_up: list[UserMessage] = []
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
         self._signal = CancelSignal()
@@ -267,8 +270,16 @@ class AgentSession:
 
         return unsubscribe
 
-    async def prompt(self, text: str) -> None:
+    async def prompt(
+        self,
+        text: str,
+        *,
+        streaming_behavior: Literal["steer", "followUp"] | None = None,
+    ) -> None:
         """Send a message and return once the agent has settled.
+
+        If it is still working, this raises SessionBusyError, unless `streaming_behavior`
+        says how to queue the message: then it does that and returns at once.
 
         As in pi, a provider failure is not raised: the last message then has the
         stopReason "error" and an errorMessage. A message that cannot be saved raises
@@ -282,9 +293,13 @@ class AgentSession:
                 "This session is closed. Create a new one to send a prompt."
             )
         if self._run and not self._run.done():
-            raise SessionBusyError(
-                "The session is still answering another prompt. Wait for that one first."
-            )
+            if not streaming_behavior:
+                raise SessionBusyError(
+                    "The session is still answering another prompt. Wait for that one "
+                    "first, or pass streaming_behavior to queue this one."
+                )
+            self._enqueue(text, streaming_behavior)
+            return
         self._key = _key(self._model)
         signal = self._signal = CancelSignal()
         self._hurry = False
@@ -308,12 +323,52 @@ class AgentSession:
         if self._closed and signal.cancelled:
             raise SessionClosedError("The session was closed during the prompt.")
 
+    async def steer(self, text: str) -> None:
+        """Queue a message that the model gets before its next answer.
+
+        That is after the tools of the current one have run. As in pi, it gets one such
+        message at a time. If no prompt runs, the message is sent along with the next one.
+        """
+        self._enqueue(text, "steer")
+
+    async def follow_up(self, text: str) -> None:
+        """Queue a message that is sent once the agent would otherwise stop.
+
+        Messages from `steer` go first. If no prompt runs, it waits for the next one.
+        """
+        self._enqueue(text, "followUp")
+
+    def get_steering_messages(self) -> list[str]:
+        """The messages from `steer` that have not been sent yet."""
+        return [_text(message) for message in self._steering]
+
+    def get_follow_up_messages(self) -> list[str]:
+        """The messages from `follow_up` that have not been sent yet."""
+        return [_text(message) for message in self._follow_up]
+
+    def clear_queue(self) -> QueuedMessages:
+        """Drop the messages that have not been sent yet, and return them.
+
+        A user interface can give them back to the user, for example before it aborts.
+        """
+        cleared: QueuedMessages = {
+            "steering": self.get_steering_messages(),
+            "followUp": self.get_follow_up_messages(),
+        }
+        self._steering.clear()
+        self._follow_up.clear()
+        self._emit_queue()
+        return cleared
+
     async def abort(self) -> None:
         """Stop a running prompt, and return once the agent has settled.
 
         Tools get two seconds to clean up and return, and a change to a file that has
         begun gets five more. As in pi, the prompt then returns normally, and the last
         message has the stopReason "aborted".
+
+        As in pi, queued messages stay queued and are sent with the next prompt. Call
+        `clear_queue()` first if the user should decide about them. Closing drops them.
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
@@ -365,6 +420,32 @@ class AgentSession:
         for listener in list(self._listeners):
             listener(event)
 
+    def _emit_queue(self) -> None:
+        self._emit(
+            {
+                "type": "queue_update",
+                "steering": self.get_steering_messages(),
+                "followUp": self.get_follow_up_messages(),
+            }
+        )
+
+    def _enqueue(self, text: str, behavior: Literal["steer", "followUp"]) -> None:
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to send a message."
+            )
+        queue = self._steering if behavior == "steer" else self._follow_up
+        queue.append(_user_message(text))
+        self._emit_queue()
+
+    def _next_queued(self, queue: list[UserMessage]) -> list[UserMessage]:
+        """Take the first message out, because as in pi each one gets its own turn."""
+        if not queue:
+            return []
+        message = queue.pop(0)
+        self._emit_queue()
+        return [message]
+
     def _record(self, message: Message) -> None:
         """Save a message, and only then tell the subscribers, who may fail."""
         if self._file:
@@ -379,18 +460,29 @@ class AgentSession:
         self._emit({"type": "message_end", "message": message})
 
     async def _answer(self, text: str, signal: CancelSignal) -> None:
+        queued = [_user_message(text), *self._next_queued(self._steering)]
+        aborted = False
+        # As in pi, what is queued goes on after an error, but not after an abort.
+        while queued and not aborted:
+            aborted = await self._run_agent(queued, signal)
+            if not aborted:
+                queued = self._next_queued(self._steering)
+                queued = queued or self._next_queued(self._follow_up)
+        self._emit({"type": "agent_settled", "aborted": aborted})
+
+    async def _run_agent(
+        self, messages: list[UserMessage], signal: CancelSignal
+    ) -> bool:
+        """Work until there is nothing left to do. Returns whether it was aborted."""
         start = len(self._messages)
-        user: UserMessage = {
-            "role": "user",
-            "content": [{"type": "text", "text": text}],
-            "timestamp": time.time_ns() // 1_000_000,
-        }
         self._emit({"type": "agent_start"})
-        self._emit({"type": "turn_start"})
-        self._declare_tools()
-        self._emit({"type": "message_start", "message": user})
-        self._record(user)
         while True:
+            self._emit({"type": "turn_start"})
+            if messages or not signal.cancelled:
+                self._declare_tools()
+            for message in messages:
+                self._emit({"type": "message_start", "message": message})
+                self._record(message)
             if signal.cancelled and (run := asyncio.current_task()):
                 # As in pi, a run that ends during its tools ends with an empty answer.
                 # The provider gives up at its first wait, before it sends anything.
@@ -398,10 +490,10 @@ class AgentSession:
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
             provider = PROVIDERS[model.api]
-            messages = with_one_system_message(self._messages)
-            messages = with_user_first(_tools.with_missing_results(messages))
-            messages = for_model(messages, model)
-            stream = provider.stream(self._client, key, model, messages)
+            context = with_one_system_message(self._messages)
+            context = with_user_first(_tools.with_missing_results(context))
+            context = for_model(context, model)
+            stream = provider.stream(self._client, key, model, context)
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
@@ -411,17 +503,21 @@ class AgentSession:
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
             assert answer["role"] == "assistant"
-            if answer["stopReason"] not in ("error", "aborted"):
+            failed = answer["stopReason"] in ("error", "aborted")
+            if not failed:
                 results = await self._run_tools(answer, signal)
             self._emit({"type": "turn_end", "message": answer, "toolResults": results})
-            if not results:
+            if failed:
                 break
-            self._emit({"type": "turn_start"})
+            messages = []
             if not signal.cancelled:
-                self._declare_tools()
+                messages = self._next_queued(self._steering)
+                if not messages and not results:
+                    messages = self._next_queued(self._follow_up)
+            if not messages and not results:
+                break
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
-        aborted = answer["stopReason"] == "aborted"
-        self._emit({"type": "agent_settled", "aborted": aborted})
+        return signal.cancelled or answer["stopReason"] == "aborted"
 
     def _declare_tools(self) -> None:
         """Tell the model what became of the tools and the prompt since the last request."""
@@ -781,6 +877,18 @@ class _Supervisor:
         errors = [task.exception() for task in done if not task.cancelled()]
         self.failures += [error for error in errors if error]
         return any(errors)
+
+
+def _user_message(text: str) -> UserMessage:
+    return {
+        "role": "user",
+        "content": [{"type": "text", "text": text}],
+        "timestamp": time.time_ns() // 1_000_000,
+    }
+
+
+def _text(message: UserMessage) -> str:
+    return "".join(block["text"] for block in message["content"])
 
 
 def _key(model: Model) -> str:

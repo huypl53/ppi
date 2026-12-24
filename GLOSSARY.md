@@ -43,3 +43,11 @@ _Avoid_: Open, convert
 **Project Trust**:
 The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
 _Avoid_: Permission, sandbox
+
+**Steering Message**:
+A message sent while the agent works, which the model gets before its next answer.
+_Avoid_: Interrupt, interjection
+
+**Follow-up Message**:
+A message sent while the agent works, which waits until the agent would otherwise stop.
+_Avoid_: Next prompt, pending prompt
