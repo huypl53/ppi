@@ -4,8 +4,9 @@ import asyncio
 import itertools
 import os
 import sys
-import types
 from collections.abc import Awaitable, Callable
+from importlib.machinery import SourceFileLoader
+from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from typing import Any, Literal, overload
 
@@ -332,8 +333,10 @@ def _from_file(name: str) -> Extension:
     path = Path(name).expanduser()
     # Compiled here, because an import would leave a `__pycache__` next to the file and
     # trust an outdated one. Each load is a new module, with its own state.
-    module = types.ModuleType(f"ppi_extension_{next(_modules)}")
-    module.__file__ = str(path.absolute())
+    loader = SourceFileLoader(f"ppi_extension_{next(_modules)}", str(path.absolute()))
+    spec = spec_from_loader(loader.name, loader)
+    assert spec
+    module = module_from_spec(spec)
     code = compile(path.read_bytes(), name, "exec")
     # Dataclasses, among others, look up their module there.
     sys.modules[module.__name__] = module
