@@ -68,6 +68,13 @@ class FakeServer:
                 except ConnectionError:
                     self.close_connection = True
 
+            def do_CONNECT(self) -> None:
+                """Record what a client that uses this server as its proxy wanted."""
+                fake.requests.append(Request(self.path, dict(self.headers), None))
+                self.send_error(502)
+
+            do_GET = do_CONNECT
+
             def _send(self, reply: Reply) -> None:
                 self.send_response(reply.status)
                 self.send_header("Content-Type", reply.content_type)

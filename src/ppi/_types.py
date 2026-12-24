@@ -32,6 +32,15 @@ class Usage(TypedDict):
     cost: Cost
 
 
+class SystemMessage(TypedDict):
+    """The system prompt, in named sections that together are what the model gets."""
+
+    role: Literal["system"]
+    content: str
+    sections: dict[str, str]
+    timestamp: int
+
+
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: list[TextContent]
@@ -51,7 +60,7 @@ class AssistantMessage(TypedDict):
     timestamp: int
 
 
-type Message = UserMessage | AssistantMessage
+type Message = SystemMessage | UserMessage | AssistantMessage
 
 
 class TextDelta(TypedDict):
@@ -120,6 +129,10 @@ class APIKeyError(PpiError):
 
 class SessionBusyError(PpiError):
     """A prompt was sent while another one was still running."""
+
+
+class SessionFileError(PpiError):
+    """An entry could not be written to the session file."""
 
 
 class SessionClosedError(PpiError):

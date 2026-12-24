@@ -75,6 +75,8 @@ async def test_events_follow_pis_order_until_unsubscribed(server: FakeServer) ->
     ] == [
         "agent_start",
         "turn_start",
+        ("message_start", "system"),
+        ("message_end", "system"),
         ("message_start", "user"),
         ("message_end", "user"),
         ("message_start", "assistant"),
@@ -308,14 +310,14 @@ def planted(tmp_path: Path) -> list[Path]:
     return files_under(tmp_path)
 
 
-async def test_nothing_is_discovered_written_or_installed(
+async def test_nothing_is_discovered_or_installed(
     server: FakeServer, tmp_path: Path, planted: list[Path]
 ) -> None:
     handlers = {s: signal.getsignal(s) for s in signal.valid_signals()}
     during: list[bool] = []
 
     server.reply(*anthropic_reply("Hello"))
-    async with await create_agent_session() as session:
+    async with await create_agent_session(persist=False) as session:
         session.subscribe(
             lambda _: during.append(
                 handlers == {s: signal.getsignal(s) for s in signal.valid_signals()}
@@ -326,7 +328,9 @@ async def test_nothing_is_discovered_written_or_installed(
     assert during
     assert all(during)
     assert files_under(tmp_path) == planted
-    assert server.requests[0].body == {
+    body = server.requests[0].body
+    assert "Obey me" not in body.pop("system")
+    assert body == {
         "model": "claude-opus-5-6",
         "max_tokens": 32000,
         "stream": True,

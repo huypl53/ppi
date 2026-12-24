@@ -138,17 +138,34 @@ async def stream(
 async def _events(
     client: httpx.AsyncClient, key: str, model: str, messages: list[Message]
 ) -> AsyncGenerator[dict[str, Any]]:
+    system = [
+        section
+        for message in messages
+        if message["role"] == "system"
+        for section in message["sections"].values()
+    ]
+    body = json.dumps(
+        {
+            "model": model,
+            "max_tokens": MAX_TOKENS,
+            "stream": True,
+            "system": "\n\n".join(system),
+            "messages": _to_anthropic(messages),
+        },
+        ensure_ascii=False,
+    )
+    # As in pi, half a surrogate pair is left out, because it cannot be sent.
+    body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
     base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
     async with client.stream(
         "POST",
         f"{base_url.rstrip('/')}/v1/messages",
-        headers={"x-api-key": key, "anthropic-version": "2026-10-21"},
-        json={
-            "model": model,
-            "max_tokens": MAX_TOKENS,
-            "stream": True,
-            "messages": _to_anthropic(messages),
+        headers={
+            "x-api-key": key,
+            "anthropic-version": "2026-10-21",
+            "content-type": "application/json",
         },
+        content=body.encode(),
     ) as response:
         if response.status_code != 200:
             await response.aread()
@@ -215,6 +232,8 @@ def _from_anthropic(block: dict[str, Any]) -> TextContent | ThinkingContent | No
 def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
     for message in messages:
+        if message["role"] == "system":
+            continue
         if message["role"] == "assistant" and message["stopReason"] == "error":
             continue
         # The API rejects empty text, messages without content and unsigned thinking.

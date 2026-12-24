@@ -1,5 +1,6 @@
 import argparse
 import asyncio
+import io
 import os
 import sys
 from importlib.metadata import version
@@ -17,6 +18,9 @@ def main() -> int:
     parser.add_argument(
         "-p", "--print", action="store_true", help="answer the prompt and exit"
     )
+    parser.add_argument(
+        "--no-session", action="store_true", help="do not save the conversation"
+    )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
     if not args.print and args.prompt is None:
@@ -24,8 +28,11 @@ def main() -> int:
         return 0
     if not (args.print and args.prompt):
         parser.error("-p and a prompt must be given together")
+    # A character that stdout cannot show must not end the run and lose the answer.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
     try:
-        return asyncio.run(_print_answer(args.prompt))
+        return asyncio.run(_print_answer(args.prompt, persist=not args.no_session))
     except PpiError as error:
         print(error, file=sys.stderr)
     except BrokenPipeError:
@@ -34,8 +41,8 @@ def main() -> int:
     return 1
 
 
-async def _print_answer(prompt: str) -> int:
-    async with await create_agent_session() as session:
+async def _print_answer(prompt: str, *, persist: bool) -> int:
+    async with await create_agent_session(persist=persist) as session:
         session.subscribe(_print_event)
         await session.prompt(prompt)
         answer = session.messages[-1]
