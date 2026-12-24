@@ -28,6 +28,14 @@ _Avoid_: Plugin, bundle
 The Python environment in the agent's own directory that holds the agent and all installed **Packages**. The command runs in it once there is a **Package**.
 _Avoid_: Virtual environment, sandbox
 
+**Provider**:
+A service that answers requests to its models, with its own address and API key. It is built in, or comes from the settings or an **Extension**.
+_Avoid_: Vendor, backend
+
+**Completion**:
+A request to a model that an **Extension** makes itself, and that is not part of the conversation.
+_Avoid_: Side call, sub-request
+
 **Session**:
 The persisted record of one conversation, holding **Entries** arranged as a tree. It is the only execution record the agent keeps.
 _Avoid_: Trace, log, history, transcript
@@ -65,7 +73,7 @@ A message sent while the agent works, which the model gets before its next answe
 _Avoid_: Interrupt, interjection
 
 **Custom Message**:
-A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it.
+A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it. The summaries and shell commands in a session of pi count as such messages too.
 _Avoid_: Extension message, system message, note
 
 **Follow-up Message**:

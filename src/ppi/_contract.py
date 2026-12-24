@@ -12,7 +12,7 @@ import typing
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 from pydantic import PydanticUserError, TypeAdapter, ValidationError
@@ -24,6 +24,9 @@ from ppi._models import Model
 from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
 from ppi._types import CompactionResult, PpiError, Tool, ToolResult, describe
+
+if TYPE_CHECKING:
+    from ppi._providers import ModelRegistry
 
 MAX_ERRORS = 10
 
@@ -48,6 +51,8 @@ class ExtensionContext:
     cwd: str
     model: Model
     """The model that the next request uses."""
+    models: "ModelRegistry"
+    """To look up models, and to ask one something yourself."""
     session: ReadonlySession
     """For what the extension saved with `append_entry`, among others."""
     signal: CancelSignal
@@ -65,8 +70,9 @@ class ExtensionContext:
 
     It returns at once. As in pi, it first stops the run, and the agent does not go on by
     itself: to make it, call `send_user_message` in `on_complete`, which gets the result.
-    `on_error` gets the reason if the conversation stays as it is. It works in threads
-    too, and in `session_start`, where the session is ready once it is over.
+    `on_error` gets the reason if the conversation stays as it is. Both may be `async`,
+    but must not wait for the session. In `turn_end` it is better not to use this: the
+    prompt then ends as aborted, also after a last answer. It works in threads too, and in `session_start`, where the session is ready once it is over.
     """
 
 

@@ -22,35 +22,34 @@ from typing import Any, Literal, Self, cast, get_args
 
 import httpx
 
-from ppi import _anthropic, _changes, _compaction, _openai, _responses, _tools
+from ppi import _changes, _compaction, _tools
 from ppi._context import (
     Restored,
     conversation,
-    for_provider,
     request_system_message,
     restore,
     system_change,
-    with_user_first,
 )
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
     ToolContext,
     ToolError,
-    contained,
     to_result,
 )
+from ppi._contract import call as call_extension
 from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
-from ppi._http import ReplyEnd, api_key
+from ppi._http import ReplyEnd
 from ppi._models import (
     Model,
     Models,
-    for_model,
+    check_level,
     is_known,
     total_usage,
     usable_level,
     with_unique_ids,
 )
+from ppi._providers import ModelRegistry, request_key, stream, unchanged
 from ppi._session_file import ReadonlySession, SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
@@ -67,7 +66,6 @@ from ppi._types import (
     CustomMessage,
     ExtensionError,
     InputEvent,
-    Message,
     MessageEnd,
     MessageStart,
     MessageUpdate,
@@ -86,18 +84,14 @@ from ppi._types import (
     ToolResultEvent,
     ToolResultMessage,
     Usage,
+    UsageRecord,
     UserMessage,
 )
 
-PROVIDERS = {
-    "anthropic-messages": _anthropic,
-    "openai-completions": _openai,
-    "openai-responses": _responses,
-}
-
 type Listener = Callable[[AgentEvent], None]
 type Request = Callable[
-    [list[Message]], AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]
+    [SystemMessage, list[AgentMessage]],
+    AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd],
 ]
 """Sends a conversation to the model, and streams the answer."""
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
@@ -152,7 +146,7 @@ async def create_agent_session(
     the given order. One that fails is left out, and the session works without it.
     `on_extension_error` is told about that, and about every later failure. If it raises,
     creating the session or the prompt fails with that exception. By default the error is
-    logged.
+    logged. `model` and the default can be a model of a provider that one registers.
 
     With `tools`, the model can only ever use the tools with these names, whatever
     extensions turn on. Each must exist once the extensions have started. An empty list
@@ -166,42 +160,49 @@ async def create_agent_session(
 
     `on_event` subscribes before the extensions start. See `AgentSession.subscribe`.
     """
-    if thinking_level not in (None, *get_args(ThinkingLevel)):
-        raise ValueError(
-            f"thinking_level must be one of {', '.join(get_args(ThinkingLevel))}, not "
-            f"{thinking_level!r}"
-        )
+    check_level(thinking_level)
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event)
     models = Models(settings or {})
-    chosen = None if model is None else models.find(model)
+    restored = None
     if session_file is None:
-        chosen = chosen or models.default()
-        cwd = current_directory()
-        host = await _load(extensions, on_extension_error, cwd)
-        file = SessionFile.new(cwd, persist=persist)
-        return await _started(AgentSession(chosen, models, cwd, file, host, options))
-    if not persist:
+        file = SessionFile.new(current_directory(), persist=persist)
+    elif persist:
+        file, entries = SessionFile.open(session_file)
+    else:
         raise PpiError("A session that continues a file is saved: use persist=True.")
-    file, entries = SessionFile.open(session_file)
     try:
-        restored = restore(entries, file.branch)
-        if not chosen and restored.model:
-            try:
-                chosen = models.find(restored.model)
-            except ModelNotFoundError as error:
-                raise ModelNotFoundError(
-                    f"The session cannot go on with its own model. {error} Or choose "
-                    "another model for the session: use --model, or model= in the SDK."
-                ) from None
-        chosen = chosen or models.default()
-        host = await _load(extensions, on_extension_error, file.cwd)
+        if session_file is not None:
+            restored = restore(entries, file.branch)
+        host = ExtensionHost(on_extension_error, file.cwd, models)
+        try:
+            for extension in extensions:
+                await host.load(extension)
+            # Only now, because it may be a model of an extension.
+            chosen = _chosen_model(models, model, restored)
+        except BaseException:
+            await host.close(HURRY_SECONDS)
+            raise
         session = AgentSession(chosen, models, file.cwd, file, host, options, restored)
         return await _started(session)
     except BaseException:
         file.close()
         raise
+
+
+def _chosen_model(models: Models, name: str | None, restored: Restored | None) -> Model:
+    if name is not None:
+        return models.find(name)
+    if not (restored and restored.model):
+        return models.default()
+    try:
+        return models.find(restored.model)
+    except ModelNotFoundError as error:
+        raise ModelNotFoundError(
+            f"The session cannot go on with its own model. {error} Or choose another "
+            "model for the session: use --model, or model= in the SDK."
+        ) from None
 
 
 async def _started(session: "AgentSession") -> "AgentSession":
@@ -212,17 +213,6 @@ async def _started(session: "AgentSession") -> "AgentSession":
             await session.close()
         raise
     return session
-
-
-async def _load(
-    extensions: Sequence[Extension | str | os.PathLike[str] | EntryPoint],
-    report: Callable[[ExtensionError], None],
-    cwd: str,
-) -> ExtensionHost:
-    host = ExtensionHost(report, cwd)
-    for extension in extensions:
-        await host.load(extension)
-    return host
 
 
 type _Delivery = Literal["steer", "followUp"]
@@ -323,6 +313,8 @@ class AgentSession:
         """What extensions asked for."""
         self._has_recovered = False
         """Whether the conversation was compacted because the last request did not fit."""
+        self._has_failed_to_compact = False
+        """Whether a summary failed since the last prompt."""
         self._retries = 0
         """How often the last request was sent again."""
         self._is_active = False
@@ -481,9 +473,9 @@ class AgentSession:
         Long conversations are compacted without this too, before they fill the context.
 
         As in pi, this first stops a running prompt like `abort()`. Subscribers get
-        "compaction_start" and "compaction_end". If there is nothing to summarize, the
-        summary fails, or it is cancelled, by `abort()` or an extension, this raises
-        CompactionError, and the conversation stays as it is. Cancelling the task that
+        "compaction_start" and "compaction_end", also if there is nothing to summarize.
+        Then, and if the summary fails, or `abort()` or an extension cancels it, this
+        raises CompactionError, and the conversation stays as it is. Cancelling the task that
         awaits this stops it too.
 
         Messages that are queued during the compaction are sent after it, and then this
@@ -583,19 +575,24 @@ class AgentSession:
 
     @property
     def is_idle(self) -> bool:
-        """Whether no prompt runs, so that a new one can be sent.
+        """Whether no prompt or compaction runs, so that a new prompt can be sent.
 
         An extension can start one too, already while the session is created.
         """
-        return not self._is_running
+        return not self._work_left()
 
     async def wait_for_idle(self) -> None:
-        """Return once no prompt runs. Cancelling this does not stop the prompt.
+        """Return once no prompt or compaction runs. Cancelling this stops neither.
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
-        while self._run and not self._run.done():
-            await asyncio.wait([self._run])
+        while work := self._work_left():
+            await asyncio.wait(work)
+
+    def _work_left(self) -> list[asyncio.Task[None]]:
+        """The run, and the compactions that extensions asked for."""
+        tasks = (self._run, *self._compactions)
+        return [task for task in tasks if task and not task.done()]
 
     def set_model(self, name: str) -> None:
         """Switch to another model, named as in `create_agent_session`.
@@ -608,13 +605,16 @@ class AgentSession:
                 "This session is closed. Create a new one to choose a model."
             )
         model = self._models.find(name)
-        key = _key(model)
+        key = request_key(model)
         self._file.append(
             "model_change",
             save=self._file.exists,
             provider=model.provider,
             modelId=model.id,
         )
+        self._use(model, key)
+
+    def _use(self, model: Model, key: str) -> None:
         self._model, self._key = model, key
         level = usable_level(model, self._wanted_level, is_chosen=self._is_level_chosen)
         if level != self._level:
@@ -622,6 +622,11 @@ class AgentSession:
                 "thinking_level_change", save=self._file.exists, thinkingLevel=level
             )
         self._level = level
+
+    def _renew_model(self) -> None:
+        """Take over what an extension changed about the provider of the model."""
+        if not self._is_running:
+            self._use(self._models.renewed(self._model), "")
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -657,20 +662,29 @@ class AgentSession:
             # limited, and extensions must not hear of the end before it is over.
             with suppress(asyncio.CancelledError):
                 await asyncio.wait([self._run])
-        if self._compactions:
-            # They tell the extensions that asked for them that it is over.
-            await asyncio.wait(self._compactions)
         self._signal = CancelSignal()
         supervisor = self._supervisor = _Supervisor(
             self._signal, lambda: self._hurry, GRACE_SECONDS
         )
         try:
+            if self._compactions:
+                # They tell the extensions that asked for them that it is over.
+                await _Supervisor(
+                    self._signal, lambda: self._hurry, GRACE_SECONDS
+                ).finish(self._end_compactions())
             await self._notify({"type": "session_shutdown", "reason": "quit"})
             await self._extensions.close(HURRY_SECONDS)
         finally:
             self._file.close()
             await self._client.aclose()
         supervisor.check()
+
+    async def _end_compactions(self) -> None:
+        try:
+            await asyncio.wait(self._compactions)
+        finally:
+            for task in self._compactions:
+                task.cancel()
 
     async def _start(self) -> None:
         """Let the extensions begin, and then the runs that they asked for."""
@@ -701,7 +715,9 @@ class AgentSession:
     def _begin(
         self, work: Callable[[], Coroutine[Any, Any, None]]
     ) -> asyncio.Task[None]:
-        self._key = _key(self._model)
+        # A provider can have been registered again since the last run.
+        model = self._models.renewed(self._model)
+        self._use(model, request_key(model))
         self._signal = CancelSignal()
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
@@ -797,7 +813,10 @@ class AgentSession:
                 loop.call_soon_threadsafe(start)
 
         session = ReadonlySession(self._file)
-        return ExtensionContext(self._cwd, self._model, session, signal, abort, compact)
+        models = ModelRegistry(self._models, self._extensions, self._client, signal)
+        return ExtensionContext(
+            self._cwd, self._model, models, session, signal, abort, compact
+        )
 
     async def _notify(self, event: Notice) -> None:
         if self._extensions.handles(event["type"]):
@@ -948,6 +967,10 @@ class AgentSession:
             "custom", save=self._file.exists, customType=custom_type, **fields
         )
 
+    def _append_usage(self, record: UsageRecord) -> None:
+        self._file.append("usage", save=self._file.exists, **record)
+        self._usage = total_usage([self._usage, record["usage"]])
+
     def _all_tools(self) -> dict[str, RegisteredTool]:
         return {
             name: tool
@@ -1043,15 +1066,14 @@ class AgentSession:
         """For an extension, which does not wait for it."""
         await self._start_over.wait()
         try:
-            with contained():
-                try:
-                    result = await self.compact(custom_instructions)
-                except PpiError as error:
-                    if on_error:
-                        on_error(error)
-                else:
-                    if on_complete:
-                        on_complete(result)
+            try:
+                result = await self.compact(custom_instructions)
+            except PpiError as error:
+                if on_error:
+                    await call_extension(on_error, error)
+            else:
+                if on_complete:
+                    await call_extension(on_complete, result)
         except Exception as error:  # noqa: BLE001
             # For a file, that is the name of the extension.
             code = getattr(on_complete or on_error, "__code__", None)
@@ -1063,16 +1085,13 @@ class AgentSession:
     ) -> None:
         """The run of `compact()`, with what was sent while it lasted."""
         earlier = [*self._steering, *self._follow_up]
-        failure = CompactionError(
-            "There is nothing to compact: the conversation, or what was added to it since "
-            "the last time, is so short that all of it would be kept."
-        )
+        failure = None
         try:
             result = await _compaction.compact(
                 self, self._request(), "manual", instructions=custom_instructions
             )
-            if result:
-                done.append(result)
+            assert result
+            done.append(result)
         except CompactionError as error:
             failure = error
         while not self._signal.cancelled and (
@@ -1087,7 +1106,7 @@ class AgentSession:
             self._taken.append(new[0])
             self._emit_queue()
             await self._work(new[0])
-        if not done:
+        if failure:
             raise failure
 
     async def _compact(
@@ -1100,24 +1119,24 @@ class AgentSession:
             return bool(
                 await _compaction.compact(self, self._request(), reason, failed=failed)
             )
-        except CompactionError:
+        except CompactionError as error:
             # Subscribers have heard of it.
+            self._has_failed_to_compact |= not isinstance(error, _compaction.Cancelled)
             return False
 
     async def _compact_if_full(self) -> None:
-        if _compaction.is_full(self._messages, self._model):
+        # Each try costs as much as a request, so the next prompt is soon enough.
+        if not self._has_failed_to_compact and _compaction.is_full(
+            self._messages, self._model
+        ):
             await self._compact("threshold")
 
     def _request(self) -> Request:
         """For the present model, also if it is changed before the request is sent."""
         client, model, key = self._client, self._model, self._key
         level = self._level
-
-        async def prepare(payload: dict[str, Any]) -> dict[str, Any]:
-            return payload
-
-        return lambda messages: PROVIDERS[model.api].stream(
-            client, key, model, level, messages, prepare
+        return lambda system, messages: stream(
+            client, key, model, level, system, messages, unchanged
         )
 
     def _omit(self, entry_id: str) -> None:
@@ -1132,6 +1151,7 @@ class AgentSession:
         """Work until the agent settles. Returns whether it was aborted."""
         self._is_active = True
         self._retries = 0
+        self._has_failed_to_compact = False
         outcome = "done"
         try:
             await self._compact_if_full()
@@ -1218,22 +1238,21 @@ class AgentSession:
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key, level = self._model, self._key, self._level
-            provider = PROVIDERS[model.api]
             system = request_system_message(self._messages)
             if self._forced_prompt is not None:
                 system["sections"] = {"": self._forced_prompt}
-            context = [system, *map(for_provider, others)]
-            context = with_user_first(_tools.with_missing_results(context))
-            context = for_model(context, model)
-            stream = provider.stream(
-                self._client, key, model, level, context, self._prepare
+            reply = stream(
+                self._client, key, model, level, system, others, self._prepare
             )
             entry_id, transient, overflow = "", False, False
-            async with aclosing(stream):
-                async for event in stream:
+            async with aclosing(reply):
+                async for event in reply:
                     if event["type"] == "message_end":
                         # From the provider, whatever extensions make of the message.
-                        transient, overflow = event["transient"], event["overflow"]
+                        transient = event["transient"]
+                        overflow = event["overflow"] or _is_cut_off(
+                            event["message"], model
+                        )
                         _, entry_id = await self._record(
                             with_unique_ids(event["message"], self._messages)
                         )
@@ -1265,7 +1284,8 @@ class AgentSession:
             self._add_waiting()
             if failed:
                 break
-            self._has_recovered = False
+            if answer["stopReason"] != "length":
+                self._has_recovered = False
             if results or self._steering or self._follow_up:
                 await self._compact_if_full()
             later = [] if results else [self._follow_up]
@@ -1280,7 +1300,7 @@ class AgentSession:
             self._has_recovered = True
             if await self._compact("overflow", entry_id):
                 return "retry"
-            if signal.cancelled:
+            if signal.cancelled and failed:
                 # As when the wait for a retry is interrupted, an aborted answer follows.
                 self._omit(entry_id)
                 return "retry"
@@ -1650,6 +1670,15 @@ class AgentSession:
         return tool
 
 
+def _is_cut_off(answer: AgentMessage, model: Model) -> bool:
+    """Whether the model stopped before its own output limit, for lack of context."""
+    return (
+        answer["role"] == "assistant"
+        and answer["stopReason"] == "length"
+        and answer["usage"]["output"] < (model.max_tokens or 0)
+    )
+
+
 class _Supervisor:
     """Runs tools and handlers in tasks that the run can give up.
 
@@ -1778,13 +1807,6 @@ def _texts(queue: list[_Queued]) -> list[str]:
 
 def _now() -> int:
     return time.time_ns() // 1_000_000
-
-
-def _key(model: Model) -> str:
-    """Get the API key, after checking all else that a request needs."""
-    if model.api == "anthropic-messages":
-        _anthropic.address(model)
-    return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
 def _prompt_sections(

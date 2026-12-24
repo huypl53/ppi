@@ -2,11 +2,13 @@
 
 import asyncio
 import json
+import os
+import re
 import shutil
 import threading
-from collections.abc import Callable
+from collections.abc import AsyncGenerator, Callable
 from pathlib import Path
-from typing import Any
+from typing import Any, cast
 
 import pytest
 from fake_server import (
@@ -24,6 +26,8 @@ from real_pi import run_pi
 from test_abort import HOW
 from test_cli import run
 from test_extension_events import until
+from test_extensions import write as save
+from test_providers import acme
 from test_resume import USAGE, answer, conversation, text, user, write
 from test_resume import call as called
 from test_resume import result as returned
@@ -43,6 +47,8 @@ from ppi import (
     SessionClosedError,
     SessionCompactEvent,
     SessionFileError,
+    StreamEvent,
+    StreamRequest,
     create_agent_session,
     import_session,
 )
@@ -90,6 +96,18 @@ def stored(session: AgentSession, start: int = 0) -> list[Entry]:
 
 def compactions(session: AgentSession) -> list[Entry]:
     return [entry for entry in stored(session) if entry["type"] == "compaction"]
+
+
+def check_unchanged(path: Path, original: bytes) -> None:
+    """Only the cost of a summary that came to nothing may have been added."""
+    now = path.read_bytes()
+    assert now.startswith(original)
+    for line in now[len(original) :].splitlines():
+        entry = json.loads(line)
+        # That of opening the session waits for the next entry.
+        if entry["type"] != "thinking_level_change":
+            assert (entry["type"], entry["kind"]) == ("usage", "compaction")
+            assert entry["usage"]["totalTokens"]
 
 
 def prompt_of(body: dict[str, Any]) -> str:
@@ -248,7 +266,7 @@ async def test_overflow_is_compacted_once_and_sent_again(
         await session.prompt("More")
         assert session.messages[-1].get("stopReason") == "stop"
         roles = [message["role"] for message in session.messages]
-    assert roles == ["system", "user", "user", "assistant"]
+    assert roles == ["system", "custom", "user", "assistant"]
     found = stored(session, 5)
     assert outline(found) == [
         *("stop", "user", "error", "context_edit", "compaction", "stop")
@@ -438,7 +456,7 @@ async def test_failed_summary_changes_nothing(
         session.subscribe(events.append)
         with pytest.raises(CompactionError, match=reason):
             await session.compact()
-        assert path.read_bytes() == original
+        check_unchanged(path, original)
         end = events[-1]
         assert end["type"] == "compaction_end"
         assert reason in end.get("errorMessage", "")
@@ -511,7 +529,7 @@ async def test_interrupted_compaction_changes_nothing(
     work = asyncio.create_task(session.compact())
     await asyncio.to_thread(barrier.reached.wait, 5)
     await stopped(session, work, how)
-    assert path.read_bytes() == original
+    check_unchanged(path, original)
     assert events[-1] == {
         **{"type": "compaction_end", "reason": "manual"},
         **{"aborted": True, "willRetry": False},
@@ -521,6 +539,11 @@ async def test_interrupted_compaction_changes_nothing(
     async with await opened(path) as session:
         await session.prompt("Fourth")
     assert begins(server)[0][1].startswith("First")
+
+
+def without_usage(found: list[Entry]) -> list[str]:
+    """Whether the usage has arrived when the abort comes is a matter of luck."""
+    return outline([entry for entry in found if entry["type"] != "usage"])
 
 
 async def test_abort_during_the_recovery_ends_the_prompt_as_aborted(
@@ -539,8 +562,9 @@ async def test_abort_during_the_recovery_ends_the_prompt_as_aborted(
         server.reply(*anthropic_reply("Sure"))
         await session.prompt("Go on")
         assert session.messages[-1].get("stopReason") == "stop"
-    assert outline(stored(session, 5)) == [
-        *("stop", "user", "error", "context_edit", "aborted", "user", "stop")
+    assert without_usage(stored(session, 5)) == [
+        *("stop", "user", "error", "context_edit", "aborted"),
+        *("user", "stop"),
     ]
 
 
@@ -556,7 +580,7 @@ async def test_abort_during_the_first_compaction_keeps_the_prompt(
         await asyncio.to_thread(barrier.reached.wait, 5)
         await session.abort()
         await work
-    assert outline(stored(session, 9)) == ["system", "user", "aborted"]
+    assert without_usage(stored(session, 9)) == ["system", "user", "aborted"]
     assert len(server.requests) == 1
 
 
@@ -586,6 +610,31 @@ async def test_compaction_that_cannot_be_saved_changes_nothing(
     assert not compactions(session)
 
 
+async def test_failed_answer_stays_if_the_compaction_cannot_be_saved(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Without the summary, nothing may leave it out, also not the next save."""
+    server.reply(*anthropic_reply("Hello"))
+    server.reply(TOO_LONG, status=400)
+    server.reply(*anthropic_reply("Summary"))
+    server.reply(*anthropic_reply("Again"))
+    real = os.write
+
+    def write_most(descriptor: int, data: Any) -> int:
+        if b"firstKeptEntryId" in bytes(data):
+            raise OSError(28, "No space left on device")
+        return real(descriptor, data)
+
+    async with await opened() as session:
+        await session.prompt("Hi")
+        with monkeypatch.context() as patch:
+            patch.setattr("os.write", write_most)
+            with pytest.raises(SessionFileError, match="No space left"):
+                await session.prompt("More")
+        await session.prompt("Now")
+    assert outline(stored(session, 5)) == ["stop", "user", "error", "user", "stop"]
+
+
 async def test_compact_stops_a_prompt_first(server: FakeServer, tmp_path: Path) -> None:
     barrier = Barrier()
     server.reply(*anthropic_reply("Half", barrier))
@@ -599,9 +648,14 @@ async def test_compact_stops_a_prompt_first(server: FakeServer, tmp_path: Path) 
 
 
 async def test_nothing_to_compact_is_explained(server: FakeServer) -> None:
+    events: list[AgentEvent] = []
     async with await opened() as session:
+        session.subscribe(events.append)
         with pytest.raises(CompactionError, match="nothing to compact"):
             await session.compact()
+    # As in pi, a user interface hears of it like of any other failure.
+    assert [event["type"] for event in events] == ["compaction_start", "compaction_end"]
+    assert "nothing to compact" in cast(Any, events[1])["errorMessage"]
     with pytest.raises(SessionClosedError):
         await session.compact()
     assert not server.requests
@@ -813,3 +867,207 @@ def test_command_compacts_and_says_so(server: FakeServer) -> None:
     (start, end) = [event for event in events if "compaction" in event["type"]]
     assert start == {"type": "compaction_start", "reason": "overflow"}
     assert (end["result"]["summary"], end["willRetry"]) == ("Summary", True)
+
+
+def without_room(answer: str) -> list[Any]:
+    """An answer that Anthropic cuts off because the context is full."""
+    return anthropic_reply(answer, stop_reason="model_context_window_exceeded")
+
+
+def at_the_limit(answer: str) -> list[Any]:
+    return anthropic_reply(answer, stop_reason="max_tokens")
+
+
+@pytest.mark.parametrize("cut", [without_room, at_the_limit])
+async def test_answer_without_room_is_asked_for_again(
+    server: FakeServer, cut: Callable[[str], list[Any]]
+) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    server.reply(*cut("Half"))
+    server.reply(*anthropic_reply("Summary"))
+    server.reply(*anthropic_reply("Whole"))
+    async with await opened() as session:
+        await session.prompt("Hi")
+        await session.prompt("More")
+        assert session.messages[-1].get("stopReason") == "stop"
+        # Once for each request.
+        server.reply(*cut("Half"))
+        server.reply(*anthropic_reply("Summary"))
+        server.reply(*cut("Half again"))
+        await session.prompt("And more")
+        assert session.messages[-1].get("stopReason") != "stop"
+    assert len(server.requests) == 7
+    reason = "length" if cut is at_the_limit else "error"
+    assert outline(stored(session, 5)) == [
+        *("stop", "user", reason, "context_edit", "compaction", "stop"),
+        *("user", reason, "context_edit", "compaction", reason),
+    ]
+
+
+async def test_answer_at_the_models_own_limit_is_complete(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    parts = "".join(map(str, at_the_limit("Long")))
+    server.reply(parts.replace('"output_tokens": 15', '"output_tokens": 128000'))
+    async with await opened() as session:
+        await session.prompt("Hi")
+        await session.prompt("More")
+        assert session.messages[-1].get("stopReason") == "length"
+    assert len(server.requests) == 2
+
+
+@pytest.mark.parametrize("works", [True, False])
+async def test_overflow_right_after_a_compaction_is_recovered_once(
+    server: FakeServer, tmp_path: Path, works: bool
+) -> None:
+    (Path.cwd() / "notes.txt").write_text("Milk")
+    server.reply(*full(anthropic_tools(("read", {"path": "notes.txt"}))))
+    server.reply(*anthropic_reply("First summary"))
+    server.reply(TOO_LONG, status=400)
+    # In the middle of the turn, so its beginning gets a summary of its own.
+    server.reply(*anthropic_reply("Second summary"))
+    server.reply(*anthropic_reply("Turn"))
+    if works:
+        server.reply(*anthropic_reply("Milk"))
+    else:
+        server.reply(TOO_LONG, status=400)
+    async with await opened(history(tmp_path)) as session:
+        await session.prompt("Read it")
+        assert session.messages[-1].get("stopReason") == ("stop" if works else "error")
+    found = outline(stored(session, 7))
+    assert found == [
+        *("system", "user", "toolUse", "toolResult", "compaction", "error"),
+        *("context_edit", "compaction", "stop" if works else "error"),
+    ]
+    assert len(server.requests) == 6
+
+
+async def test_provider_of_an_extension_recovers_too(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("ACME_KEY", "dummy-key")
+    asked: list[StreamRequest] = []
+
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        asked.append(request)
+        if len(asked) == 2:
+            raise ValueError("prompt is too long: 9 tokens > 8 maximum")
+        yield {"type": "text_delta", "delta": f"Answer {len(asked)}"}
+        yield {"type": "done", "reason": "stop"}
+
+    async with await opened(model="acme/one", extensions=[acme(stream)]) as session:
+        await session.prompt("Hi")
+        await session.prompt("More")
+        assert session.messages[-1].get("stopReason") == "stop"
+    assert "context summarization assistant" in asked[2].system_prompt
+    assert not asked[2].tools
+    assert "Answer 3" in json.dumps(asked[3].messages)
+    assert outline(stored(session, 5)) == [
+        *("stop", "user", "error", "context_edit", "compaction", "stop")
+    ]
+
+
+async def test_failed_summary_is_counted_and_not_tried_again(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    usage = USAGE | {"totalTokens": 990_000}
+    path = history(tmp_path, user("More"), answer(text("Full"), usage=usage))
+    server.reply(*anthropic_reply(" "))
+    server.reply(*full(anthropic_tools(("bash", {"command": "echo hi"}))))
+    server.reply(*full(anthropic_reply("Done")))
+    async with await opened(path) as session:
+        before = session.usage["totalTokens"]
+        await session.prompt("Go on")
+        assert len(server.requests) == 3
+        total = session.usage
+        assert total["totalTokens"] - before == 45 + 2 * 990_020
+        # The next prompt tries again.
+        server.reply(*anthropic_reply("Summary"))
+        server.reply(*anthropic_reply("Fine"))
+        await session.prompt("Now")
+        total = session.usage
+    found = stored(session, 9)
+    assert outline(found) == [
+        *("usage", "system", "user", "toolUse", "toolResult", "stop"),
+        *("compaction", "user", "stop"),
+    ]
+    assert found[0]["kind"] == "compaction"
+    assert (found[0]["provider"], found[0]["model"]) == ("anthropic", "claude-opus-5-6")
+    async with await opened(path) as session:
+        assert session.usage == total
+
+
+async def test_async_callbacks_are_awaited(server: FakeServer, tmp_path: Path) -> None:
+    done: list[object] = []
+    errors: list[ExtensionError] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: object, ctx: ExtensionContext) -> None:
+            async def complete(result: object) -> None:
+                await asyncio.sleep(0)
+                done.append(result)
+                raise ValueError("Oops")
+
+            ctx.compact(on_complete=complete)
+
+    server.reply(*anthropic_reply("Summary"))
+    async with await opened(
+        history(tmp_path), extensions=[extension], on_extension_error=errors.append
+    ):
+        pass
+    assert len(done) == 1
+    assert "Oops" in str(errors[0])
+
+
+async def test_callback_that_hangs_does_not_stop_the_end(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.05)
+    ended: list[bool] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("agent_settled")
+        def settled(event: object, ctx: ExtensionContext) -> None:
+            async def hang(error: object) -> None:
+                try:
+                    await asyncio.Event().wait()
+                finally:
+                    ended.append(True)
+
+            ctx.compact(on_error=hang)
+
+    server.reply(*anthropic_reply("Hello"))
+    async with asyncio.timeout(5):
+        async with await opened(extensions=[extension]) as session:
+            await session.prompt("Hi")
+            assert not session.is_idle
+        await until(lambda: ended)
+
+
+COMPACTS = """
+def extension(pi):
+    asked = []
+
+    @pi.on("agent_settled")
+    def settled(event, ctx):
+        def complete(result):
+            pi.send_user_message("Go on")
+        if not asked:
+            asked.append(1)
+            ctx.compact("Names", on_complete=complete)
+"""
+
+
+def test_command_waits_for_a_compaction_that_an_extension_asked_for(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    save("compacts.py", COMPACTS)
+    path = history(tmp_path)
+    for reply in ("Four", "Summary", "Five"):
+        server.reply(*anthropic_reply(reply))
+    done = run("-e", "compacts.py", "--session", str(path), "-p", "Fourth")
+    assert (done.returncode, done.stdout) == (0, "Four\nFive\n")
+    # It is not because the conversation is long.
+    assert re.search("^Summarizing the older part", done.stderr, re.MULTILINE)
+    assert "is long" not in done.stderr
+    assert outline(read(path))[-3:] == ["compaction", "user", "stop"]

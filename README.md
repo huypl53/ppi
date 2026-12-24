@@ -1,12 +1,15 @@
 # ppi
 
-A small coding agent for the terminal, written in Python: a port of pi's concepts, built to be extended through Python extensions and packages. It is at an early stage: it answers one prompt with a model that can read, edit and write files and run shell commands, and it loads extensions, also from packages.
+A small coding agent for the terminal, written in Python: a port of pi's concepts, built to be extended through Python extensions and packages. It is at an early stage: you talk to a model that can read, edit and write files and run shell commands, and it loads extensions, also from packages.
 
 ```sh
 uv sync
 export ANTHROPIC_API_KEY=...
+uv run ppi
 uv run ppi -p "Which tests does this project have?"
 ```
+
+`ppi` alone opens a conversation in the terminal, and `ppi -p` answers one prompt and exits. In a conversation, `/help` lists the commands and keys, and `/compact` summarizes its older part, with what you write after it as instructions. While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done. Ctrl-C stops the agent and gives you back what it has not been sent yet. Of tool output you see the last five lines: the session holds all that the model got.
 
 The default model is Claude Opus 5.6. Choose another one with `--model provider/model`, or in `~/.ppi/settings.json`, where you can also add any endpoint that speaks OpenAI's chat completions API:
 
@@ -38,13 +41,13 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
 
-`--usage` shows the tokens and cost after the answer. Project settings are not read yet. `packages` lists the installed [packages](#packages).
+`--usage` shows the tokens and cost after the answer, or when you leave a conversation. Project settings are not read yet. `packages` lists the installed [packages](#packages).
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
 Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, and what the tools returned. Only your user account can read the files. Use `--no-session` to save nothing.
 
-- `ppi -c -p "..."` continues the latest session of the current directory. `-r` lets you choose one, and `--session` takes a path or the start of an ID. `-n` gives a session a name.
+- `ppi -c` continues the latest session of the current directory. `-r` lets you choose one, and `--session` takes a path or the start of an ID. `-n` gives a session a name.
 - `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
 - `--import` copies a session of pi, and continues the copy. `ppi` never writes to pi's own files.
 
@@ -52,9 +55,9 @@ A session works in the directory it was started in, also when you continue it fr
 
 If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds, as in pi. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
 
-A long conversation is compacted, as in pi: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
+A long conversation is compacted, as in pi: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
 
-Ctrl-C stops the agent, also while it waits to try again. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
+Ctrl-C stops the agent, also while it waits to try again, and in a conversation you can go on typing. For a second after the agent has stopped, Ctrl-C does nothing there, so that one press too many neither clears your text nor ends `ppi`. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
 ## Use from other programs
 
@@ -139,8 +142,87 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
 - `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`.
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
-- `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
+- `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first, so use it in `agent_settled` and not in `turn_end`. `on_complete` and `on_error` tell how it ended. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
+- `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
+
+### Models in extensions
+
+An extension can add a provider, also for a protocol that `ppi` does not know, and ask models something itself:
+
+```python
+import json
+from collections.abc import AsyncGenerator
+
+import httpx
+
+from ppi import ExtensionAPI, StreamEvent, StreamRequest, ToolContext
+
+
+async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+    body = await request.on_payload(
+        {"model": request.model.id, "messages": request.messages}
+    )
+    headers = {"authorization": request.api_key}
+    async with (
+        httpx.AsyncClient(timeout=600) as client,
+        client.stream(
+            "POST", "https://acme.example.com/ask", json=body, headers=headers
+        ) as response,
+    ):
+        if response.is_error:
+            text = (await response.aread()).decode(errors="replace")
+            raise httpx.HTTPStatusError(
+                f"{response.status_code}: {text}",
+                request=response.request,
+                response=response,
+            )
+        async for line in response.aiter_lines():
+            yield {"type": "text_delta", "delta": json.loads(line)["text"]}
+    yield {"type": "usage", "usage": {"input": 1000, "output": 20}}
+    yield {"type": "done", "reason": "stop"}
+
+
+def extension(pi: ExtensionAPI) -> None:
+    pi.register_provider(
+        "acme",
+        {
+            "api": "acme-chat",
+            "apiKey": "$ACME_KEY",
+            "models": [
+                {
+                    "id": "one",
+                    "contextWindow": 128000,
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                }
+            ],
+        },
+        stream_simple=stream,
+    )
+
+    @pi.register_tool
+    async def second_opinion(question: str, ctx: ToolContext) -> str:
+        """Ask another model."""
+        answer = await ctx.models.complete("anthropic/claude-haiku-5-5", question)
+        pi.append_usage(
+            {
+                "kind": "second-opinion",
+                "provider": answer["provider"],
+                "model": answer["model"],
+                "usage": answer["usage"],
+            }
+        )
+        if answer["stopReason"] in ("error", "aborted"):
+            raise RuntimeError(answer.get("errorMessage", ""))
+        return "".join(b["text"] for b in answer["content"] if b["type"] == "text")
+```
+
+- The config of `register_provider` has the fields of a provider in the settings. Leave `stream_simple` out if the service speaks a known protocol: then `api` can also be `anthropic-messages`. What you leave out of a provider that is built in or in the settings stays as it is, also the key: with only a `baseUrl`, the new address gets it. `models` replaces all its models. If two extensions register a name, the last one counts.
+- Register while the extension loads, so that `--model`, the default model and a continued session find the models. To continue a session without the extension, choose another model.
+- `stream_simple` yields the events of `StreamEvent`, and `done` last. Report `usage` as soon as you know it, because an answer that is interrupted keeps what was reported. To fail, raise an exception: its text, or the status of an `httpx.HTTPStatusError`, decides whether the request is sent again. The session keeps the text without the key, so let it hold what the server said. If nothing comes for ten minutes, the request fails. On Ctrl-C the function is cancelled, and has a tenth of a second to clean up.
+- `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
+- `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
+- `set_model` switches the model from the next request on.
 
 When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
 
@@ -154,7 +236,9 @@ A gate sees the default values of a typed tool, but not those that JSON cannot h
 
 On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
 
-Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension prints goes to stderr, so that stdout holds only the answer.
+Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
+
+A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.
 
 ## Packages
 

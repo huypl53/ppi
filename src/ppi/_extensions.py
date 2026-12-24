@@ -5,7 +5,7 @@ import itertools
 import os
 import sys
 import time
-from collections.abc import Awaitable, Callable, Coroutine, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
 from importlib.metadata import EntryPoint
@@ -27,10 +27,12 @@ from ppi._contract import (
     json_copy,
     problems,
 )
+from ppi._models import Model, Models
 from ppi._signal import CancelSignal
 from ppi._tools import ExecResult
 from ppi._types import (
     AgentEndEvent,
+    AgentMessage,
     AgentSettled,
     AgentStart,
     AssistantMessage,
@@ -66,10 +68,12 @@ from ppi._types import (
     ToolResultPatch,
     TurnEndEvent,
     TurnStartEvent,
+    UsageRecord,
     UserMessage,
 )
 
 if TYPE_CHECKING:
+    from ppi._custom import StreamFunction
     from ppi._session import AgentSession
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
@@ -123,6 +127,7 @@ _START = TypeAdapter(BeforeAgentStartResult | None)
 _REPLACEMENT = TypeAdapter(MessageReplacement | None)
 _CONTEXT = TypeAdapter(ContextReplacement | None)
 _NEW_MESSAGE = TypeAdapter(NewCustomMessage)
+_USAGE = TypeAdapter(UsageRecord)
 type _Conversation = UserMessage | AssistantMessage | ToolResultMessage | CustomMessage
 _CONVERSATION: TypeAdapter[list[_Conversation]] = TypeAdapter(
     list[Annotated[_Conversation, Field(discriminator="role")]]
@@ -188,6 +193,8 @@ class ExtensionAPI:
         self._name = name
         self._has_failed = False
         """Whether it could not be loaded, and so must not do anything."""
+        self._registrations: list[Callable[[], None]] | None = []
+        """The providers to add once it has loaded. None after that."""
         self._tools: dict[str, RegisteredTool] = {}
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
 
@@ -265,6 +272,43 @@ class ExtensionAPI:
             return function
 
         return register if function is None else register(function)
+
+    def register_provider(
+        self,
+        name: str,
+        config: Mapping[str, object],
+        *,
+        stream_simple: "StreamFunction | None" = None,
+    ) -> None:
+        """Add a provider, whose models are chosen like all others, as `name/id`.
+
+        The config is what `providers` in the settings has for a provider: `baseUrl`,
+        `apiKey`, `api` and `models`. The `apiKey` names an environment variable, such as
+        "$ACME_KEY". The `api` can also be "anthropic-messages".
+
+        For any other protocol, pass `stream_simple`, an async generator function. It gets
+        a `StreamRequest`, sends it, and yields `StreamEvent`s: "text_delta",
+        "thinking_delta", "toolcall_end" and "usage", and "done" at the end. It raises an
+        exception if the request fails. As in pi, the text of that decides whether the
+        request is sent again: "503" or "connection reset" sound as if it helps. The
+        `api` is then a name of your own for the protocol.
+
+        For a provider that is built in or in the settings, what you leave out stays as it
+        is, with the key and the models. `models` replaces all of them. If two extensions
+        register the same name, the last one counts, and nothing of the first.
+
+        Do this while the extension loads, or the models cannot be chosen at the start or
+        by a continued session. Later it works too. A prompt that runs goes on with the
+        provider as it was.
+        """
+        self._check()
+        add = self._host.models.registration(name, config, stream_simple)
+        if self._registrations is None:
+            add()
+            if self._host.session:
+                self._host.session._renew_model()
+        else:
+            self._registrations.append(add)
 
     @overload
     def on(
@@ -513,6 +557,35 @@ class ExtensionAPI:
             raise TypeError("append_entry needs the name of a type and then the data")
         self._session._append_entry(custom_type, _fitting(data, "The data"))
 
+    def append_usage(self, record: UsageRecord) -> None:
+        """Count what the extension itself used a model for in the usage of the session.
+
+        Pass the `usage` of the answer from `ctx.models.complete`, also of one that failed
+        or was aborted. A tool can return it as `usage` instead: do not do both. As with
+        all entries, the file is only created with the first prompt.
+        """
+        try:
+            _USAGE.validate_python(record, strict=True)
+        except ValidationError as error:
+            raise TypeError(
+                f"This is not a usage record: {'; '.join(problems(error)[:3])}"
+            ) from None
+        usage = record["usage"]
+        names = ("input", "output", "cacheRead", "cacheWrite")
+        counts = [*(usage[name] for name in names), usage["totalTokens"]]
+        if min(*counts, *(usage["cost"][name] for name in (*names, "total"))) < 0:
+            raise ValueError("This is not a usage record: a number is below zero")
+        self._session._append_usage(_fitting(record, "The usage record"))
+
+    def set_model(self, model: Model | str) -> None:
+        """Switch the session to a model, as `provider/id` or from `ctx.models`.
+
+        The session records it. A request that runs keeps its model, and the next one uses
+        the new one. Raises an APIKeyError if its key is missing, and changes nothing.
+        """
+        name = model if isinstance(model, str) else f"{model.provider}/{model.id}"
+        self._session.set_model(name)
+
     def get_active_tools(self) -> list[str]:
         """The names of the tools that the model may call."""
         return list(self._session._active_tools())
@@ -594,6 +667,26 @@ def new_message(message: NewCustomMessage) -> CustomMessage:
     return custom
 
 
+def conversation(messages: str | Sequence[AgentMessage]) -> list[AgentMessage]:
+    """Raises TypeError if the extension passed something else."""
+    if isinstance(messages, str):
+        return [
+            {
+                "role": "user",
+                "content": [{"type": "text", "text": messages}],
+                "timestamp": time.time_ns() // 1_000_000,
+            }
+        ]
+    given = list(messages)
+    try:
+        _CONVERSATION.validate_python(given, strict=True)
+    except ValidationError as error:
+        raise TypeError(
+            f"These are not messages: {'; '.join(problems(error)[:3])}"
+        ) from None
+    return _fitting(given, "The messages")
+
+
 def _fitting[T](value: T, what: str) -> T:
     try:
         return json_copy(value)
@@ -618,8 +711,11 @@ class AgentStartChanges:
 
 
 class ExtensionHost:
-    def __init__(self, report: Callable[[ExtensionError], None], cwd: str) -> None:
+    def __init__(
+        self, report: Callable[[ExtensionError], None], cwd: str, models: Models
+    ) -> None:
         self._report = report
+        self.models = models
         self._loaded: list[ExtensionAPI] = []
         self._loop = asyncio.get_running_loop()
         self.cwd = cwd
@@ -627,7 +723,7 @@ class ExtensionHost:
         self.channels: dict[
             str, list[tuple[ExtensionAPI, Callable[[Any], object]]]
         ] = {}
-        self._tasks: dict[asyncio.Task[Any], ExtensionAPI] = {}
+        self._tasks: dict[asyncio.Task[Any], ExtensionAPI | None] = {}
         self._closed = False
 
     def check(self) -> None:
@@ -674,9 +770,12 @@ class ExtensionHost:
         self.start(api, run()).add_done_callback(lambda _: work.close())
 
     def start[T](
-        self, api: ExtensionAPI, work: Coroutine[Any, Any, T]
+        self, api: ExtensionAPI | None, work: Coroutine[Any, Any, T]
     ) -> asyncio.Task[T]:
-        """Run work of an extension. It is cancelled when the session closes."""
+        """Run work of an extension. It is cancelled when the session closes.
+
+        Without `api`, nobody knows which one it is for.
+        """
         task = asyncio.create_task(work)
         self._tasks[task] = api
         task.add_done_callback(self._tasks.pop)
@@ -726,6 +825,9 @@ class ExtensionHost:
                     task.cancel()
             self._report(ExtensionError(name, None, error))
         else:
+            for add in api._registrations or ():
+                add()
+            api._registrations = None
             self._loaded.append(api)
 
     def tools(self) -> dict[str, RegisteredTool]:

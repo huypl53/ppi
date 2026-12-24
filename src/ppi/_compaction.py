@@ -23,8 +23,9 @@ from ppi._types import (
     CompactionReason,
     CompactionResult,
     CompactionSettings,
-    Message,
     SessionBeforeCompactEvent,
+    SessionFileError,
+    SystemMessage,
     ToolCall,
     Usage,
 )
@@ -144,7 +145,7 @@ Only summarize information explicitly present above. Do not infer or recreate la
 messages."""
 
 
-class _Cancelled(CompactionError):
+class Cancelled(CompactionError):
     def __init__(self) -> None:
         super().__init__("The compaction was cancelled. The conversation is unchanged.")
 
@@ -172,11 +173,17 @@ async def compact(
     """
     branch = [entry for entry in session._file.branch if entry["id"] != failed]
     preparation = prepare(branch, session._messages, session._model, reason)
-    if not preparation:
+    if not preparation and reason != "manual":
         return None
+    model, spent = session._model, list[Usage]()
     will_retry = reason == "overflow"
     session._emit({"type": "compaction_start", "reason": reason})
     try:
+        if not preparation:
+            raise CompactionError(
+                "There is nothing to compact: the conversation, or what was added to it "
+                "since the last time, is so short that all of it would be kept."
+            )
         event: SessionBeforeCompactEvent = {
             "type": "session_before_compact",
             "preparation": preparation,
@@ -193,24 +200,38 @@ async def compact(
             )
             session._supervisor.check()
         if decision.cancel or session._signal.cancelled:
-            raise _Cancelled
+            raise Cancelled
         result = decision.result or await _summarize(
-            session, request, preparation, instructions
+            session, request, preparation, instructions, spent
         )
-        if failed:
-            session._omit(failed)
-        _save(session, result, is_from_extension=decision.result is not None)
-    except Exception as error:
+        is_ours = decision.result is None
+        _save(session, result, failed, is_from_extension=not is_ours)
+    except Exception as failure:  # noqa: BLE001
+        error = failure
+        usage = total_usage(spent)
+        if usage["totalTokens"] and not isinstance(error, SessionFileError):
+            try:
+                session._append_usage(
+                    {
+                        "kind": "compaction",
+                        "provider": model.provider,
+                        "model": model.id,
+                        "usage": usage,
+                        "note": "without a summary",
+                    }
+                )
+            except SessionFileError as unsaved:
+                error = unsaved
         end: CompactionEnd = {
             "type": "compaction_end",
             "reason": reason,
-            "aborted": isinstance(error, _Cancelled),
+            "aborted": isinstance(error, Cancelled),
             "willRetry": False,
         }
         if not end["aborted"]:
             end["errorMessage"] = str(error)
         session._emit(end)
-        raise
+        raise error from failure.__cause__
     result = result.copy()
     result["estimatedTokensAfter"] = input_tokens(session._messages)
     await session._notify(
@@ -242,7 +263,8 @@ def prepare(
     reason: CompactionReason,
 ) -> CompactionPreparation | None:
     """Choose what to summarize. `messages` is the conversation that the branch holds."""
-    if branch and branch[-1]["type"] == "compaction":
+    # The provider knows better whether it is short enough.
+    if reason != "overflow" and branch and branch[-1]["type"] == "compaction":
         return None
     entries: list[tuple[Entry, list[AgentMessage]]] = [
         (entry, [message for message in found if message["role"] != "system"])
@@ -351,9 +373,9 @@ async def _summarize(
     request: "Request",
     preparation: CompactionPreparation,
     instructions: str | None,
+    spent: list[Usage],
 ) -> CompactionResult:
     focus = f"\n\nAdditional focus: {instructions}" if instructions else ""
-    spent: list[Usage] = []
     previous = preparation.get("previousSummary")
     summary = previous or "No prior history."
     if history := preparation["messagesToSummarize"]:
@@ -425,21 +447,21 @@ async def _complete(
 ) -> str:
     """What the model answers. A brief failure is retried, as for any request."""
     signal, now = session._signal, time.time_ns() // 1_000_000
-    messages: list[Message] = [
-        {
-            "role": "system",
-            "content": "",
-            "sections": {"": SYSTEM_PROMPT},
-            "timestamp": now,
-        },
-        {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now},
+    system: SystemMessage = {
+        "role": "system",
+        "content": "",
+        "sections": {"": SYSTEM_PROMPT},
+        "timestamp": now,
+    }
+    messages: list[AgentMessage] = [
+        {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now}
     ]
     delays = session._retry_delays()
     while True:
         if signal.cancelled:
-            raise _Cancelled
+            raise Cancelled
         answer, transient = None, False
-        async with aclosing(request(messages)) as events:
+        async with aclosing(request(system, messages)) as events:
             async for event in events:
                 if event["type"] == "message_end":
                     answer, transient = event["message"], event["transient"]
@@ -449,14 +471,14 @@ async def _complete(
         if answer["stopReason"] == "aborted":
             # The end of the event loop cancels us too.
             signal._set()
-            raise _Cancelled
+            raise Cancelled
         if not (transient and delays):
             break
         try:
             await asyncio.sleep(delays.pop(0))
         except asyncio.CancelledError:
             signal._set()
-            raise _Cancelled from None
+            raise Cancelled from None
     if answer["stopReason"] == "error":
         raise CompactionError(
             f"The conversation could not be summarized. {answer.get('errorMessage')}"
@@ -479,7 +501,11 @@ async def _complete(
 
 
 def _save(
-    session: "AgentSession", result: CompactionResult, *, is_from_extension: bool
+    session: "AgentSession",
+    result: CompactionResult,
+    failed: str | None,
+    *,
+    is_from_extension: bool,
 ) -> None:
     fields: dict[str, Any] = {
         name: value for name, value in result.items() if name != "estimatedTokensAfter"
@@ -491,7 +517,12 @@ def _save(
             **current_system_message(session._messages),
             "timestamp": time.time_ns() // 1_000_000,
         }
-    session._file.append("compaction", **fields)
+    with session._file.together():
+        if failed:
+            session._file.append(
+                "context_edit", save=False, targetId=failed, replacement=None
+            )
+        session._file.append("compaction", **fields)
     session._messages = conversation(session._file.branch)
     if usage := result.get("usage"):
         session._usage = total_usage([session._usage, usage])
