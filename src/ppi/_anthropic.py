@@ -108,7 +108,7 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise ProviderError(f"Anthropic error: {event['error']['message']}")
+                    raise ProviderError("Anthropic error: ", event["error"]["message"])
         if message["stopReason"] == "pending":
             raise ProviderError(
                 "The Anthropic stream ended before the reply did. Try again."
@@ -175,12 +175,11 @@ def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
             return "toolUse"
         case "refusal":
             details = delta.get("stop_details") or {}
-            raise ProviderError(
-                details.get("explanation")
-                or "The model refused to complete the request."
-            )
+            if explanation := details.get("explanation"):
+                raise ProviderError("", explanation)
+            raise ProviderError("The model refused to complete the request.")
         case reason:
-            raise ProviderError(f"Unhandled stop reason: {reason}")
+            raise ProviderError("Unhandled stop reason: ", reason)
 
 
 def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:

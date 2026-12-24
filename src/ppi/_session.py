@@ -10,7 +10,7 @@ import httpx
 
 from ppi import _anthropic, _openai, _tools
 from ppi._http import api_key
-from ppi._models import Model, Models, for_model, total_usage
+from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
 from ppi._types import (
     AgentEvent,
@@ -240,7 +240,7 @@ class AgentSession:
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
-                        self._record(event["message"])
+                        self._record(with_unique_ids(event["message"], self._messages))
                     else:
                         self._emit(event)
             answer = self._messages[-1]

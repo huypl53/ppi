@@ -4,9 +4,8 @@ import json
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
-from dataclasses import dataclass, field
+from dataclasses import dataclass
 from typing import Any, Literal
-from uuid import uuid4
 
 import httpx
 
@@ -49,7 +48,7 @@ class _Call:
     index: object
     id: str = ""
     name: str = ""
-    arguments: list[str] = field(default_factory=list)
+    arguments: str = ""
 
 
 async def stream(
@@ -75,7 +74,7 @@ async def stream(
             async for chunk in chunks:
                 if error := chunk.get("error"):
                     detail = error.get("message") if isinstance(error, dict) else error
-                    raise ProviderError(f"{model.provider} error: {detail or error}")
+                    raise ProviderError(f"{model.provider} error: ", detail or error)
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
                 answered = chunk.get("model") or model.id
@@ -112,17 +111,27 @@ async def stream(
                             },
                         }
                     for part in delta.get("tool_calls") or []:
-                        message = _add_call_part(message, calls, part)
+                        if isinstance(part, dict):
+                            message = _add_call_part(message, calls, part)
                     finish_reason = choice.get("finish_reason") or finish_reason
         if not finish_reason:
             raise ProviderError(
                 f"The {model.provider} stream ended before the reply did. Try again."
             )
-        message = {**message, "stopReason": _stop_reason(finish_reason, model)}
+        stop_reason = _stop_reason(finish_reason, model)
+        if stop_reason == "toolUse" and all(
+            block["type"] == "thinking" for block in message["content"]
+        ):
+            raise ProviderError(
+                f"{model.provider} ended the reply to call tools, but sent none in "
+                "delta.tool_calls. ppi does not read the old function_call field or a "
+                "reply that is not streamed: use a server that streams tool calls."
+            )
+        message = {**message, "stopReason": stop_reason}
     except FAILURES as error:
         failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
-    message = _with_calls(message, calls, messages)
+    message = _with_calls(message, calls)
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
@@ -191,7 +200,8 @@ def _add_call_part(
     index = part.get("index")
     id_ = str(part.get("id") or "")
     name = str(function.get("name") or "")
-    call = _find_call(calls, index, id_, name)
+    arguments = function.get("arguments")
+    call = _find_call(calls, index, id_, name, arguments)
     if call is None:
         call = _Call(len(message["content"]), index)
         calls.append(call)
@@ -202,55 +212,66 @@ def _add_call_part(
             "arguments": {},
         }
         message = {**message, "content": [*message["content"], block]}
+    if index is not None:
+        call.index = index
     call.id = call.id or id_
     call.name = call.name or name
-    if arguments := function.get("arguments"):
+    if arguments:
         # Some servers send an object instead of its JSON text.
         is_text = isinstance(arguments, str)
-        call.arguments.append(arguments if is_text else json.dumps(arguments))
+        call.arguments += arguments if is_text else json.dumps(arguments)
     return message
 
 
-def _find_call(calls: list[_Call], index: object, id_: str, name: str) -> _Call | None:
+def _find_call(
+    calls: list[_Call], index: object, id_: str, name: str, arguments: object
+) -> _Call | None:
     """The call that a part continues, or None if it starts one.
 
     By the API, each part has the index of its call, and the first one has the ID and the
-    name. Some servers leave out the index or the ID, or give every call the same one.
+    name. Some servers leave out the index or the ID, give every call the same one, change
+    them within a call, or repeat the name. So a part with the name of the call it would
+    continue only starts another one if that call is complete.
     """
-    for call in reversed(calls):
-        if call.index == index if index is not None else id_ and call.id == id_:
-            if name and id_ and call.id and call.id != id_:
-                return None
-            return call
-    if name or not calls or (id_ and index is not None):
+    same = [call for call in calls if index is not None and call.index == index]
+    same = same or [call for call in calls if id_ and call.id == id_]
+    if not same:
+        # Two of the three are enough to say that this is another call.
+        if not calls or [index is not None, bool(id_), bool(name)].count(True) > 1:
+            return None
+        same = calls
+    call = same[-1]
+    if name and call.name and name != call.name:
         return None
-    return calls[-1]
+    if name and (_is_object(call.arguments) or not (call.arguments or arguments)):
+        # Without arguments, it may also be the last part of the same call.
+        if arguments or not id_ or id_ != call.id:
+            return None
+    return call
 
 
-def _with_calls(
-    message: AssistantMessage, calls: list[_Call], earlier: list[Message]
-) -> AssistantMessage:
-    """Complete the tool calls. Each gets an ID that no other call has."""
-    used = {
-        block["id"]
-        for old in earlier
-        if old["role"] == "assistant"
-        for block in old["content"]
-        if block["type"] == "toolCall"
-    }
+def _is_object(text: str) -> bool:
+    # Most parts end elsewhere, and need not be parsed.
+    if not text.rstrip().endswith("}"):
+        return False
+    try:
+        json.loads(text, strict=False)
+    except (ValueError, RecursionError):
+        return False
+    return True
+
+
+def _with_calls(message: AssistantMessage, calls: list[_Call]) -> AssistantMessage:
+    """Complete the tool calls."""
     content = list(message["content"])
     for call in calls:
-        # The results find their calls by it.
-        if not call.id or call.id in used:
-            call.id = f"call_{uuid4().hex[:24]}"
-        used.add(call.id)
         block: ToolCall = {
             "type": "toolCall",
             "id": call.id,
             "name": call.name,
             "arguments": {},
         }
-        content[call.position] = with_arguments(block, "".join(call.arguments))
+        content[call.position] = with_arguments(block, call.arguments)
     return {**message, "content": content}
 
 
@@ -262,7 +283,7 @@ def _stop_reason(reason: str, model: Model) -> Literal["stop", "length", "toolUs
             return "length"
         case "tool_calls" | "function_call":
             return "toolUse"
-    raise ProviderError(f"{model.provider} ended the reply with: {reason}")
+    raise ProviderError(f"{model.provider} ended the reply with: ", reason)
 
 
 def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]:

@@ -8,9 +8,16 @@ from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict
+from uuid import uuid4
 
 from ppi._http import check_address
-from ppi._types import Cost, Message, ModelNotFoundError, SettingsError, Usage
+from ppi._types import (
+    Cost,
+    Message,
+    ModelNotFoundError,
+    SettingsError,
+    Usage,
+)
 
 
 class Rates(TypedDict):
@@ -350,23 +357,33 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
     """The conversation as this model can take it, where others wrote parts of it.
 
     As in pi, only its author gets thinking back, and the IDs of tool calls are changed
-    if the API would refuse them.
+    if the API would refuse them. Unlike in pi, so are the names that a model made up.
     """
+    declared = {
+        tool["name"]
+        for message in messages
+        if message["role"] == "system"
+        for tool in message.get("toolsAdded", [])
+    }
     result: list[Message] = []
     is_foreign = False
     for message in messages:
         if message["role"] == "assistant":
             author = (message["api"], message["provider"], message["model"])
             is_foreign = author != (model.api, model.provider, model.id)
-            if is_foreign:
-                message = message.copy()
-                message["content"] = [
-                    {**block, "id": _call_id(block["id"], model)}
-                    if block["type"] == "toolCall"
-                    else block
-                    for block in message["content"]
-                    if block["type"] != "thinking"
-                ]
+            message = message.copy()
+            content = message["content"]
+            message["content"] = []
+            for block in content:
+                if block["type"] == "toolCall":
+                    block = block.copy()
+                    if is_foreign:
+                        block["id"] = _call_id(block["id"], model)
+                    if block["name"] not in declared:
+                        name = re.sub("[^a-zA-Z0-9_-]", "_", block["name"])[:64]
+                        block["name"] = name or "unnamed"
+                if block["type"] != "thinking" or not is_foreign:
+                    message["content"].append(block)
         elif message["role"] == "toolResult" and is_foreign:
             # Results follow the answer that asked for them.
             message = message.copy()
@@ -379,9 +396,36 @@ def _call_id(id_: str, model: Model) -> str:
     is_anthropic = model.api == "anthropic-messages"
     if re.fullmatch("[a-zA-Z0-9_-]{1,64}" if is_anthropic else "[^|]{1,40}", id_):
         return id_
+    return _short_id(id_)
+
+
+def _short_id(id_: str) -> str:
     # Unlike pi's, it always ends in a hash, so that two IDs never become the same one.
     digest = hashlib.sha256(id_.encode(errors="surrogatepass")).hexdigest()[:8]
     return re.sub("[^a-zA-Z0-9_-]", "_", id_)[:31] + "_" + digest
+
+
+def with_unique_ids(answer: Message, earlier: list[Message]) -> Message:
+    """Give each tool call an ID that no other call has, here or in any request."""
+    if answer["role"] != "assistant":
+        return answer
+    used: set[str] = set()
+    for message in earlier:
+        if message["role"] == "assistant":
+            for block in message["content"]:
+                if block["type"] == "toolCall":
+                    used |= {block["id"], _short_id(block["id"])}
+    answer = answer.copy()
+    content = answer["content"]
+    answer["content"] = []
+    for block in content:
+        if block["type"] == "toolCall":
+            block = block.copy()
+            if not block["id"] or block["id"] in used:
+                block["id"] = f"call_{uuid4().hex[:24]}"
+            used |= {block["id"], _short_id(block["id"])}
+        answer["content"].append(block)
+    return answer
 
 
 def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:

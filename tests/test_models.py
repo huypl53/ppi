@@ -1,4 +1,5 @@
 import asyncio
+import hashlib
 import json
 import re
 from pathlib import Path
@@ -935,6 +936,37 @@ READ_A, READ_B = ('{"path": "a.txt"}', '{"path": "b.txt"}')
             ],
             id="arguments as an object",
         ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A, index=0)],
+                [openai_call("read", READ_B, index=0)],
+            ],
+            id="repeated index without ID",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A, index=0, id="same")],
+                [openai_call("read", READ_B, index=0, id="same")],
+            ],
+            id="repeated index and ID",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A[:5], index=0, id="one")],
+                [openai_call("read", READ_B[:5], index=1, id="two")],
+                [openai_call("read", READ_A[5:], index=0, id="one")],
+                [openai_call("read", READ_B[5:], index=1, id="two")],
+                [openai_call("read", index=1, id="two")],
+            ],
+            id="name in every part",
+        ),
+        pytest.param(
+            [
+                [None, openai_call("read", READ_A, index=0, id="one")],
+                [openai_call("read", READ_B, index=1, id="two"), "odd"],
+            ],
+            id="entries that are not calls",
+        ),
     ],
 )
 @pytest.mark.parametrize("finish_reason", ["tool_calls", "stop"])
@@ -967,13 +999,213 @@ async def test_tool_calls_work_however_a_server_sends_them(
     assert all(ids)
     assert len(set(ids)) == 4
     # An ID that can be kept is the server's own.
-    given = {call.get("id") for delta in deltas for call in delta} - {None, ""}
+    given = {
+        call.get("id") for delta in deltas for call in delta if isinstance(call, dict)
+    } - {None, ""}
     assert given <= set(ids)
     assert [
         (message["tool_call_id"], message["content"])
         for message in server.requests[2].body["messages"]
         if message["role"] == "tool"
     ] == list(zip(ids, ["Apple", "Banana"] * 2, strict=True))
+
+
+@pytest.mark.parametrize(
+    ("deltas", "expected"),
+    [
+        pytest.param(
+            [
+                openai_call("read", READ_A[:9], index=0, id="one"),
+                openai_call("read", READ_A[9:], index=0, id="two"),
+            ],
+            [("read", {"path": "a.txt"})],
+            id="new ID in each part",
+        ),
+        pytest.param(
+            [
+                openai_call("read", READ_A[:4], index=0, id="one"),
+                openai_call(None, READ_A[4:9], index=1, id="one"),
+                openai_call(None, READ_A[9:], index=2),
+            ],
+            [("read", {"path": "a.txt"})],
+            id="new index in each part",
+        ),
+        *(
+            pytest.param(
+                [
+                    openai_call("bash", index=i, id=a),
+                    openai_call("bash", index=j, id=b),
+                ],
+                [("bash", {}), ("bash", {})],
+                id=f"no arguments {i}{j}{a}{b}",
+            )
+            for i, j, a, b in [
+                *((0, 1, "one", "two"), (0, 0, "one", "two"), (None, None, "", "")),
+                *((0, 1, "", ""), (None, None, "one", "two")),
+            ]
+        ),
+        pytest.param(
+            [openai_call("bash", index=0), openai_call("read", READ_A, index=0)],
+            [("bash", {}), ("read", {"path": "a.txt"})],
+            id="another name",
+        ),
+    ],
+)
+async def test_parts_are_joined_to_the_right_call(
+    server: FakeServer,
+    settings: dict[str, Any],
+    deltas: list[dict[str, Any]],
+    expected: list[tuple[str, dict[str, str]]],
+) -> None:
+    server.reply(*openai_tools(*([delta] for delta in deltas)))
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+    answer = session.messages[2]
+    assert answer["role"] == "assistant"
+    assert [
+        (block["name"], block["arguments"])
+        for block in answer["content"]
+        if block["type"] == "toolCall"
+    ] == expected
+
+
+@pytest.mark.parametrize("name", ["repo.read", "", "x" * 65, "bash<|channel|>é"])
+async def test_tool_name_that_a_provider_may_refuse_is_changed_in_requests_only(
+    server: FakeServer, settings: dict[str, Any], name: str
+) -> None:
+    calls = [
+        openai_call(name, "{}", index=0, id="one"),
+        openai_call("read", "{}", index=1, id="two"),
+    ]
+    server.reply(*openai_tools(calls))
+    server.reply(*openai_reply("Done"))
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+        session.set_model("claude-opus-5-6")
+        await session.prompt("More")
+    own = server.requests[1].body["messages"][2]["tool_calls"]
+    foreign = server.requests[2].body["messages"][1]["content"]
+    for changed, declared in (
+        [call["function"]["name"] for call in own],
+        [block["name"] for block in foreign],
+    ):
+        assert re.fullmatch("[a-zA-Z0-9_-]{1,64}", changed)
+        assert declared == "read"
+    (answer,) = [
+        entry["message"]
+        for entry in saved_entries(session.session_file)
+        if entry.get("message", {}).get("stopReason") == "toolUse"
+    ]
+    assert [block["name"] for block in answer["content"]] == [name, "read"]
+
+
+@pytest.mark.parametrize("echo", [False, True])
+async def test_id_is_unique_in_the_session_and_in_every_request(
+    server: FakeServer, settings: dict[str, Any], echo: bool
+) -> None:
+    """Two providers and Anthropic use one ID, or the short form they were sent."""
+    settings["providers"]["other"] = settings["providers"]["local"]
+    long = "x" * 60
+    short = "x" * 31 + "_" + hashlib.sha256(long.encode()).hexdigest()[:8]
+    second = short if echo else long
+    call = '{"command": "echo hi"}'
+    server.reply(*openai_tools([openai_call("bash", call, index=0, id=long)]))
+    server.reply(*openai_tools([openai_call("bash", call, index=0, id=second)]))
+    reply = "".join(map(str, anthropic_tools(("bash", call))))
+    server.reply(reply.replace("toolu_0", second))
+    server.reply(*openai_reply("Done"))
+    models = iter(["other/local-1", "claude-opus-5-6", "local/local-1"])
+    async with await create_agent_session(
+        model="local/local-1", settings=settings
+    ) as session:
+
+        def switch(event: AgentEvent) -> None:
+            if event["type"] == "turn_end" and event["toolResults"]:
+                session.set_model(next(models))
+
+        session.subscribe(switch)
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+    results = [m["toolCallId"] for m in session.messages if m["role"] == "toolResult"]
+    assert len(set(results)) == 3
+    assert results[0] == long
+    _, _, third, last = (request.body["messages"] for request in server.requests)
+    used = [b["id"] for m in third for b in m["content"] if b["type"] == "tool_use"]
+    assert len(set(used)) == 2
+    asked = [call["id"] for m in last for call in m.get("tool_calls", [])]
+    assert asked == [m["tool_call_id"] for m in last if m["role"] == "tool"]
+    assert len(set(asked)) == 3
+
+
+@pytest.mark.parametrize("reason", ["tool_calls", "function_call"])
+def test_command_explains_a_reply_whose_calls_are_missing(
+    server: FakeServer, settings_file: Path, reason: str
+) -> None:
+    server.reply(
+        openai_chunk({"reasoning": "Hm", "function_call": {"name": "read"}}),
+        openai_chunk(finish_reason=reason),
+    )
+    result = run("-p", "Go")
+    assert result.returncode == 1
+    assert "sent none in delta.tool_calls" in result.stderr
+
+
+@pytest.mark.parametrize(
+    ("key", "status", "part", "expected"),
+    [
+        (
+            "ollama",
+            404,
+            '{"error":{"message":"ollama has no such model"}}',
+            "ollama error 404: [API key] has no such model",
+        ),
+        (
+            "ollama",
+            200,
+            'data: {"error":"no ollama"}\n\n',
+            "ollama error: no [API key]",
+        ),
+        (
+            "ollama",
+            200,
+            openai_chunk(finish_reason="ollama"),
+            "ollama ended the reply with: [API key]",
+        ),
+        (
+            "response",
+            200,
+            'data: {"choices": 5}\n\n',
+            "ollama sent an unexpected response: TypeError",
+        ),
+        # What quotes the key may escape some of its characters.
+        ("a\\b'c\"d", 200, "KEY_AS_REASON", "ended the reply with: [API key]"),
+        ("a\\b'c\"d", 200, "KEY_IN_REPR", "[API key]"),
+        ("a\\b'c\"d", 400, "KEY_IN_JSON", "[API key]"),
+    ],
+)
+async def test_only_what_the_server_said_is_redacted(
+    server: FakeServer,
+    settings: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    key: str,
+    status: int,
+    part: str,
+    expected: str,
+) -> None:
+    monkeypatch.setenv("LOCAL_KEY", key)
+    settings["providers"]["ollama"] = settings["providers"].pop("local")
+    part = {
+        "KEY_AS_REASON": openai_chunk(finish_reason=key),
+        # An error that is an object is shown as Python writes it.
+        "KEY_IN_REPR": f"data: {json.dumps({'error': {'code': key}})}\n\n",
+        "KEY_IN_JSON": json.dumps({"detail": key}),
+    }.get(part, part)
+    server.reply(part, status=status)
+    error = (await ask(settings, "ollama/local-1")).get("errorMessage", "")
+    assert expected in error
+    assert not re.search(r"a\\+b", error)
 
 
 async def test_tool_call_and_result_go_back_to_the_server(

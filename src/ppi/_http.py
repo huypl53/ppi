@@ -14,7 +14,12 @@ from ppi._types import APIKeyError, SettingsError, ToolCall
 
 
 class ProviderError(Exception):
-    pass
+    """`words` are ours. `quoted` comes from the server, and may hold the key."""
+
+    def __init__(self, words: str, quoted: object = "") -> None:
+        super().__init__(words)
+        self.words = words
+        self.quoted = quoted
 
 
 FAILURES = (
@@ -71,7 +76,7 @@ async def events(
             except (ValueError, LookupError, TypeError, RecursionError):
                 text = without_key(response.text, key)
                 detail = text[:500] or response.reason_phrase
-            raise ProviderError(f"{provider} error {response.status_code}: {detail}")
+            raise ProviderError(f"{provider} error {response.status_code}: ", detail)
         async for event in read_events(response):
             yield event
 
@@ -135,24 +140,24 @@ def check_address(address: str, setting: str) -> None:
 
 def explain(error: Exception, provider: str, api: str, address: str, key: str) -> str:
     if isinstance(error, ProviderError):
-        failure = str(error)
-    elif isinstance(error, httpx.HTTPError | httpx.InvalidURL):
-        detail = str(error) or type(error).__name__
-        failure = (
+        return error.words + without_key(str(error.quoted), key)
+    if isinstance(error, httpx.HTTPError | httpx.InvalidURL):
+        detail = without_key(str(error), key) or type(error).__name__
+        return (
             f"The request to {provider} failed: {detail}. "
             f"Check the network and {address}."
         )
-    else:
-        failure = (
-            f"{provider} sent an unexpected response: {error!r}. "
-            f"Check that {address} is an {api}-compatible API."
-        )
-    return without_key(failure, key)
+    return (
+        f"{provider} sent an unexpected response: {without_key(repr(error), key)}. "
+        f"Check that {address} is an {api}-compatible API."
+    )
 
 
 def without_key(text: str, key: str) -> str:
     """Some servers quote the key they reject, and sessions store the error."""
-    return text.replace(key, "[API key]") if key else text
+    # JSON and repr() put backslashes before some characters.
+    pattern = r"\\*".join(map(re.escape, key))
+    return re.sub(pattern, "[API key]", text) if key else text
 
 
 def with_arguments(call: ToolCall, text: str) -> ToolCall:
