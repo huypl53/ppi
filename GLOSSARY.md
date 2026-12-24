@@ -12,6 +12,14 @@ _Avoid_: Upstream, the original
 A code module that registers tools, commands and event handlers with the agent.
 _Avoid_: Plugin, hook, addon
 
+**Built-in Extension**:
+An **Extension** that ships with the agent, is off until the user turns it on, and uses only the public API.
+_Avoid_: Core feature, module
+
+**Sub-agent**:
+An agent that another agent starts for one task. It has its own context and its own **Session**.
+_Avoid_: Child process, worker, thread
+
 **Package**:
 The unit of installation and sharing. It bundles **Extensions**, skills and prompt templates.
 _Avoid_: Plugin, bundle
