@@ -31,7 +31,15 @@ from ppi._contract import (
     ToolError,
     to_result,
 )
-from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
+from ppi._extensions import (
+    AgentStartChanges,
+    CommandInfo,
+    Extension,
+    ExtensionHost,
+    FlagChooser,
+    Flags,
+    Notice,
+)
 from ppi._http import api_key
 from ppi._models import (
     Model,
@@ -73,6 +81,7 @@ from ppi._types import (
     Usage,
     UserMessage,
 )
+from ppi._ui import ExtensionUI, UserInterface
 
 PROVIDERS = {
     "anthropic-messages": _anthropic,
@@ -117,6 +126,8 @@ async def create_agent_session(
     thinking_level: ThinkingLevel | None = None,
     append_system_prompt: str = "",
     on_event: Listener | None = None,
+    ui: UserInterface | None = None,
+    flags: Flags | FlagChooser | None = None,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -146,6 +157,14 @@ async def create_agent_session(
     if you choose a level.
 
     `on_event` subscribes before the extensions start. See `AgentSession.subscribe`.
+
+    `ui` shows what extensions tell the user, and answers what they ask. Without it, all
+    their dialogs return None at once. It gets one dialog at a time. When the run or the
+    session ends meanwhile, the task that shows the dialog is cancelled.
+
+    `flags` holds the values of flags that extensions have registered, by name. If you do
+    not know them yet, pass a function: it gets a list of `FlagInfo` once the extensions
+    have loaded, and returns the values.
     """
     if thinking_level not in (None, *get_args(ThinkingLevel)):
         raise ValueError(
@@ -154,13 +173,13 @@ async def create_agent_session(
         )
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
-    options = _Options(tools, thinking_level, append_system_prompt, on_event)
+    options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
     models = Models(settings or {})
     chosen = None if model is None else models.find(model)
     if session_file is None:
         chosen = chosen or models.default()
         cwd = current_directory()
-        host = await _load(extensions, on_extension_error, cwd)
+        host = await _load(extensions, on_extension_error, cwd, flags or {})
         file = SessionFile.new(cwd, persist=persist)
         return await _started(AgentSession(chosen, models, cwd, file, host, options))
     if not persist:
@@ -177,7 +196,7 @@ async def create_agent_session(
                     "another model for the session: use --model, or model= in the SDK."
                 ) from None
         chosen = chosen or models.default()
-        host = await _load(extensions, on_extension_error, file.cwd)
+        host = await _load(extensions, on_extension_error, file.cwd, flags or {})
         session = AgentSession(chosen, models, file.cwd, file, host, options, restored)
         return await _started(session)
     except BaseException:
@@ -199,10 +218,16 @@ async def _load(
     extensions: Sequence[Extension | str | os.PathLike[str] | EntryPoint],
     report: Callable[[ExtensionError], None],
     cwd: str,
+    flags: Flags | FlagChooser,
 ) -> ExtensionHost:
     host = ExtensionHost(report, cwd)
     for extension in extensions:
         await host.load(extension)
+    try:
+        host.set_flags(flags)
+    except BaseException:
+        await host.close(HURRY_SECONDS)
+        raise
     return host
 
 
@@ -229,6 +254,7 @@ class _Options:
     thinking_level: ThinkingLevel | None
     append_system_prompt: str
     on_event: Listener | None
+    ui: UserInterface | None
 
 
 class AgentSession:
@@ -301,10 +327,16 @@ class AgentSession:
         self._is_active = False
         """Whether the agent works, and will still look at the queues."""
         self._ending: asyncio.Task[None] | None = None
-        self._signal = CancelSignal()
+        self._signal = self._first_signal = CancelSignal()
+        """The first one belongs to `session_start`, whose contexts live until the end."""
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         self._closed = False
+        self._ui = options.ui
+        self._dialog = asyncio.Lock()
+        """Held while a dialog is open."""
+        self._commands: set[asyncio.Task[None]] = set()
+        """Those of extensions that run now."""
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
 
@@ -430,11 +462,20 @@ class AgentSession:
 
         Cancelling the task that awaits this stops the run like `abort()`, and only then
         raises CancelledError. Cancelling it again cuts the time for tools short.
+
+        As in pi, a text such as "/name and arguments" runs that command of an extension
+        instead, also while the agent works, and returns once the command has. A command
+        can start the agent: `wait_for_idle()` then waits for it. What goes wrong in it is
+        reported to `on_extension_error`. If no extension has such a command, the text
+        is a message like any other.
         """
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
+        if name := self._command(text):
+            await self._run_command(name, text.partition(" ")[2])
+            return
         if self._is_running:
             if not streaming_behavior:
                 raise SessionBusyError(
@@ -469,6 +510,7 @@ class AgentSession:
         That is after the tools of the current one have run. As in pi, it gets one such
         message at a time. If no prompt runs, the message is sent along with the next one.
         """
+        self._refuse_command(text)
         self._enqueue(_Queued(_user_message(text), "steer"))
 
     async def follow_up(self, text: str) -> None:
@@ -476,7 +518,52 @@ class AgentSession:
 
         Messages from `steer` go first. If no prompt runs, it waits for the next one.
         """
+        self._refuse_command(text)
         self._enqueue(_Queued(_user_message(text), "followUp"))
+
+    @property
+    def commands(self) -> list[CommandInfo]:
+        """The slash commands of the extensions. `prompt` runs them."""
+        return [info for info, _ in self._extensions.commands().values()]
+
+    def _command(self, text: str) -> str | None:
+        """The name of the command that the text runs."""
+        name = text.partition(" ")[0]
+        is_command = name[:1] == "/" and name[1:] in self._extensions.commands()
+        return name[1:] if is_command else None
+
+    def _refuse_command(self, text: str) -> None:
+        if name := self._command(text):
+            raise PpiError(
+                f"The command /{name} cannot be queued. Use prompt(), which runs it at "
+                "once."
+            )
+
+    async def _run_command(self, name: str, arguments: str) -> None:
+        signal = CancelSignal()
+        is_hurried = False
+        supervisor = _Supervisor(signal, lambda: is_hurried or self._hurry)
+        ctx = self._context(signal)
+        # Its own task, so that the end of the session can stop it.
+        work = asyncio.create_task(
+            supervisor.finish(self._extensions.run_command(name, arguments, ctx))
+        )
+        self._commands.add(work)
+        work.add_done_callback(self._commands.discard)
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait([work])
+            except asyncio.CancelledError as error:
+                is_hurried = cancelled is not None
+                cancelled = error
+                work.cancel()
+        signal._end()
+        if cancelled:
+            raise cancelled
+        supervisor.check()
+        if self._closed and signal.cancelled:
+            raise SessionClosedError("The session was closed during the command.")
 
     def get_steering_messages(self) -> list[str]:
         """The user's messages from `steer` that have not been sent yet."""
@@ -567,6 +654,7 @@ class AgentSession:
         Do not await this in a tool or a handler: it would wait for itself.
         """
         self._closed = True
+        self._first_signal._end()
         is_first = not self._ending
         # Its own task, so that a cancelled caller leaves nothing open.
         ending = self._ending = self._ending or asyncio.create_task(self._shut_down())
@@ -591,7 +679,14 @@ class AgentSession:
             # limited, and extensions must not hear of the end before it is over.
             with suppress(asyncio.CancelledError):
                 await asyncio.wait([self._run])
+        while self._commands:
+            for command in self._commands:
+                command.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait(self._commands)
         self._signal = CancelSignal()
+        # Nobody may be there any more to answer.
+        self._signal._end()
         supervisor = self._supervisor = _Supervisor(
             self._signal, lambda: self._hurry, GRACE_SECONDS
         )
@@ -632,6 +727,7 @@ class AgentSession:
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         # Its own task, so that the run can record how it ended before the caller goes on.
         self._run = asyncio.create_task(self._work(first))
+        self._run.add_done_callback(lambda _, signal=self._signal: signal._end())
         return self._run
 
     def _begin_alone(self, first: _Queued) -> None:
@@ -688,13 +784,14 @@ class AgentSession:
             }
         )
 
-    def _context(self) -> ExtensionContext:
-        signal, thread = self._signal, threading.get_ident()
+    def _context(self, command: CancelSignal | None = None) -> ExtensionContext:
+        """`command` is the signal of a command, which belongs to no run."""
+        signal, thread = command or self._signal, threading.get_ident()
         loop = asyncio.get_running_loop()
 
         def stop() -> None:
             # An extension may have kept the context of an earlier run.
-            if signal is self._signal:
+            if command or signal is self._signal:
                 self._stop()
 
         def abort() -> None:
@@ -705,7 +802,11 @@ class AgentSession:
                 loop.call_soon_threadsafe(stop)
 
         session = ReadonlySession(self._file)
-        return ExtensionContext(self._cwd, self._model, session, signal, abort)
+        ui = ExtensionUI(self._ui, signal, self._dialog)
+        has_ui = self._ui is not None
+        return ExtensionContext(
+            self._cwd, self._model, session, signal, abort, ui, has_ui
+        )
 
     async def _notify(self, event: Notice) -> None:
         if self._extensions.handles(event["type"]):

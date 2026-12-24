@@ -24,6 +24,7 @@ from ppi._models import Model
 from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult, describe
+from ppi._ui import UserInterface
 
 MAX_ERRORS = 10
 
@@ -48,8 +49,17 @@ class ExtensionContext:
     abort: Callable[[], None]
     """Stop the run as the user can. It returns at once, and does not wait for the end.
 
-    It works in threads too. Once the run is over, it does nothing.
+    It works in threads too. Once the run is over, it does nothing. In a command, it stops
+    whatever run there is.
     """
+    ui: UserInterface
+    """Shows messages to the user, and asks questions. Read there about "no answer".
+
+    One dialog is open at a time, and the others wait. None of them outlives the run or
+    command that the context belongs to. Leave `asyncio.timeout()` to close one earlier.
+    """
+    has_ui: bool
+    """Whether a user is present. If not, as with `ppi -p`, dialogs give no answer."""
 
 
 @dataclass(frozen=True)

@@ -18,6 +18,7 @@ from ppi import (
     AgentEvent,
     AssistantMessage,
     ExtensionError,
+    FlagInfo,
     PpiError,
     SessionInfo,
     ThinkingLevel,
@@ -38,6 +39,9 @@ if TYPE_CHECKING:
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
 
+_FLAG = "flag "
+"""What the names of extension flags begin with among the arguments."""
+
 _CONTROL = re.compile(
     r"\x1b\[[0-9;:]*m|"
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
@@ -52,6 +56,12 @@ def main() -> int:
         prog="ppi",
         description="A small coding agent for the terminal.",
         epilog="`ppi install PATH` installs a package. See `ppi install --help`.",
+        # Otherwise a flag of an extension could count as the start of one of ours.
+        allow_abbrev=False,
+        add_help=False,
+    )
+    parser.add_argument(
+        "-h", "--help", action="store_true", help="show this help message and exit"
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('ppi-agent')}"
@@ -143,24 +153,26 @@ def main() -> int:
         help="add text to the system prompt (can be repeated)",
     )
     parser.add_argument("prompt", nargs="?")
-    args = parser.parse_args()
-    if args.mode == "json":
-        if not args.prompt:
-            parser.error("--mode json needs a prompt")
-        args.print = True
-    interactive = not args.print and args.prompt is None
-    if not interactive and not (args.print and args.prompt):
-        parser.error("-p and a prompt must be given together")
+    # A character that stdout cannot show must not end the run and lose the answer.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    args, unknown = parser.parse_known_args()
+    extensions = [*args.extensions, *package_extensions()]
+    if args.help:
+        if not extensions:
+            parser.print_help()
+            return 0
+        asyncio.run(_answer_and_exit(_help(parser, _reserve_stdout(), extensions)))
+    if not extensions or not unknown:
+        _checked_prompt(parser, parser.parse_args())
+    # Otherwise only the extensions can tell what is a flag, its value or the prompt.
+    interactive = not args.print and args.mode != "json"
     if interactive and not _has_terminal():
         parser.error(
             "a conversation needs a terminal for its input and output. Without one, "
             'ask a single question: ppi -p "..."'
         )
-    # A character that stdout cannot show must not end the run and lose the answer.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
-    extensions = [*args.extensions, *package_extensions()]
     terminal = None
     try:
         source = _session(args)
@@ -178,7 +190,7 @@ def main() -> int:
     asyncio.run(
         _answer_and_exit(
             _print_answer(
-                args.prompt or "",
+                parser,
                 answer,
                 terminal,
                 source=source,
@@ -198,6 +210,60 @@ def main() -> int:
     )
 
 
+def _checked_prompt(
+    parser: argparse.ArgumentParser, args: argparse.Namespace
+) -> str | None:
+    """The prompt, or None for a conversation. Exits if it does not fit the options."""
+    if args.mode == "json" and not args.prompt:
+        parser.error("--mode json needs a prompt")
+    is_single = args.print or args.mode == "json"
+    if is_single != bool(args.prompt) or args.prompt == "":
+        parser.error("-p and a prompt must be given together")
+    return args.prompt
+
+
+def _add_flags(parser: argparse.ArgumentParser, flags: list[FlagInfo]) -> None:
+    """Make the flags of extensions options like our own."""
+    group = parser.add_argument_group("flags of extensions")
+    for flag in flags:
+        about = flag.description or f"from {flag.extension}"
+        try:
+            option = group.add_argument(
+                f"--{flag.name}",
+                dest=f"{_FLAG}{flag.name}",
+                default=argparse.SUPPRESS,
+                action="store_true" if flag.type is bool else "store",
+                help=printable(about).replace("%", "%%"),
+            )
+        except argparse.ArgumentError:
+            _report(
+                f'Warning: the flag --{flag.name} of the extension "{flag.extension}" '
+                "cannot be used, because ppi has an option with that name."
+            )
+        else:
+            option.metavar = "VALUE"
+
+
+async def _help(
+    parser: argparse.ArgumentParser,
+    answer: TextIO | None,
+    extensions: list[str | EntryPoint],
+) -> int:
+    def show(flags: list[FlagInfo]) -> NoReturn:
+        _add_flags(parser, flags)
+        _write(answer, parser.format_help())
+        raise SystemExit(0)
+
+    # Never created, because it is only for the flags.
+    await create_agent_session(
+        persist=False,
+        extensions=extensions,
+        on_extension_error=lambda error: _report(str(error)),
+        flags=show,
+    )
+    return 0
+
+
 async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
     """Exit at once when the work is done, and not when its extensions let go of us.
 
@@ -209,6 +275,9 @@ async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
         status = await work
     except PpiError as error:
         _report(str(error))
+    except SystemExit as error:
+        # The options are wrong, or only the help was wanted.
+        status = error.code if isinstance(error.code, int) else 1
     except BrokenPipeError:
         # The reader has gone.
         pass
@@ -354,7 +423,7 @@ def _choose(what: str, options: list[str]) -> int:
 
 
 async def _print_answer(
-    prompt: str,
+    parser: argparse.ArgumentParser,
     answer: TextIO | None,
     terminal: "Terminal | None",
     *,
@@ -423,7 +492,7 @@ async def _print_answer(
         signal.signal(number, receive)
     try:
         return await _run_prompt(
-            prompt,
+            parser,
             answer,
             terminal,
             source=source,
@@ -461,7 +530,7 @@ def _die(number: int) -> NoReturn:
 
 
 async def _run_prompt(
-    prompt: str,
+    parser: argparse.ArgumentParser,
     answer: TextIO | None,
     terminal: "Terminal | None",
     *,
@@ -478,12 +547,31 @@ async def _run_prompt(
     append_system_prompt: str,
 ) -> int:
     unloaded: list[ExtensionError] = []
+    failed_commands: list[ExtensionError] = []
     answers: list[AssistantMessage] = []
 
     def report(error: ExtensionError) -> None:
         _report(str(error))
         if error.event is None:
             unloaded.append(error)
+        elif error.event.startswith("command /"):
+            failed_commands.append(error)
+
+    prompt: str | None = None
+
+    def choose_flags(flags: list[FlagInfo]) -> dict[str, bool | str]:
+        nonlocal prompt
+        if unloaded:
+            # That ends us anyway, and a flag may be missing only because of it.
+            return {}
+        _add_flags(parser, flags)
+        args = parser.parse_args()
+        prompt = _checked_prompt(parser, args)
+        return {
+            name.removeprefix(_FLAG): value
+            for name, value in vars(args).items()
+            if name.startswith(_FLAG)
+        }
 
     def note(event: AgentEvent) -> None:
         if event["type"] == "message_end":
@@ -507,6 +595,11 @@ async def _run_prompt(
         # Only now, because from here on a signal cannot leave the copy behind.
         session_file = source()
         unused.append(session_file)
+    dialogs = None
+    if terminal:
+        from ppi.interactive import Dialogs
+
+        dialogs = Dialogs(terminal)
     async with await create_agent_session(
         model=model,
         settings=load_settings(),
@@ -518,6 +611,8 @@ async def _run_prompt(
         thinking_level=thinking_level,
         append_system_prompt=append_system_prompt,
         on_event=write if as_json else None,
+        ui=dialogs,
+        flags=choose_flags,
     ) as session:
         if unloaded:
             # As in pi. One of them may be the gate that the user relies on.
@@ -549,18 +644,22 @@ async def _run_prompt(
         elif not terminal:
             session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
-        if terminal:
+        if dialogs:
             from ppi.interactive import Conversation
 
-            status = await Conversation(terminal, session).run()
+            status = await Conversation(dialogs, session).run()
         else:
             # An extension may have started one of its own.
             await session.wait_for_idle()
-            await session.prompt(prompt)
+            await session.prompt(prompt or "")
+            # Also if the prompt was a command.
+            await session.wait_for_idle()
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
         if terminal:
             return status
+    if failed_commands:
+        return 1
     # There is none if an extension took care of the prompt.
     if answers:
         last = answers[-1]

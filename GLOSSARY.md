@@ -64,6 +64,22 @@ _Avoid_: Interrupt, interjection
 A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it. The summaries and shell commands in a session of pi count as such messages too.
 _Avoid_: Extension message, system message, note
 
+**Command**:
+What the user starts by typing its name after a slash. One belongs to `ppi` itself or to an **Extension**, and it runs at once, without the model.
+_Avoid_: Slash text, action, shortcut
+
+**Flag**:
+A command-line option that an **Extension** adds to `ppi`. The user sets it for one run.
+_Avoid_: Setting, parameter
+
+**Dialog**:
+A question of an **Extension** to the user: a choice, yes or no, or a line of text.
+_Avoid_: Prompt, popup, modal
+
+**No Answer**:
+The outcome of a **Dialog** that nobody answered, because there is no user, the user closed it, or the run ended. It is neither yes nor no.
+_Avoid_: Cancelled, refused, denied
+
 **Follow-up Message**:
 A message sent while the agent works, which waits until the agent would otherwise stop.
 _Avoid_: Next prompt, pending prompt

@@ -118,7 +118,9 @@ class Window:
     def _is_drawn(self) -> bool:
         """The status line comes last, after what moved up above the prompt."""
         begun = b"\x1b[?2004h" in self.raw
-        return not begun or "anthropic" in self.text.rpartition("\n")[2]
+        last = self.text.rpartition("\n")[2]
+        # The second one is that of a dialog before the conversation.
+        return not begun or "anthropic" in last or "Ctrl-C to give no" in last
 
     def wait_until_idle(self) -> str:
         return self.wait(lambda text: "Ctrl-C to" not in text)

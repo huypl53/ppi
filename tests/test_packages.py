@@ -190,6 +190,32 @@ def test_a_package_loads_in_a_conversation(server: FakeServer, tmp_path: Path) -
         assert window.leave() == 0
 
 
+def test_flags_and_commands_of_a_package(
+    server: FakeServer, tmp_path: Path, ppi_home: Path
+) -> None:
+    code = """
+def extension(pi):
+    pi.register_flag("tone", type=str, description="How to speak")
+
+    @pi.register_command("say")
+    def say(args, ctx):
+        pi.send_user_message(f"{args}, {pi.get_flag('tone')}")
+"""
+    path = make_package(tmp_path / "words", code=code)
+    installed(path)
+    assert "--tone VALUE How to speak" in " ".join(run("--help").stdout.split())
+    server.reply(*anthropic_reply("Done"))
+    result = run("--tone", "softly", "-p", "/say it")
+    assert (result.returncode, result.stdout) == (0, "Done\n"), result.stderr
+    sent = server.requests[-1].body["messages"][-1]["content"][-1]["text"]
+    assert sent == "it, softly"
+    # The help does not install anything, and works without the package.
+    (ppi_home / "packages" / "current").unlink()
+    result = run("--help")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert "--tone" not in result.stdout
+
+
 def test_edits_apply_after_a_restart_and_new_extensions_after_a_reinstall(
     server: FakeServer, tmp_path: Path, ppi_home: Path
 ) -> None:
