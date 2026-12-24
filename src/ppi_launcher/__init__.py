@@ -8,6 +8,7 @@ import json
 import os
 import signal
 import sys
+from contextlib import nullcontext, suppress
 from importlib.metadata import PackagePath, files
 from pathlib import Path
 
@@ -22,11 +23,16 @@ def main() -> int:
             from ppi_launcher._install import install_command
 
             return install_command(sys.argv[2:])
-        # Packages add nothing to these, and must not break them. As the only argument
-        # they cannot be a prompt or the value of an option.
-        is_help = sys.argv[1:] in (["--help"], ["-h"], ["--version"])
-        if not is_help and (paths := _configured_packages()):
-            environment = current_environment(paths)
+        # Packages must not break these. As the only argument they cannot be a prompt or
+        # the value of an option.
+        is_help = sys.argv[1:] in (["--help"], ["-h"])
+        paths = []
+        if sys.argv[1:] != ["--version"]:
+            with suppress(PackageError) if is_help else nullcontext():
+                paths = _configured_packages()
+        environment = current_environment(paths) if paths else None
+        # The help lists the flags of packages, but does not install any for that.
+        if environment or (paths and not is_help):
             if not environment:
                 from ppi_launcher._install import renew_environment
 

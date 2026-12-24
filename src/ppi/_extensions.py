@@ -1,10 +1,13 @@
 """Loads extensions, keeps what they register, and calls their event handlers."""
 
 import asyncio
+import inspect
 import itertools
 import os
+import re
 import sys
 import time
+from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
@@ -77,6 +80,7 @@ if TYPE_CHECKING:
     from ppi._session import AgentSession
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
+type CommandHandler = Callable[[str, ExtensionContext], Awaitable[object] | object]
 type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
 type Notice = (
     SessionStartEvent
@@ -134,6 +138,33 @@ _CONVERSATION: TypeAdapter[list[_Conversation]] = TypeAdapter(
 )
 _PAYLOAD = TypeAdapter(dict[str, Any] | None)
 _modules = itertools.count(1)
+
+
+@dataclass(frozen=True)
+class CommandInfo:
+    """A slash command of an extension. `AgentSession.prompt` runs it."""
+
+    name: str
+    """What to type after the slash. It ends in ":1", ":2" and so on if extensions share it."""
+    description: str
+    extension: str
+    """As in `ExtensionError`."""
+
+
+@dataclass(frozen=True)
+class FlagInfo:
+    """A flag that an extension has registered. See `ExtensionAPI.register_flag`."""
+
+    name: str
+    type: type[bool] | type[str]
+    default: bool | str | None
+    description: str
+    extension: str
+    """As in `ExtensionError`."""
+
+
+type Flags = Mapping[str, bool | str]
+type FlagChooser = Callable[[list[FlagInfo]], Flags]
 
 
 class EventBus:
@@ -197,6 +228,9 @@ class ExtensionAPI:
         """The providers to add once it has loaded. None after that."""
         self._tools: dict[str, RegisteredTool] = {}
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
+        self._commands: dict[str, tuple[CommandHandler, str]] = {}
+        """By name, what each one runs, and its description."""
+        self._flags: dict[str, FlagInfo] = {}
 
     @overload
     def register_tool[F: ToolFunction](
@@ -514,6 +548,93 @@ class ExtensionAPI:
 
         return register
 
+    def register_command[F: CommandHandler](
+        self, name: str, /, *, description: str | None = None
+    ) -> Callable[[F], F]:
+        """Decorate a function that runs when the user types `/name`.
+
+        It is called with the rest of the line, or an empty string, and the context. It
+        shows what it has to say with `ctx.ui`, or calls `send_user_message` to let the
+        model answer. The description is by default the first line of its docstring.
+
+        It runs at once, also while the agent works, and `input` handlers do not get it.
+        `ctx.signal` is its own, and not that of the agent: it is set when the command is
+        interrupted or the session closes. A function that is not async runs on the event
+        loop, so it must be quick. An error is reported.
+
+        As in pi, all commands stay if extensions use the same name: they become `/name:1`,
+        `/name:2` and so on, in the order in which the extensions were loaded. In a
+        conversation, the commands of ppi itself win over one with the same name.
+        """
+        if not isinstance(name, str) or not re.fullmatch(r"\w[\w:.-]*", name):
+            raise ValueError(
+                f"{name!r} cannot be the name of a command. Use letters, digits, "
+                "underscores, dashes, dots and colons, without the slash."
+            )
+
+        def register(function: F) -> F:
+            if not callable(function):
+                raise TypeError(f'Command "{name}" needs a function, not {function!r}')
+            text = description
+            if text is None:
+                text, *_ = (inspect.getdoc(function) or "").split("\n")
+            self._commands[name] = function, " ".join(text.split())
+            return function
+
+        return register
+
+    def register_flag(
+        self,
+        name: str,
+        /,
+        *,
+        type: type[bool] | type[str] = bool,
+        default: bool | str | None = None,
+        description: str = "",
+    ) -> None:
+        """Add an option to the command line: `--name`, or `--name VALUE` with `type=str`.
+
+        Call it while the extension loads, because the command line is read right after
+        that. As in pi, extensions that register the same flag all get its value. An
+        option of `ppi` itself wins over a flag with the same name.
+        """
+        if self._host.session:
+            raise PpiError(
+                f'The flag "{name}" comes too late: the command line has been read. '
+                "Register it in extension() itself, and not in a handler."
+            )
+        if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9][\w-]*", name):
+            raise ValueError(
+                f"{name!r} cannot be the name of a flag. Use letters, digits, "
+                "underscores and dashes, without the leading dashes."
+            )
+        if type not in (bool, str):
+            raise TypeError(f'The type of flag "{name}" must be bool or str')
+        if default is not None and not isinstance(default, type):
+            raise TypeError(
+                f'The default of flag "{name}" must be of the type {type.__name__}, not '
+                f"{default!r}"
+            )
+        other = self._host.flags().get(name)
+        if other and other.type is not type:
+            raise ValueError(
+                f'The extension "{other.extension}" has already registered the flag '
+                f'"{name}" with the type {other.type.__name__}'
+            )
+        self._flags[name] = FlagInfo(
+            name, type, default, " ".join(description.split()), self._name
+        )
+
+    def get_flag(self, name: str) -> bool | str | None:
+        """What the user chose for a flag of this extension, or else its default.
+
+        While the extension loads, it is always the default. As in pi, it is None for a
+        flag that this extension has not registered.
+        """
+        if name not in self._flags:
+            return None
+        return self._host.flag_values.get(name, self._flags[name].default)
+
     def send_message(
         self,
         message: NewCustomMessage,
@@ -720,6 +841,7 @@ class ExtensionHost:
         self._loop = asyncio.get_running_loop()
         self.cwd = cwd
         self.session: AgentSession | None = None
+        self.flag_values: Flags = {}
         self.channels: dict[
             str, list[tuple[ExtensionAPI, Callable[[Any], object]]]
         ] = {}
@@ -837,6 +959,58 @@ class ExtensionHost:
             for name, tool in list(api._tools.items()):
                 tools.setdefault(name, tool)
         return tools
+
+    def flags(self) -> dict[str, FlagInfo]:
+        """The first extension to register a name describes it."""
+        flags: dict[str, FlagInfo] = {}
+        for api in self._loaded:
+            for name, flag in api._flags.items():
+                flags.setdefault(name, flag)
+        return flags
+
+    def set_flags(self, chosen: Flags | FlagChooser) -> None:
+        flags = self.flags()
+        is_known = isinstance(chosen, Mapping)
+        values = chosen if is_known else chosen(list(flags.values()))
+        for name, value in values.items():
+            if not (flag := flags.get(name)):
+                raise PpiError(
+                    f"No extension has registered the flag {name!r}. Choose from: "
+                    f"{', '.join(flags) or '(none)'}."
+                )
+            if not isinstance(value, flag.type):
+                raise PpiError(
+                    f'The flag "{name}" must be of the type {flag.type.__name__}, not '
+                    f"{value!r}."
+                )
+        self.flag_values = dict(values)
+
+    def commands(self) -> dict[str, tuple[CommandInfo, CommandHandler]]:
+        """By the name that runs them. Names are made unique as in pi."""
+        found = [
+            (api._name, name, *command)
+            for api in self._loaded
+            for name, command in list(api._commands.items())
+        ]
+        shared = Counter(name for _, name, _, _ in found)
+        commands: dict[str, tuple[CommandInfo, CommandHandler]] = {}
+        for extension, name, handler, description in found:
+            unique = f"{name}:1" if shared[name] > 1 else name
+            for number in itertools.count(2):
+                if unique not in commands:
+                    break
+                unique = f"{name}:{number}"
+            commands[unique] = CommandInfo(unique, description, extension), handler
+        return commands
+
+    async def run_command(
+        self, name: str, arguments: str, ctx: ExtensionContext
+    ) -> None:
+        info, handler = self.commands()[name]
+        try:
+            await _call(handler, arguments, ctx)
+        except Exception as error:  # noqa: BLE001
+            self.report(info.extension, f"command /{name}", error)
 
     def handles(self, event: str) -> bool:
         return bool(self._handlers(event))

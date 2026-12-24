@@ -93,9 +93,10 @@ class Window:
         self.pid = int(self._reports.readline())
         self._restored = False
 
-    def resize(self, columns: int) -> None:
-        self._screen.resize(40, columns)
-        fcntl.ioctl(self.tty, termios.TIOCSWINSZ, struct.pack("4H", 40, columns, 0, 0))
+    def resize(self, columns: int, rows: int = 40) -> None:
+        self._screen.resize(rows, columns)
+        size = struct.pack("4H", rows, columns, 0, 0)
+        fcntl.ioctl(self.tty, termios.TIOCSWINSZ, size)
 
     def type(self, text: str) -> None:
         os.write(self._end, text.encode())
@@ -121,10 +122,13 @@ class Window:
         """The status line comes last, after what moved up above the prompt."""
         begun = b"\x1b[?2004h" in self.raw
         status = self.text.rpartition("\n")[2]
-        return not begun or "anthropic/" in status or "acme/" in status
+        # The last one is that of a dialog before the conversation.
+        ends = ("anthropic/", "acme/", "Ctrl-C to give no")
+        return not begun or any(end in status for end in ends)
 
     def wait_until_idle(self) -> str:
-        return self.wait(lambda text: "Ctrl-C to" not in text)
+        busy = ("Ctrl-C to", "Waiting for you")
+        return self.wait(lambda text: not any(state in text for state in busy))
 
     def leave(self) -> int:
         """Read until the process has ended, and return its status."""
@@ -744,7 +748,7 @@ import sys
 from ppi import interactive
 
 def extension(pi):
-    interactive.PRINTED_PARTS = 3
+    interactive.PRINTED_SIZE = 200_000
     @pi.on("input")
     def flood(event, ctx):
         for number in range(50):

@@ -2,7 +2,13 @@
 
 from ppi._contract import ExtensionContext, ToolContext
 from ppi._custom import StreamRequest
-from ppi._extensions import EventBus, Extension, ExtensionAPI
+from ppi._extensions import (
+    CommandInfo,
+    EventBus,
+    Extension,
+    ExtensionAPI,
+    FlagInfo,
+)
 from ppi._models import Model, ModelCost, load_settings
 from ppi._providers import ModelRegistry
 from ppi._session import AgentSession, create_agent_session
@@ -80,6 +86,7 @@ from ppi._types import (
     UsageRecord,
     UserMessage,
 )
+from ppi._ui import UserInterface
 
 __all__ = [
     "APIKeyError",
@@ -97,6 +104,7 @@ __all__ = [
     "BeforeAgentStartResult",
     "BeforeProviderRequestEvent",
     "CancelSignal",
+    "CommandInfo",
     "CompactionError",
     "CompactionPreparation",
     "CompactionReason",
@@ -112,6 +120,7 @@ __all__ = [
     "ExtensionAPI",
     "ExtensionContext",
     "ExtensionError",
+    "FlagInfo",
     "InputDecision",
     "InputEvent",
     "Message",
@@ -156,6 +165,7 @@ __all__ = [
     "TurnStartEvent",
     "Usage",
     "UsageRecord",
+    "UserInterface",
     "UserMessage",
     "create_agent_session",
     "fork_session",

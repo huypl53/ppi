@@ -9,7 +9,7 @@ uv run ppi
 uv run ppi -p "Which tests does this project have?"
 ```
 
-`ppi` alone opens a conversation in the terminal, and `ppi -p` answers one prompt and exits. In a conversation, `/help` lists the commands and keys, and `/compact` summarizes its older part, with what you write after it as instructions. While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done. Ctrl-C stops the agent and gives you back what it has not been sent yet. Of tool output you see the last five lines: the session holds all that the model got.
+`ppi` alone opens a conversation in the terminal, and `ppi -p` answers one prompt and exits. In a conversation, `/help` lists the commands and keys, also the commands of extensions, and `/compact` summarizes its older part, with what you write after it as instructions. While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done. Ctrl-C stops the agent and gives you back what it has not been sent yet. Of tool output you see the last five lines: the session holds all that the model got.
 
 The default model is Claude Opus 5.6. Choose another one with `--model provider/model`, or in `~/.ppi/settings.json`, where you can also add any endpoint that speaks OpenAI's chat completions API:
 
@@ -223,6 +223,72 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
+
+### Commands, flags and dialogs
+
+An extension can add slash commands and command-line options, and ask the user:
+
+```python
+from ppi import ExtensionAPI, ExtensionContext, ToolCallDecision, ToolCallEvent
+
+
+def extension(pi: ExtensionAPI) -> None:
+    pi.register_flag("allow-push", description="Let the agent push without asking")
+    pi.register_flag("branch", type=str, default="main", description="Where to push")
+
+    @pi.register_command("push")
+    async def push(args: str, ctx: ExtensionContext) -> None:
+        """Push the current branch."""
+        result = await pi.exec("git", ["push", args or "origin"], signal=ctx.signal)
+        ctx.ui.notify(result.stderr, "info" if result.code == 0 else "error")
+
+    @pi.on("tool_call")
+    async def gate(
+        event: ToolCallEvent, ctx: ExtensionContext
+    ) -> ToolCallDecision | None:
+        if event["toolName"] != "bash" or pi.get_flag("allow-push"):
+            return None
+        command = event["input"]["command"]
+        if "git push" not in command:
+            return None
+        if await ctx.ui.confirm("Let the agent push?", command) is not True:
+            return {"block": True, "reason": "The user has not approved this."}
+        return None
+```
+
+```sh
+ppi -e push.py --branch dev
+```
+
+- `ctx.ui` has `select`, `confirm` and `input`, which wait for the user, and `notify` and `set_status`, which do not. A status stays in view until you set it to `None`.
+- **No answer is `None`, and is not a "no".** You get it at once if there is no user, as with `ppi -p` and `--mode json`, and also when the user closes the dialog with Ctrl-C or Escape, or the run ends. A permission gate must therefore allow a call only if `confirm` `is True`, or if `select` returned the very option that allows it. `ctx.has_ui` tells whether a user is present, for example to give another reason.
+- Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting. A tool that opens a dialog must be `async`.
+- A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, as in pi, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
+- `ppi -p "/push origin"` runs a command as well, and then waits for the agent if the command started it. The exit status is 1 if the command failed.
+- Flags are read once all extensions have loaded, so their values are there from `session_start` on. `ppi --help`, together with your `-e` options, lists them. A flag that no extension has is an error. Write a value that begins with a dash as `--branch=-x`: in `--branch -e.py`, `ppi` takes `-e.py` for its own option and runs that file, because it does not know the flag before the extensions have loaded. A session does not remember them.
+
+An application answers the dialogs with a `UserInterface` of its own. What it does not override does nothing, and gives no answer:
+
+```python
+from ppi import UserInterface, create_agent_session
+
+
+class Desk(UserInterface):
+    async def confirm(self, title: str, message: str = "") -> bool | None:
+        return await my_window.ask(f"{title}\n{message}")
+
+
+session = await create_agent_session(
+    extensions=["push.py"], ui=Desk(), flags={"branch": "dev"}
+)
+for command in session.commands:
+    print(f"/{command.name}: {command.description}")
+await session.prompt("/push origin")
+```
+
+The task that shows a dialog is cancelled when the run or the session ends. `prompt` runs commands, so do not pass it a text that starts with a slash and that you do not trust.
+
+### What to know
 
 When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
 
