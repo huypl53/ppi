@@ -8,17 +8,18 @@ dependencies = [
     "httpx>=0.29.0",
     "jsonschema>=4.26.0",
     "pydantic>=2.14.4",
+    "uv>=0.14.0",
 ]
 
 [project.scripts]
-ppi = "ppi.cli:main"
+ppi = "ppi_launcher:main"
 
 [build-system]
 requires = ["uv_build>=0.9.26,<0.10.0"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
-module-name = "ppi"
+module-name = ["ppi", "ppi_launcher"]
 
 [tool.ruff.lint]
 # Preview is on only so that PLW1514 can be selected.
