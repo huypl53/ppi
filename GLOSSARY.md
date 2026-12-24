@@ -61,7 +61,7 @@ A message sent while the agent works, which the model gets before its next answe
 _Avoid_: Interrupt, interjection
 
 **Custom Message**:
-A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it.
+A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it. The summaries and shell commands in a session of pi count as such messages too.
 _Avoid_: Extension message, system message, note
 
 **Follow-up Message**:

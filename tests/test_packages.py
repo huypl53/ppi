@@ -14,6 +14,7 @@ from typing import Any
 import pytest
 from fake_server import FakeServer, anthropic_reply, anthropic_tools
 from test_cli import PPI, run
+from test_interactive import opened
 from wheels import SOURCES, agent_wheel, dependency_wheels, simple_wheel
 
 from ppi import ExtensionError, create_agent_session
@@ -175,6 +176,18 @@ def test_an_installed_package_works_and_the_project_is_untouched(
     assert Path(agent) == SOURCES / "ppi" / "__init__.py"
     assert Path(cwd).samefile(project)
     assert snapshot(project) == before
+
+
+def test_a_package_loads_in_a_conversation(server: FakeServer, tmp_path: Path) -> None:
+    installed(make_package(tmp_path / "words"))
+    server.reply(*anthropic_tools(("words", {})))
+    server.reply(*anthropic_reply("Done"))
+    with opened() as window:
+        window.send("Go")
+        assert "✓ words\n  from words" in window.wait("Done")
+        window.wait_until_idle()
+        window.send("/quit")
+        assert window.leave() == 0
 
 
 def test_edits_apply_after_a_restart_and_new_extensions_after_a_reinstall(
