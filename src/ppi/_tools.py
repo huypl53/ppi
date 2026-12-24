@@ -2,7 +2,6 @@
 
 import asyncio
 import codecs
-import json
 import os
 import shlex
 import shutil
@@ -12,10 +11,10 @@ import time
 from asyncio.subprocess import DEVNULL, STDOUT, Process
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from ppi._contract import RegisteredTool, ToolContext, ToolError, define_tool
 from ppi._types import Message, Tool, ToolCall
 
 MAX_LINES = 2000
@@ -27,66 +26,25 @@ IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""
 
 
-class ToolError(Exception):
-    """A failure whose message is the tool's result."""
+def _builtin(
+    declaration: Tool,
+    snippet: str,
+    run: Callable[..., Awaitable[str]],
+    guidelines: list[str] | tuple[str, ...] = (),
+) -> RegisteredTool:
+    async def call(arguments: dict[str, object], ctx: ToolContext) -> str:
+        # As in pi, what the schema does not name is ignored.
+        known = declaration["parameters"]["properties"]
+        given = {key: value for key, value in arguments.items() if key in known}
+        return await run(ctx.cwd, **given)
 
-
-@dataclass(frozen=True)
-class _BuiltinTool:
-    declaration: Tool
-    snippet: str
-    run: Callable[..., Awaitable[str]]
-
-
-def check_arguments(call: ToolCall) -> dict[str, object]:
-    """The arguments to run the call with. Raises ToolError if it cannot run."""
-    name = call["name"]
-    if name not in TOOLS:
-        raise ToolError(f"Tool {name} not found. Available tools: {', '.join(TOOLS)}")
-    if "argumentsError" in call:
-        raise ToolError(
-            f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
-        )
-    # shortcut: knows only the flat strings and numbers of the built-in tools, replace
-    # it with a schema validator when extensions bring their own (issue #7).
-    parameters = TOOLS[name].declaration["parameters"]
-    arguments: dict[str, object] = {}
-    errors: list[str] = []
-    for key, schema in parameters["properties"].items():
-        value = call["arguments"].get(key)
-        if schema["type"] == "number" and isinstance(value, str):
-            # As in pi, because models often send "5" for 5.
-            with suppress(ValueError, RecursionError):
-                value = json.loads(value)
-        if value is None:
-            if key in parameters["required"]:
-                errors.append(f"  - {key}: is required")
-        elif schema["type"] == "string" and not isinstance(value, str):
-            errors.append(f"  - {key}: must be a string")
-        elif schema["type"] == "number" and (
-            isinstance(value, bool) or not isinstance(value, int | float)
-        ):
-            errors.append(f"  - {key}: must be a number")
-        else:
-            arguments[key] = value
-    if errors:
-        raise ToolError(
-            f'Validation failed for tool "{name}":\n'
-            + "\n".join(errors)
-            + f"\n\nReceived arguments:\n{json.dumps(call['arguments'])}"
-        )
-    return arguments
-
-
-async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
-    """Raises ToolError with what to tell the model if the tool fails."""
-    try:
-        return await TOOLS[name].run(cwd, **arguments)
-    except ToolError:
-        raise
-    # Whatever goes wrong in a tool is for the model to read and work around.
-    except Exception as error:  # noqa: BLE001
-        raise ToolError(str(error) or type(error).__name__) from error
+    return define_tool(
+        call,
+        **declaration,
+        prompt_snippet=snippet,
+        prompt_guidelines=guidelines,
+        sequential=False,
+    )
 
 
 def with_missing_results(messages: list[Message]) -> list[Message]:
@@ -405,7 +363,7 @@ def _size(count: int) -> str:
 TOOLS = {
     tool.declaration["name"]: tool
     for tool in [
-        _BuiltinTool(
+        _builtin(
             declaration={
                 "name": "read",
                 "description": "Read the contents of a text file. Output is truncated to "
@@ -434,9 +392,10 @@ TOOLS = {
                 },
             },
             snippet="Read file contents",
+            guidelines=["Use read to examine files instead of cat or sed."],
             run=_read,
         ),
-        _BuiltinTool(
+        _builtin(
             declaration={
                 "name": "bash",
                 "description": "Execute a bash command in the current working directory. "
