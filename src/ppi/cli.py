@@ -36,7 +36,8 @@ STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
 
 _CONTROL = re.compile(
-    r"\x1b\[[0-9;:]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]"
+    r"\x1b\[[0-9;:]*m|"
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
 )
 
 
@@ -443,11 +444,14 @@ async def _run_prompt(
         if terminal:
             from ppi.interactive import Conversation
 
-            return await Conversation(terminal, session).run()
-        session.subscribe(partial(_print_event, answer))
-        await session.prompt(prompt)
+            status = await Conversation(terminal, session).run()
+        else:
+            session.subscribe(partial(_print_event, answer))
+            await session.prompt(prompt)
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
+        if terminal:
+            return status
     # There is none if an extension took care of the prompt.
     if answers:
         last = answers[-1]

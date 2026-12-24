@@ -241,20 +241,20 @@ def _message(raw: Entry) -> AgentMessage | None:
                 custom["details"] = raw["details"]
             return custom
         case "bashExecution" if not raw.get("excludeFromContext"):
-            return _user([_block(_shell_text(raw))], timestamp)
+            return _imported("bashExecution", _shell_text(raw), timestamp)
         case "branchSummary":
             text = (
                 "The following is a summary of a branch that this conversation came back "
                 f"from:\n\n<summary>\n{_text(raw.get('summary'))}</summary>"
             )
-            return _user([_block(text)], timestamp)
+            return _imported("branchSummary", text, timestamp)
         case "compactionSummary":
             text = (
                 "The conversation history before this point was compacted into the "
                 f"following summary:\n\n<summary>\n{_text(raw.get('summary'))}\n"
                 "</summary>"
             )
-            return _user([_block(text)], timestamp)
+            return _imported("compactionSummary", text, timestamp)
         case "toolResult":
             result: ToolResultMessage = {
                 "role": "toolResult",
@@ -399,6 +399,17 @@ def _shell_text(raw: Entry) -> str:
 
 def _block(text: str) -> TextContent:
     return {"type": "text", "text": text}
+
+
+def _imported(kind: str, text: str, timestamp: int) -> CustomMessage:
+    """What pi keeps in a role of its own, so that it is not taken for the user's."""
+    return {
+        "role": "custom",
+        "customType": kind,
+        "content": [_block(text)],
+        "display": True,
+        "timestamp": timestamp,
+    }
 
 
 def _user(content: list[TextContent], timestamp: int) -> UserMessage:

@@ -44,6 +44,15 @@ from ppi.cli import printable
 DOUBLE_PRESS_SECONDS = 0.5
 """How soon a second Ctrl-C has to follow to leave, as in pi."""
 
+STOP_SECONDS = 1.0
+"""How long after the end of a run Ctrl-C still belongs to stopping it."""
+
+RESIZE_SECONDS = 0.3
+"""How long the window must keep its size. Tmux says up to 0.25 s late what it is."""
+
+PRINTED_PARTS = 100
+"""How much output of extensions can wait to be shown, in parts of up to 64 KiB."""
+
 OUTCOME_LINES = 5
 """How much of the output of a tool is shown. The model and the session get it all."""
 
@@ -86,32 +95,60 @@ class _Renderer(Renderer):
     """Erases all that it drew, also if the window has become narrower since.
 
     The terminal wraps the lines then. The library does not expect that, and would leave
-    some of them behind at every step.
+    some of them behind.
 
-    shortcut: what we draw after the terminal changed and before it says so can leave a
-    copy of the unfinished line above. Print the whole conversation again, as pi does, if
-    that matters.
+    While the window changes, nothing is drawn or erased: some terminals tell the size
+    late, and from a wrong one we would erase finished lines.
+
+    shortcut: what we draw after the terminal changed and before it says so can still
+    leave a copy of the unfinished line, or take finished lines away. Print the whole
+    conversation again, as pi does, if that matters.
     """
 
+    _app: Application[object] | None = None
     _window: Window | None = None
+    _drawn_size: Size | None = None
     _size: Size | None = None
+    _rests_at = 0.0
+
+    def is_resizing(self) -> bool:
+        app = self._app
+        if not app or app.is_done:
+            return False
+        size = self.output.get_size()
+        if size != self._size:
+            self._size = size
+            self._rests_at = time.monotonic() + RESIZE_SECONDS
+            # A bit later, because the clock of the event loop is not exact.
+            asyncio.get_running_loop().call_later(RESIZE_SECONDS + 0.02, app.invalidate)
+        return time.monotonic() < self._rests_at
+
+    def request_absolute_cursor_position(self) -> None:
+        """We do not use it, and the library would insist that we have erased."""
 
     def render(
         self, app: Application[object], layout: Layout, is_done: bool = False
     ) -> None:
+        if self.is_resizing():
+            return
         size = self.output.get_size()
-        if size != self._size:
+        if size != self._drawn_size:
             self.erase()
         super().render(app, layout, is_done)
-        self._size, self._window = size, layout.current_window
+        if not self._app:
+            self._app, self._size = app, size
+        self._drawn_size, self._window = size, layout.current_window
 
     def erase(self, leave_alternate_screen: bool = True) -> None:
+        if self.is_resizing():
+            return
         screen, columns = self.last_rendered_screen, self.output.get_size().columns
         # These two do not wrap, and we would erase the conversation.
         wraps = not {"XTERM_VERSION", "STY"} & os.environ.keys()
-        if screen and self._window and self._size and wraps:
+        if screen and self._window and self._drawn_size and wraps:
             cursor = screen.get_cursor_position(self._window)
-            wrapped = cursor.x // columns if columns < self._size.columns else 0
+            is_narrower = columns < self._drawn_size.columns
+            wrapped = cursor.x // columns if is_narrower else 0
             for y in range(cursor.y):
                 row = screen.data_buffer[y]
                 end = max((x for x in row if row[x].char != " "), default=-1)
@@ -146,15 +183,20 @@ class Terminal:
         by_name = os.ttyname(0) == "/dev/tty"
         keyboard = os.ttyname(screen.fileno()) if by_name else os.dup(0)
         self.input = _Keyboard(open(keyboard, encoding="utf-8"))  # noqa: SIM115
+        self.renderer = _Renderer(Style([]), self.output)
         self.app: Application[None] | None = None
         self.loop: asyncio.AbstractEventLoop | None = None
         """The event loop, once `app` runs in it."""
         self._modes = termios.tcgetattr(self.input.fileno())
         self._stderr = os.dup(2)
         self._closed = False
+        self._waiting: StyleAndTextTuples = []
+        """What `show` got while the window changed its size."""
         # shortcut: drops the oldest output if a program prints faster than the terminal
         # shows it. Write it to a file if that matters.
-        self._printed: deque[str] = deque(maxlen=100)
+        self._printed: deque[str] = deque()
+        # Each is written by one thread only, so that no lock can stop a signal handler.
+        self._dropped = self._dropped_shown = 0
         self._read_end, write_end = os.pipe()
         self._stop_reading, self._stop = os.pipe()
         os.dup2(write_end, 1)
@@ -170,11 +212,17 @@ class Terminal:
 
     def show(self, text: str, style: str = "") -> None:
         """Print lines above the prompt, where they stay."""
+        self._waiting.append((style, printable(text + "\n")))
+        self.show_waiting()
+
+    def show_waiting(self) -> None:
         app = self.app if self.app and self.app.is_running else None
+        if not self._waiting or (app and self.renderer.is_resizing()):
+            return
+        waiting, self._waiting = self._waiting, []
         if app:
             app.renderer.erase()
-        fragments: StyleAndTextTuples = [(style, printable(text + "\n"))]
-        print_formatted_text(self.output, fragments, Style([]))
+        print_formatted_text(self.output, waiting, Style([]))
         if app:
             app.renderer.render(app, app.layout)
 
@@ -196,7 +244,8 @@ class Terminal:
         self._reader.join(1)
         if self.app and self.app.is_running:
             self.app.renderer.erase()
-            self.app = None
+        self.app = None
+        self.show_waiting()
         self._show_printed()
 
     def _read(self) -> None:
@@ -205,7 +254,11 @@ class Terminal:
         stopping = False
         while not stopping:
             ends = [self._read_end, self._stop_reading]
-            ready, _, _ = select.select(ends, [], [])
+            # A question without a newline must not stay hidden.
+            ready, _, _ = select.select(ends, [], [], 0.3 if rest else None)
+            if not ready:
+                self._keep(rest)
+                rest = ""
             # Then one read gets all that is left, because a pipe holds no more.
             stopping = self._stop_reading in ready
             if self._read_end in ready:
@@ -216,13 +269,15 @@ class Terminal:
                     lines.append(rest)
                     rest = ""
                 if lines:
-                    self._printed.append("\n".join(lines))
-                    self._deliver()
+                    self._keep("\n".join(lines))
         if rest:
-            self._printed.append(rest)
-            self._deliver()
+            self._keep(rest)
 
-    def _deliver(self) -> None:
+    def _keep(self, text: str) -> None:
+        if len(self._printed) >= PRINTED_PARTS:
+            with suppress(IndexError):
+                self._dropped += self._printed.popleft().count("\n") + 1
+        self._printed.append(text)
         if loop := self.loop:
             # It may have ended just now. Then close() shows the rest.
             with suppress(RuntimeError):
@@ -231,8 +286,18 @@ class Terminal:
             self._show_printed()
 
     def _show_printed(self) -> None:
-        while self._printed:
-            self.show(self._printed.popleft(), "dim")
+        try:
+            if dropped := self._dropped - self._dropped_shown:
+                self._dropped_shown += dropped
+                self.show(f"({dropped} lines dropped)", "dim")
+            while self._printed:
+                self.show(self._printed.popleft(), "dim")
+        except Exception as error:
+            if not self.app or not self.app.is_running:
+                raise
+            # The event loop would print it, we would fail to show that, and so on.
+            if not self.app.is_done:
+                self.app.exit(exception=error)
 
 
 class Command(NamedTuple):
@@ -250,9 +315,14 @@ class Conversation:
         }
         self._terminal = terminal
         self._session = session
-        self._sending: set[asyncio.Task[None]] = set()
-        """One of them runs the agent. The others only queue their message."""
-        self._stopping = False
+        self._prompting: asyncio.Task[None] | None = None
+        """Runs the agent for a message of the user."""
+        self._is_working = False
+        """Whether the agent works, also if an extension made it."""
+        self._aborting: asyncio.Task[None] | None = None
+        self._is_stopping = False
+        self._stopped = float("-inf")
+        """When a run last ended, or Ctrl-C was pressed soon after that."""
         self._cleared = float("-inf")
         """When Ctrl-C was last pressed while nothing ran."""
         self._line = ""
@@ -305,7 +375,9 @@ class Conversation:
             output=terminal.output,
             erase_when_done=True,
         )
-        self._app.renderer = _Renderer(self._app.renderer.style, terminal.output)
+        terminal.renderer.style = self._app.renderer.style
+        self._app.renderer = terminal.renderer
+        self._app.before_render += lambda _: terminal.show_waiting()
 
     async def run(self) -> int:
         """Talk until the user leaves, and return the exit status."""
@@ -323,12 +395,11 @@ class Conversation:
             # The terminal has gone.
             return 128 + signal.SIGHUP
         finally:
-            while self._sending:
-                for task in self._sending:
-                    task.cancel()
+            while self._prompting and not self._prompting.done():
+                self._prompting.cancel()
                 # A second signal, which cancels us, does not wait for the tools.
                 with suppress(asyncio.CancelledError):
-                    await asyncio.wait(self._sending)
+                    await asyncio.wait([self._prompting])
         return 0
 
     def _keys(self) -> KeyBindings:
@@ -380,51 +451,81 @@ class Conversation:
         if name := self._command(text):
             self.commands[name].run()
             return
-        task = asyncio.create_task(self._prompt(text, behavior))
-        self._sending.add(task)
-        task.add_done_callback(self._settle)
+        # At once, because Ctrl-C can come before the event loop would start it.
+        loop = asyncio.get_running_loop()
+        task = asyncio.Task(self._prompt(text, behavior), loop=loop, eager_start=True)
+        if not task.done():
+            self._prompting = task
+            task.add_done_callback(self._settle)
+        self._app.invalidate()
 
     async def _prompt(self, text: str, behavior: Literal["steer", "followUp"]) -> None:
         try:
             await self._session.prompt(text, streaming_behavior=behavior)
         except asyncio.CancelledError:
             # The answer says that it was interrupted.
-            pass
+            self._is_working = False
         except Exception as error:  # noqa: BLE001, the conversation goes on
+            self._is_working = False
             self._finish_line()
             kind = "" if isinstance(error, PpiError) else f"{type(error).__name__}: "
             self._show_error(f"{kind}{error}")
 
     def _settle(self, task: asyncio.Task[None]) -> None:
-        self._sending.discard(task)
-        if not self._sending:
-            self._finish_line()
-            self._tools.clear()
-            self._progress.clear()
-            self._stopping = False
+        if task is self._prompting:
+            self._prompting = None
+            self._end_run()
+
+    async def _abort(self) -> None:
+        """Stop a run that an extension started."""
+        # shortcut: such a run says nothing if it fails to save a message, so it seems to
+        # go on until Ctrl-C. Ask the session once it can tell whether it is idle.
+        await self._session.abort()
+        self._aborting = None
+        self._is_working = False
+        if not self._prompting:
+            self._end_run()
+
+    def _end_run(self, *, give_back: bool = True) -> None:
+        self._finish_line()
+        self._tools.clear()
+        self._progress.clear()
+        self._is_stopping = False
+        self._stopped = time.monotonic()
+        if give_back:
+            self._give_back()
         self._app.invalidate()
 
+    def _give_back(self) -> None:
+        """As in pi, the user decides again about what has not been sent."""
+        steering = self._session.get_steering_messages()
+        if texts := [*steering, *self._session.get_follow_up_messages()]:
+            # shortcut: drops what extensions have queued as well. Take only the user's
+            # messages out once the session offers that.
+            self._session.clear_queue()
+            texts += [self._editor.text] if self._editor.text.strip() else []
+            self._editor.text = "\n\n".join(texts)
+            self._editor.buffer.cursor_position = len(self._editor.text)
+
     def _interrupt(self) -> None:
-        if self._sending:
-            self._stopping = True
-            # As in pi, the user decides again about what has not been sent.
-            queued = self._session.clear_queue()
-            texts = [*queued["steering"], *queued["followUp"]]
-            if texts:
-                texts += [self._editor.text] if self._editor.text.strip() else []
-                self._editor.text = "\n\n".join(texts)
-                self._editor.buffer.cursor_position = len(self._editor.text)
-            for task in self._sending:
-                if task.cancelling():
-                    # Not at once, because two cancels at the same time count as one.
-                    asyncio.get_running_loop().call_soon(task.cancel)
-                else:
-                    task.cancel()
+        now = time.monotonic()
+        if self._prompting or self._is_working:
+            self._is_stopping = True
+            self._give_back()
+            if not self._prompting:
+                self._aborting = self._aborting or asyncio.create_task(self._abort())
+            elif self._prompting.cancelling():
+                # Not at once, because two cancels at the same time count as one.
+                asyncio.get_running_loop().call_soon(self._prompting.cancel)
+            else:
+                self._prompting.cancel()
             self._app.invalidate()
-        elif time.monotonic() - self._cleared < DOUBLE_PRESS_SECONDS:
+        elif now - self._stopped < STOP_SECONDS:
+            self._stopped = now
+        elif now - self._cleared < DOUBLE_PRESS_SECONDS:
             self._quit()
         else:
-            self._cleared = time.monotonic()
+            self._cleared = now
             self._editor.buffer.reset()
 
     def _quit(self) -> None:
@@ -447,6 +548,9 @@ class Conversation:
             if message["role"] == "user":
                 text = "".join(block["text"] for block in message["content"])
                 self._terminal.show("\n> " + text.replace("\n", "\n  "), "bold")
+            elif message["role"] == "custom" and message["display"]:
+                text = "".join(block["text"] for block in message["content"])
+                self._terminal.show(f"\n[{message['customType']}]\n{text}")
             elif message["role"] == "assistant":
                 self._finish_line()
                 self._block = None
@@ -460,6 +564,20 @@ class Conversation:
                         "The answer was truncated: the model reached its output limit. "
                         "Ask for a shorter one."
                     )
+        elif event["type"] == "auto_retry_start":
+            # The failed answer has just said why.
+            self._terminal.show(
+                f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
+                f"{event['maxAttempts']})",
+                "ansired",
+            )
+        elif event["type"] == "agent_start":
+            self._is_working = True
+        elif event["type"] == "agent_settled":
+            self._is_working = False
+            if not self._prompting:
+                # Otherwise the session goes on with what is queued.
+                self._end_run(give_back=event["aborted"])
         elif event["type"] == "tool_execution_start":
             what = _describe_call(event["toolName"], event["args"])
             self._tools[event["toolCallId"]] = what
@@ -497,6 +615,8 @@ class Conversation:
                 )
             self._listen({"type": "message_end", "message": message})
         self._tools.clear()
+        if self._session.usage["totalTokens"]:
+            self._count()
 
     def _write(self, block: int, delta: str) -> None:
         if self._block is None:
@@ -564,9 +684,11 @@ class Conversation:
         return lines
 
     def _status(self) -> StyleAndTextTuples:
-        if self._stopping:
+        if self._is_stopping:
             state = "Stopping, Ctrl-C to not wait for tools · "
-        elif self._sending:
+            # The session offers that only to whoever sent the prompt.
+            state = state if self._prompting else "Stopping · "
+        elif self._prompting or self._is_working:
             state = "Working, Ctrl-C to stop · "
         else:
             state = ""

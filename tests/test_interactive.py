@@ -27,8 +27,12 @@ from fake_server import (
     anthropic_tools,
 )
 from test_cli import PPI, run
+from test_resume import answer, text, user, write
 from test_sessions import read
 from test_tools import LINGER, Alive
+
+# How long Ctrl-C still belongs to a run that has ended.
+STOP = 1.1
 
 CTRL_C, CTRL_D, UP = "\x03", "\x04", "\x1b[A"
 
@@ -262,8 +266,8 @@ def test_tools_are_shown_with_their_outcome(server: FakeServer) -> None:
     with opened() as window:
         window.send("Go")
         window.wait("✗ read gone limit=5")
-        shown = window.wait(lambda text: "… read" not in text)
-        assert "No such file" in shown
+        shown = window.wait("No such file")
+        assert "… read" not in shown
         assert f"… bash {command}\n\n>\nWorking" in shown
         Path("go").touch()
         shown = window.wait("Done")
@@ -348,6 +352,176 @@ def test_ctrl_c_without_a_run_clears_and_then_leaves(server: FakeServer) -> None
         assert window.leave() == 0
         assert window.is_as_before()
     assert server.requests == []
+
+
+@pytest.mark.parametrize("what", ["answer", "bash", "retry"])
+def test_quick_ctrl_c_only_stops_the_agent(server: FakeServer, what: str) -> None:
+    if what == "answer":
+        server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    elif what == "bash":
+        server.reply(*anthropic_tools(("bash", {"command": "sleep 60"})))
+    else:
+        server.reply("overloaded", status=529, content_type="text/plain")
+    server.reply(*anthropic_reply("Fine"))
+    seen = {"answer": "Hel", "bash": "… bash", "retry": "Retrying in 2 s (1 of 3)"}
+    with opened() as window:
+        window.send("Go")
+        window.wait(seen[what])
+        window.send("Queued")
+        window.wait("Steering: Queued")
+        window.type("Draft")
+        window.wait("> Draft")
+        for _ in range(5):
+            window.type(CTRL_C)
+            time.sleep(0.15)
+        shown = window.wait_until_idle()
+        assert re.search(r"Interrupted\.\n\n> Queued\n\n *Draft\n", shown)
+        window.type("\r")
+        window.wait("Fine")
+        window.wait_until_idle()
+        # Too late to stop this one.
+        window.type("Next" + CTRL_C + CTRL_C)
+        window.wait("> Next")
+        time.sleep(STOP)
+        window.type(CTRL_C + CTRL_C)
+        assert window.leave() == 0
+    assert asked(server) == ["Go", "Queued\n\nDraft"]
+
+
+def test_retry_is_shown(server: FakeServer) -> None:
+    server.reply("overloaded", status=529, content_type="text/plain")
+    server.reply(*anthropic_reply("Fine"))
+    with opened() as window:
+        window.send("Go")
+        shown = window.wait("Retrying in 2 s (1 of 3)\n\n>\nWorking")
+        assert shown.count("overloaded") == 1
+        window.wait("Fine")
+        assert "Retrying" in window.wait_until_idle()
+
+
+def test_message_sent_while_stopping_is_given_back(server: FakeServer) -> None:
+    Path("hangs.py").write_text(HANGS, encoding="utf-8")
+    server.reply(*anthropic_tools(("hang", {})))
+    server.reply(*anthropic_reply("Fine"))
+    with opened("-e", "hangs.py") as window:
+        window.send("Go")
+        window.wait("… hang: hanging")
+        window.type(CTRL_C)
+        window.wait("Stopping")
+        window.send("Late")
+        window.wait("Steering: Late")
+        shown = window.wait_until_idle()
+        assert "Interrupted.\n\n> Late\nanthropic" in shown
+        window.send(" but fine")
+        window.wait("Fine")
+        assert "Steering:" not in window.wait_until_idle()
+    assert asked(server) == ["Go", "Late but fine"]
+
+
+SPOILS = """
+from pathlib import Path
+
+def extension(pi):
+    @pi.on("input")
+    def spoil(event, ctx):
+        if "streamingBehavior" in event:
+            (path,) = Path.home().rglob("*.jsonl")
+            with path.open("a") as file:
+                file.write("other\\n")
+"""
+
+
+def test_queued_message_that_cannot_be_saved_is_given_back(server: FakeServer) -> None:
+    Path("spoils.py").write_text(SPOILS, encoding="utf-8")
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    with opened("-e", "spoils.py") as window:
+        window.send("Go")
+        window.wait("Hel")
+        window.send("One")
+        window.wait("Steering: One")
+        window.send("Two")
+        window.wait("Steering: Two")
+        barrier.release()
+        shown = window.wait("Another program")
+        shown = window.wait_until_idle()
+        assert re.search(r"\n> One\n\n *Two\nanthropic", shown)
+    assert asked(server) == ["Go"]
+
+
+@pytest.mark.parametrize("handles_input", [False, True])
+def test_ctrl_c_right_after_a_message_does_not_lose_it(
+    server: FakeServer, tmp_path: Path, handles_input: bool
+) -> None:
+    args: list[str] = []
+    if handles_input:
+        code = "def extension(pi):\n    pi.on('input')(lambda event, ctx: None)"
+        Path("watches.py").write_text(code, encoding="utf-8")
+        args = ["-e", "watches.py"]
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    with opened(*args) as window:
+        # One write, so that they are read together.
+        window.type("First\r" + CTRL_C)
+        window.wait("> First")
+        window.wait("Interrupted.")
+        window.wait_until_idle()
+        window.send("Second")
+        window.wait("Hel")
+        window.type("Third\r" + CTRL_C)
+        window.wait(lambda text: text.count("Interrupted.") == 2)
+        assert window.wait_until_idle().endswith(
+            "\n> Third\n" + window.text.rpartition("\n")[2]
+        )
+    assert asked(server) == ["Second"]
+    users = [m["content"][0]["text"] for m in messages(tmp_path) if m["role"] == "user"]
+    assert users == ["First", "Second"]
+
+
+STARTS = """
+import asyncio
+from pathlib import Path
+
+def extension(pi):
+    def note(text, display):
+        pi.send_message({"customType": "note", "content": text, "display": display})
+
+    @pi.on("session_start")
+    async def start(event, ctx):
+        note("early", True)
+        note("hidden", False)
+        async def wait():
+            while not Path("go").exists():
+                await asyncio.sleep(0.01)
+            note("late", True)
+            note("hidden", False)
+            pi.send_user_message("By itself")
+        pi.task = asyncio.create_task(wait())
+"""
+
+
+def test_run_that_an_extension_starts_is_shown_and_can_be_stopped(
+    server: FakeServer,
+) -> None:
+    Path("starts.py").write_text(STARTS, encoding="utf-8")
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    server.reply(*anthropic_reply("Fine"))
+    with opened("-e", "starts.py") as window:
+        assert "\n[note]\nearly\n\n>" in window.text
+        Path("go").touch()
+        shown = window.wait("Hel")
+        assert "\n[note]\nlate\n\n> By itself\n" in shown
+        assert "hidden" not in shown
+        assert "Working, Ctrl-C to stop" in shown
+        window.send("Queued")
+        window.wait("Steering: Queued")
+        window.type(CTRL_C + CTRL_C + CTRL_C)
+        window.wait("Interrupted.")
+        shown = window.wait_until_idle()
+        assert "Interrupted.\n\n> Queued\nanthropic" in shown
+        window.type("\r")
+        window.wait("Fine")
+        window.wait_until_idle()
+    assert asked(server) == ["By itself", "Queued"]
 
 
 @pytest.mark.parametrize("how", ["SIGTERM", "SIGHUP", "terminal", "/quit"])
@@ -440,7 +614,7 @@ def test_terminal_works_after_a_crash(server: FakeServer) -> None:
         assert "gone" in window.text
 
 
-EVIL = "\x1b]0;title\x07\x1b]52;c;aGk=\x07\x9d0;title\x9c\x1b[31mred\x1b[2J\u202e\x08"
+EVIL = "\x1b]0;title\x07\x1b]52;c;aGk=\x07\x9d0;title\x9c\x1b[31mred\x1b[2J\u202e\u200f\u061c\x08"
 
 
 def test_text_cannot_control_the_terminal(server: FakeServer) -> None:
@@ -465,7 +639,7 @@ def test_text_cannot_control_the_terminal(server: FakeServer) -> None:
         assert "red" in window.text
         # No title, clipboard, bell, clear or eight-bit control.
         assert not re.search(rb"\x1b\]|\x07|\x1b\[2J|\xc2[\x80-\x9f]|\x08", window.raw)
-        assert "\u202e".encode() not in window.raw
+        assert not re.search("[\u202e\u200f\u061c]", window.raw.decode())
 
 
 PRINTS = """
@@ -499,10 +673,59 @@ def test_what_extensions_print_is_shown_above_the_prompt(server: FakeServer) -> 
         # Not the keys of the user.
         assert "✗ ask\n  EOF" in shown
         assert "Done\n\n> draft\nanthropic" in shown
+        time.sleep(STOP)
         window.type(CTRL_C + CTRL_C)
         assert window.leave() == 0
-        assert window.text.endswith("no newline")
+        assert window.text.count("no newline") == 1
         assert b"\x1b[2J" not in window.raw
+
+
+def test_output_that_was_dropped_is_counted(server: FakeServer) -> None:
+    code = """
+import sys
+from ppi import interactive
+
+def extension(pi):
+    interactive.PRINTED_PARTS = 3
+    @pi.on("input")
+    def flood(event, ctx):
+        for number in range(50):
+            sys.stdout.write(f"{number}\\n" * 5000)
+            sys.stdout.flush()
+        print("Continue? ", end="", flush=True)
+"""
+    Path("floods.py").write_text(code, encoding="utf-8")
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    with opened("-e", "floods.py") as window:
+        window.send("Go")
+        window.wait("Hel")
+        # Also what has no end yet.
+        window.wait("Continue?")
+        found = re.findall(rb"\((\d+) lines dropped\)", window.raw)
+        shown = len(re.findall(rb"\d\r+\n", window.raw))
+        assert found
+        # A read can end within a line, whose rest then counts with the next part.
+        assert abs(sum(map(int, found)) + shown - 50 * 5000) < 100
+
+
+def test_drawing_that_fails_ends_the_conversation(server: FakeServer) -> None:
+    code = """
+from ppi import interactive
+
+def extension(pi):
+    @pi.on("input")
+    def spoil(event, ctx):
+        def fail(*_):
+            raise ValueError("cannot draw")
+        interactive.print_formatted_text = fail
+        print("Something")
+"""
+    Path("spoils.py").write_text(code, encoding="utf-8")
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    with opened("-e", "spoils.py") as window:
+        window.send("Go")
+        assert window.leave() == 1
+        assert window.is_as_before()
 
 
 def test_extension_that_does_not_load_is_reported(server: FakeServer) -> None:
@@ -516,12 +739,12 @@ def test_extension_that_does_not_load_is_reported(server: FakeServer) -> None:
 def test_conversation_goes_on_after_a_failure(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    server.reply("overloaded", status=529, content_type="text/plain")
+    server.reply("no such model", status=400, content_type="text/plain")
     server.reply(*anthropic_reply("Half", stop_reason="max_tokens"))
     server.reply(*anthropic_reply("Back"))
     with opened() as window:
         window.send("One")
-        window.wait("overloaded")
+        window.wait("no such model")
         window.wait_until_idle()
         window.send("Two")
         window.wait("truncated")
@@ -569,6 +792,27 @@ def test_window_can_be_resized_during_an_answer(server: FakeServer) -> None:
         # Once, and without a rest of how it looked before.
         assert f">Go{'word' * 30}{'more' * 20}end>anthropic" in "".join(shown.split())
         assert shown.endswith("\n>\nanthropic/claude-opus-5-6 · 45 tokens · $0.0004")
+
+
+def test_quick_changes_of_the_window_keep_finished_lines(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    # So that it corrects for lines that the terminal wraps. Pyte does not, which looks
+    # just as if the window were wide again before ppi has drawn.
+    lines = "".join(f"Paragraph {number}\n" for number in range(10))
+    server.reply(*anthropic_reply(lines + "word " * 19, Barrier()))
+    with started("env", "-u", "XTERM_VERSION", PPI) as window:
+        window.wait("anthropic/claude-opus-5-6")
+        window.send("Go")
+        window.wait(lambda text: text.count("word") == 19)
+        for columns in (30, 100, 30, 100):
+            window.resize(columns)
+            time.sleep(0.05)
+        time.sleep(0.5)
+        window.send("Queued")
+        shown = window.wait("Steering: Queued")
+        assert lines in shown
+        assert shown.count("word") == 19
 
 
 @pytest.mark.parametrize("missing", ["input", "output", "control"])
@@ -690,3 +934,35 @@ def test_copy_is_kept_only_if_something_was_asked(
         window.send("/quit")
         assert window.leave() == 0
     assert len(list((tmp_path / "home").rglob("*.jsonl"))) == 1 + asks
+
+
+def test_imported_session_shows_who_wrote_what(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    shell = {"role": "bashExecution", "command": "ls", "output": "x", "exitCode": 0}
+    source = write(
+        tmp_path / "pi.jsonl",
+        user("Question"),
+        answer(text("Reply")),
+        # Its cost still counts.
+        {"type": "context_edit", "targetId": "e2", "replacement": None},
+        {"type": "branch_summary", "fromId": "e1", "summary": "Tried"},
+        {"type": "message", "message": shell},
+        {
+            "type": "custom_message",
+            "customType": "x",
+            "content": "Secret",
+            "display": False,
+        },
+    )
+    with started(PPI, "--import", source, "--usage") as window:
+        window.wait("[bashExecution]\n")
+        shown = window.wait(" tokens · $")
+        assert "[branchSummary]\n" in shown
+        assert "Secret" not in shown
+        assert shown.count("\n> ") == 1
+        window.type(UP)
+        window.wait(lambda text: text.count("> Question") == 2)
+        window.type(CTRL_C + CTRL_C)
+        assert window.leave() == 0
+        assert re.search("Tokens: |No tokens", window.text)
