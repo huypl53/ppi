@@ -427,7 +427,13 @@ def test_signal_to_the_command_ends_its_shell_commands(
 ) -> None:
     alive = Alive(project)
     server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
-    with subprocess.Popen([PPI, "-p", "Go"], stderr=subprocess.PIPE) as process:
+    # Tests started in the background ignore SIGINT, and ppi would inherit that.
+    previous = signal.signal(number, signal.SIG_DFL)
+    try:
+        started = subprocess.Popen([PPI, "-p", "Go"], stderr=subprocess.PIPE)
+    finally:
+        signal.signal(number, previous)
+    with started as process:
         alive.wait_until_up()
         process.send_signal(number)
         _, errors = process.communicate(timeout=10)
