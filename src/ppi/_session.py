@@ -8,17 +8,20 @@ from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _openai
+from ppi import _anthropic, _openai, _tools
 from ppi._http import api_key
-from ppi._models import Model, Models, own_thinking, total_usage
+from ppi._models import Model, Models, for_model, total_usage
 from ppi._session_file import SessionFile
 from ppi._types import (
     AgentEvent,
+    AssistantMessage,
     Message,
     PpiError,
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    ToolExecutionEnd,
+    ToolResultMessage,
     Usage,
     UserMessage,
 )
@@ -58,6 +61,7 @@ class AgentSession:
     ) -> None:
         self._model = model
         self._models = models
+        self._key = ""
         self._cwd = cwd
         self._file = file
         if file:
@@ -86,7 +90,7 @@ class AgentSession:
 
     @property
     def model(self) -> Model:
-        """The model that the next prompt uses.
+        """The model that the next turn uses.
 
         If its `cost` is None, its prices are not known and zero is recorded. Warn your
         users about that, also after `set_model`.
@@ -154,10 +158,9 @@ class AgentSession:
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
-        # A pair, even if the model is switched meanwhile: no other provider gets the key.
-        model, key = self._model, _key(self._model)
+        self._key = _key(self._model)
         # Its own task, so that close() can stop the run without cancelling the caller.
-        self._run = asyncio.create_task(self._answer(text, model, key))
+        self._run = asyncio.create_task(self._answer(text))
         try:
             await self._run
         except asyncio.CancelledError:
@@ -173,14 +176,15 @@ class AgentSession:
     def set_model(self, name: str) -> None:
         """Switch to another model, named as in `create_agent_session`.
 
-        As in pi, this is recorded at once. A running prompt keeps its model.
+        As in pi, this is recorded at once, and a running prompt uses the new model from
+        its next turn on.
         """
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to choose a model."
             )
         model = self._models.find(name)
-        _key(model)
+        key = _key(model)
         if self._file:
             self._file.append(
                 "model_change",
@@ -189,7 +193,7 @@ class AgentSession:
                 provider=model.provider,
                 modelId=model.id,
             )
-        self._model = model
+        self._model, self._key = model, key
 
     async def close(self) -> None:
         """Stop a running prompt and release the connections. Safe to repeat."""
@@ -212,7 +216,7 @@ class AgentSession:
         self._messages.append(message)
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str, model: Model, key: str) -> None:
+    async def _answer(self, text: str) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -227,19 +231,104 @@ class AgentSession:
             self._record(system)
         self._emit({"type": "message_start", "message": user})
         self._record(user)
-        provider = _anthropic if model.api == "anthropic-messages" else _openai
-        messages = own_thinking(self._messages, model)
-        stream = provider.stream(self._client, key, model, messages)
-        async with aclosing(stream):
-            async for event in stream:
-                if event["type"] == "message_end":
-                    self._record(event["message"])
-                else:
-                    self._emit(event)
-        answer = self._messages[-1]
-        self._emit({"type": "turn_end", "message": answer})
+        while True:
+            # Read together, so that no other provider gets the key after a switch.
+            model, key = self._model, self._key
+            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            messages = for_model(_tools.with_missing_results(self._messages), model)
+            stream = provider.stream(self._client, key, model, messages)
+            async with aclosing(stream):
+                async for event in stream:
+                    if event["type"] == "message_end":
+                        self._record(event["message"])
+                    else:
+                        self._emit(event)
+            answer = self._messages[-1]
+            results: list[ToolResultMessage] = []
+            if answer["role"] == "assistant" and answer["stopReason"] != "error":
+                results = await self._run_tools(answer)
+            self._emit({"type": "turn_end", "message": answer, "toolResults": results})
+            if not results:
+                break
+            self._emit({"type": "turn_start"})
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
         self._emit({"type": "agent_settled"})
+
+    async def _run_tools(self, answer: AssistantMessage) -> list[ToolResultMessage]:
+        """Check the calls in order, run them together, record results in that order."""
+        calls = [block for block in answer["content"] if block["type"] == "toolCall"]
+        results: dict[int, ToolResultMessage] = {}
+        ready: list[tuple[int, str, dict[str, object]]] = []
+
+        def finish(
+            index: int, text: str, *, is_error: bool, duration: int | None = None
+        ) -> None:
+            call = calls[index]
+            end: ToolExecutionEnd = {
+                "type": "tool_execution_end",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "result": {"content": [{"type": "text", "text": text}]},
+                "isError": is_error,
+            }
+            if duration is not None:
+                end["durationMs"] = duration
+            self._emit(end)
+            result: ToolResultMessage = {
+                "role": "toolResult",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "content": end["result"]["content"],
+                "isError": is_error,
+                "timestamp": time.time_ns() // 1_000_000,
+            }
+            if duration is not None:
+                result["durationMs"] = duration
+            results[index] = result
+
+        async def run(index: int, name: str, arguments: dict[str, object]) -> None:
+            started = time.perf_counter()
+            is_error = False
+            try:
+                text = await _tools.run_tool(name, arguments, self._cwd)
+            except _tools.ToolError as error:
+                text, is_error = str(error), True
+            duration = round((time.perf_counter() - started) * 1000)
+            finish(index, text, is_error=is_error, duration=duration)
+
+        for index, call in enumerate(calls):
+            self._emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": call["id"],
+                    "toolName": call["name"],
+                    "args": call["arguments"],
+                }
+            )
+            try:
+                if answer["stopReason"] == "length":
+                    raise _tools.ToolError(
+                        f'Tool call "{call["name"]}" was not executed: the response hit '
+                        "the output token limit, so its arguments may be truncated. "
+                        "Re-issue the tool call with complete arguments."
+                    )
+                arguments = _tools.check_arguments(call)
+            except _tools.ToolError as error:
+                finish(index, str(error), is_error=True)
+            else:
+                ready.append((index, call["name"], arguments))
+        try:
+            async with asyncio.TaskGroup() as group:
+                for item in ready:
+                    group.create_task(run(*item))
+        except BaseExceptionGroup as failed:
+            # Only a subscriber can fail here, and its own exception is what we promise.
+            raise failed.exceptions[0] from None
+        ordered = [results[index] for index in range(len(calls))]
+        for result in ordered:
+            self._emit({"type": "message_start", "message": result})
+            self._record(result)
+        return ordered
 
 
 def _key(model: Model) -> str:
@@ -250,16 +339,22 @@ def _key(model: Model) -> str:
 
 
 def _system_message(cwd: str) -> SystemMessage:
+    snippets = "\n".join(
+        f"- {name}: {tool.snippet}" for name, tool in _tools.TOOLS.items()
+    )
     return {
         "role": "system",
         "content": "",
         "sections": {
             "preamble": "You are a coding assistant running inside ppi, a coding agent "
-            "harness. Help users understand, write and modify code.",
-            "tools": "<tools>\n(none)\n</tools>",
-            "rules": "<rules>\n- Be concise in your responses\n"
+            "harness. Help users inspect files, run commands, and modify code.",
+            "tools": f"<tools>\n{snippets}\n</tools>",
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
+            "- Use read to examine files instead of cat or sed.\n"
+            "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n</rules>",
             "cwd": f"<cwd>\n{cwd}\n</cwd>",
         },
+        "toolsAdded": [tool.declaration for tool in _tools.TOOLS.values()],
         "timestamp": time.time_ns() // 1_000_000,
     }

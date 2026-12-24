@@ -14,6 +14,7 @@ from fake_server import (
     Barrier,
     FakeServer,
     anthropic_reply,
+    anthropic_tools,
 )
 from real_pi import FIXTURES, VERSION, run_pi
 from test_cli import PPI, run
@@ -43,14 +44,30 @@ def sessions(tmp_path: Path) -> Path:
     return tmp_path / "home" / ".ppi" / "sessions"
 
 
-async def test_conversation_has_the_same_entries_as_in_pi(server: FakeServer) -> None:
-    server.reply(*anthropic_reply("Hello"))
+@pytest.mark.parametrize("fixture", ["text", "tool"])
+async def test_conversation_has_the_same_entries_as_in_pi(
+    server: FakeServer, tmp_path: Path, fixture: str
+) -> None:
+    if fixture == "tool":
+        notes = tmp_path / "project" / "notes.txt"
+        notes.write_text("Buy milk\n", encoding="utf-8")
+        server.reply(*anthropic_tools(("read", {"path": "notes.txt"}), first_id=1))
+        server.reply(*anthropic_reply("Milk"))
+    else:
+        server.reply(*anthropic_reply("Hello"))
     server.reply(*anthropic_reply("Again"))
     async with await create_agent_session() as session:
         await session.prompt("Hi")
         await session.prompt("More")
     assert session.session_file
-    ours, pis = read(session.session_file), read(FIXTURES / "text.jsonl")
+    ours, pis = read(session.session_file), read(FIXTURES / f"{fixture}.jsonl")
+
+    # Pi recorded text.jsonl without tools, and tool.jsonl with two more than ppi has.
+    declared = ours[3]["message"].pop("toolsAdded")
+    assert [tool["name"] for tool in declared] == ["read", "bash"]
+    theirs = pis[3]["message"].pop("toolsAdded", declared)[:2]
+    for mine, other in zip(declared, theirs, strict=True):
+        assert mine["parameters"] == other["parameters"]
 
     # Everything pi stores and ppi does not. All of it is optional in pi's types.
     for name in ("docs", "model"):
@@ -65,6 +82,8 @@ async def test_conversation_has_the_same_entries_as_in_pi(server: FakeServer) ->
                 del message[name]
             del message["usage"]["cacheWrite1h"]
             del message["usage"]["cost"]["totalFromProvider"]
+        elif message.get("role") == "toolResult":
+            message["durationMs"] = 0
     assert shape(ours) == shape(pis)
 
     assert ours[0]["version"] == 3
@@ -74,6 +93,8 @@ async def test_conversation_has_the_same_entries_as_in_pi(server: FakeServer) ->
         assert mine | volatile == theirs | volatile
     for mine, theirs in zip(ours[4:], pis[4:], strict=True):
         volatile = {"timestamp": 0}
+        if mine["message"]["role"] == "toolResult":
+            volatile["durationMs"] = 0
         assert mine["message"] | volatile == theirs["message"] | volatile
 
 
@@ -117,10 +138,20 @@ async def test_model_is_sent_the_recorded_system_prompt(server: FakeServer) -> N
     async with await create_agent_session() as session:
         await session.prompt("Hi")
     assert session.session_file
-    sections = read(session.session_file)[3]["message"]["sections"]
+    system = read(session.session_file)[3]["message"]
+    sections = system["sections"]
     assert server.requests[0].body["system"] == "\n\n".join(sections.values())
     assert os.getcwd() in sections["cwd"]
-    assert "(none)" in sections["tools"]
+    assert "- read: Read file contents\n- bash: " in sections["tools"]
+    assert "Use read to examine files" in sections["rules"]
+    assert server.requests[0].body["tools"] == [
+        {
+            "name": tool["name"],
+            "description": tool["description"],
+            "input_schema": tool["parameters"],
+        }
+        for tool in system["toolsAdded"]
+    ]
 
 
 async def test_file_appears_with_the_first_message_and_only_grows(
@@ -338,6 +369,8 @@ async def test_pi_continues_a_copy(server: FakeServer, tmp_path: Path) -> None:
     if found != VERSION:
         pytest.skip(f"needs pi {VERSION}, found {found}")
 
+    calls = [("read", {"path": "gone.txt"}), ("bash", {"command": "echo hi"})]
+    server.reply(*anthropic_tools(*calls))
     server.reply(*anthropic_reply("Hello"))
     async with await create_agent_session() as session:
         await session.prompt("Hi")
@@ -354,13 +387,20 @@ async def test_pi_continues_a_copy(server: FakeServer, tmp_path: Path) -> None:
     assert output == "Welcome\n"
     body = server.requests[-1].body
     assert body["model"] == "claude-opus-5-6"
-    texts = [
-        (message["role"], block["text"])
+    blocks = [
+        block
         for message in body["messages"]
         if message["role"] != "system"
         for block in message["content"]
     ]
-    assert texts == [("user", "Hi"), ("assistant", "Hello"), ("user", "More")]
+    assert [(block["name"], block["input"]) for block in blocks[1:3]] == calls
+    failed, done = blocks[3:5]
+    assert "No such file" in failed["content"]
+    assert (failed["tool_use_id"], failed["is_error"]) == ("toolu_0", True)
+    assert (done["tool_use_id"], done["content"]) == ("toolu_1", "hi\n")
+    assert [block["text"] for block in (blocks[0], *blocks[5:])] == [
+        *("Hi", "Hello", "More")
+    ]
     # Pi skips lines it cannot read and rewrites files it has to migrate.
     assert copy.read_bytes().startswith(original)
     ours, entries = read(session.session_file), read(copy)

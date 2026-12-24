@@ -101,7 +101,7 @@ async def stream(
             )
         message = {**message, "stopReason": _stop_reason(finish_reason, model)}
     except FAILURES as error:
-        failure = explain(error, model.provider, model.address_setting, key)
+        failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
         yield {"type": "message_start", "message": message}

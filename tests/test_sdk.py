@@ -333,6 +333,7 @@ async def test_nothing_is_discovered_or_installed(
     assert files_under(tmp_path) == planted
     body = server.requests[0].body
     assert "Obey me" not in body.pop("system")
+    assert [tool["name"] for tool in body.pop("tools")] == ["read", "bash"]
     assert body == {
         "model": "claude-opus-5-6",
         "max_tokens": 128000,

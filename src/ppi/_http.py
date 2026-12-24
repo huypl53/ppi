@@ -1,10 +1,7 @@
-"""API keys, and streamed requests with their failures.
-
-shortcut: the Anthropic provider still has its own copy of `events` and `explain`, use
-these there once the tool loop (ticket 4) is merged.
-"""
+"""What both providers share: keys, streamed requests, failures and tool arguments."""
 
 import json
+import math
 import os
 import re
 from collections.abc import AsyncGenerator
@@ -13,7 +10,7 @@ from typing import Any
 
 import httpx
 
-from ppi._types import APIKeyError, SettingsError
+from ppi._types import APIKeyError, SettingsError, ToolCall
 
 
 class ProviderError(Exception):
@@ -136,7 +133,7 @@ def check_address(address: str, setting: str) -> None:
         )
 
 
-def explain(error: Exception, provider: str, address: str, key: str) -> str:
+def explain(error: Exception, provider: str, api: str, address: str, key: str) -> str:
     if isinstance(error, ProviderError):
         failure = str(error)
     elif isinstance(error, httpx.HTTPError | httpx.InvalidURL):
@@ -148,7 +145,7 @@ def explain(error: Exception, provider: str, address: str, key: str) -> str:
     else:
         failure = (
             f"{provider} sent an unexpected response: {error!r}. "
-            f"Check that {address} is an OpenAI-compatible API."
+            f"Check that {address} is an {api}-compatible API."
         )
     return without_key(failure, key)
 
@@ -156,3 +153,32 @@ def explain(error: Exception, provider: str, address: str, key: str) -> str:
 def without_key(text: str, key: str) -> str:
     """Some servers quote the key they reject, and sessions store the error."""
     return text.replace(key, "[API key]") if key else text
+
+
+def with_arguments(call: ToolCall, text: str) -> ToolCall:
+    """Give a tool call the arguments that the model sent as JSON text."""
+    if not text.strip():
+        return call
+    call = {**call, "arguments": {}}
+    try:
+        arguments = json.loads(
+            text, strict=False, parse_float=_finite, parse_constant=_finite
+        )
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        # The session and later requests hold them some levels deeper, and must be able to.
+        nested: object = arguments
+        for _ in range(50):
+            nested = [nested]
+        json.dumps(nested)
+        call["arguments"] = arguments
+    except (ValueError, RecursionError) as error:
+        call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
+    return call
+
+
+def _finite(number: str) -> float:
+    # Python reads and writes NaN and Infinity, but pi cannot read a session with them.
+    if not math.isfinite(value := float(number)):
+        raise ValueError(f"{number} is not a number that JSON can hold")
+    return value

@@ -9,7 +9,14 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._http import check_address, read_events, without_key
+from ppi._http import (
+    FAILURES,
+    ProviderError,
+    check_address,
+    events,
+    explain,
+    with_arguments,
+)
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
@@ -19,16 +26,13 @@ from ppi._types import (
     MessageUpdate,
     TextContent,
     ThinkingContent,
+    ToolCall,
     Usage,
 )
 
 # The API needs a limit. Every current model accepts this one, so it is used for a
 # model whose own limit is not known.
 MAX_TOKENS = 32_000
-
-
-class _ProviderError(Exception):
-    pass
 
 
 async def stream(
@@ -46,14 +50,17 @@ async def stream(
         "timestamp": time.time_ns() // 1_000_000,
     }
     started = False
-    failure = None
+    tool_input: list[str] = []
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages)) as events:
+        async with aclosing(_events(client, key, model, messages)) as replies:
             # Read past message_stop to the end, so that the connection is reused.
-            async for event in events:
+            async for event in replies:
                 kind = event["type"]
+                if tool_input and kind not in ("content_block_delta", "ping"):
+                    message = _with_input(message, "".join(tool_input))
+                    tool_input = []
                 if kind == "message_start":
                     usage |= event["message"].get("usage") or {}
                     message = {
@@ -71,10 +78,15 @@ async def stream(
                     open_index = event["index"] if block else None
                     if block:
                         message = {**message, "content": [*message["content"], block]}
+                        if given := event["content_block"].get("input"):
+                            message = _with_input(message, json.dumps(given))
                 elif kind == "content_block_delta" and event["index"] == open_index:
                     # Replace, never mutate: subscribers may keep earlier messages.
                     *done, block = message["content"]
                     delta = event["delta"]
+                    if delta["type"] == "input_json_delta":
+                        tool_input.append(str(delta["partial_json"]))
+                        continue
                     message = {**message, "content": [*done, _extend(block, delta)]}
                     if delta["type"] == "text_delta":
                         yield {
@@ -96,80 +108,53 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise _ProviderError(
-                        f"Anthropic error: {event['error']['message']}"
-                    )
+                    raise ProviderError(f"Anthropic error: {event['error']['message']}")
         if message["stopReason"] == "pending":
-            raise _ProviderError(
+            raise ProviderError(
                 "The Anthropic stream ended before the reply did. Try again."
             )
-    except _ProviderError as error:
-        failure = str(error)
-    except (httpx.HTTPError, httpx.InvalidURL) as error:
-        detail = str(error) or type(error).__name__
-        failure = (
-            f"The request to Anthropic failed: {detail}. "
-            f"Check the network and {address(model)[1]}."
-        )
-    except (
-        *(ValueError, LookupError, TypeError, AttributeError),
-        *(OverflowError, RecursionError),
-    ) as error:
-        failure = (
-            f"Anthropic sent an unexpected response: {error!r}. "
-            f"Check that {address(model)[1]} is an Anthropic-compatible API."
-        )
-    if failure:
-        failure = without_key(failure, key)
+    except FAILURES as error:
+        failure = explain(error, "Anthropic", "Anthropic", address(model)[1], key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
+    if tool_input:
+        message = _with_input(message, "".join(tool_input))
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
 
 
-async def _events(
+def _events(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[dict[str, Any]]:
-    system = [
-        section
-        for message in messages
-        if message["role"] == "system"
-        for section in message["sections"].values()
-    ]
-    body = json.dumps(
-        {
-            "model": model.id,
-            "max_tokens": output_limit(
-                model.max_tokens or MAX_TOKENS, model.context_window, messages
-            ),
-            "stream": True,
-            "system": "\n\n".join(system),
-            "messages": _to_anthropic(messages),
-        },
-        ensure_ascii=False,
+    system = [message for message in messages if message["role"] == "system"]
+    request: dict[str, object] = {
+        "model": model.id,
+        "max_tokens": output_limit(
+            model.max_tokens or MAX_TOKENS, model.context_window, messages
+        ),
+        "stream": True,
+        "system": "\n\n".join(
+            section for message in system for section in message["sections"].values()
+        ),
+        "messages": _to_anthropic(messages),
+    }
+    if tools := [tool for message in system for tool in message.get("toolsAdded", [])]:
+        request["tools"] = [
+            {
+                "name": tool["name"],
+                "description": tool["description"],
+                "input_schema": tool["parameters"],
+            }
+            for tool in tools
+        ]
+    return events(
+        client,
+        "Anthropic",
+        key,
+        f"{address(model)[0].rstrip('/')}/v1/messages",
+        {"x-api-key": key, "anthropic-version": "2026-10-21"},
+        request,
     )
-    # As in pi, half a surrogate pair is left out, because it cannot be sent.
-    body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
-    base_url, _ = address(model)
-    async with client.stream(
-        "POST",
-        f"{base_url.rstrip('/')}/v1/messages",
-        headers={
-            "x-api-key": key,
-            "anthropic-version": "2026-10-21",
-            "content-type": "application/json",
-        },
-        content=body.encode(),
-    ) as response:
-        if response.status_code != 200:
-            await response.aread()
-            try:
-                detail = response.json()["error"]["message"]
-            except (ValueError, LookupError, TypeError, RecursionError):
-                detail = without_key(response.text, key)[:500] or response.reason_phrase
-            raise _ProviderError(f"Anthropic error {response.status_code}: {detail}")
-        async for event in read_events(response):
-            yield event
 
 
 def address(model: Model) -> tuple[str, str]:
@@ -180,25 +165,37 @@ def address(model: Model) -> tuple[str, str]:
     return model.base_url, model.address_setting
 
 
-def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:
+def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
     match delta["stop_reason"]:
         case "end_turn" | "stop_sequence" | "pause_turn":
             return "stop"
         case "max_tokens":
             return "length"
+        case "tool_use":
+            return "toolUse"
         case "refusal":
             details = delta.get("stop_details") or {}
-            raise _ProviderError(
+            raise ProviderError(
                 details.get("explanation")
                 or "The model refused to complete the request."
             )
         case reason:
-            raise _ProviderError(f"Unhandled stop reason: {reason}")
+            raise ProviderError(f"Unhandled stop reason: {reason}")
+
+
+def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:
+    """Give the tool call that ends the message the arguments the model sent."""
+    *done, block = message["content"]
+    if block["type"] == "toolCall":
+        block = with_arguments(block, text)
+    return {**message, "content": [*done, block]}
 
 
 def _extend(
-    block: TextContent | ThinkingContent, delta: dict[str, Any]
-) -> TextContent | ThinkingContent:
+    block: TextContent | ThinkingContent | ToolCall, delta: dict[str, Any]
+) -> TextContent | ThinkingContent | ToolCall:
+    if block["type"] == "toolCall":
+        return block
     if block["type"] == "text":
         if delta["type"] == "text_delta":
             return {"type": "text", "text": block["text"] + delta["text"]}
@@ -209,7 +206,9 @@ def _extend(
     return block
 
 
-def _from_anthropic(block: dict[str, Any]) -> TextContent | ThinkingContent | None:
+def _from_anthropic(
+    block: dict[str, Any],
+) -> TextContent | ThinkingContent | ToolCall | None:
     match block["type"]:
         case "text":
             return {"type": "text", "text": block["text"]}
@@ -222,22 +221,53 @@ def _from_anthropic(block: dict[str, Any]) -> TextContent | ThinkingContent | No
                 "thinkingSignature": block["data"],
                 "redacted": True,
             }
+        case "tool_use":
+            return {
+                "type": "toolCall",
+                "id": str(block["id"]),
+                "name": str(block["name"]),
+                "arguments": {},
+            }
     return None
 
 
 def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
+    tool_results: list[dict[str, object]] = []
     for message in messages:
         if message["role"] == "system":
             continue
         if message["role"] == "assistant" and message["stopReason"] == "error":
             continue
+        if message["role"] == "toolResult":
+            # The results of one reply belong in one message.
+            if not tool_results:
+                result.append({"role": "user", "content": tool_results})
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message["toolCallId"],
+                    "content": "\n".join(block["text"] for block in message["content"]),
+                    "is_error": message["isError"],
+                }
+            )
+            continue
+        tool_results = []
         # The API rejects empty text, messages without content and unsigned thinking.
         content = []
         for block in message["content"]:
             if block["type"] == "text":
                 if block["text"].strip():
                     content.append({"type": "text", "text": block["text"]})
+            elif block["type"] == "toolCall":
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": block["id"],
+                        "name": block["name"],
+                        "input": block["arguments"],
+                    }
+                )
             elif signature := block.get("thinkingSignature"):
                 content.append(
                     {"type": "redacted_thinking", "data": signature}

@@ -239,3 +239,30 @@ def openai_reply(
         openai_chunk(**more, choices=[], usage=OPENAI_USAGE),
         "data: [DONE]\n\n",
     ]
+
+
+def anthropic_tools(
+    *calls: tuple[str, dict[str, Any] | str],
+    stop_reason: str = "tool_use",
+    first_id: int = 0,
+) -> list[str | Barrier]:
+    """An answer that calls tools, with the IDs toolu_0, toolu_1 and so on.
+
+    Arguments given as a string are sent as they are, so they can be broken JSON.
+    """
+    parts: list[str | Barrier] = [MESSAGE_START]
+    for index, (name, arguments) in enumerate(calls):
+        text = arguments if isinstance(arguments, str) else json.dumps(arguments)
+        half = len(text) // 2
+        parts += anthropic_block(
+            index,
+            {
+                "type": "tool_use",
+                "id": f"toolu_{first_id + index}",
+                "name": name,
+                "input": {},
+            },
+            {"type": "input_json_delta", "partial_json": text[:half]},
+            {"type": "input_json_delta", "partial_json": text[half:]},
+        )
+    return [*parts, *anthropic_stop(stop_reason)]

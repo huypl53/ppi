@@ -345,7 +345,7 @@ def total_usage(usages: Iterable[Usage]) -> Usage:
     return total
 
 
-def own_thinking(messages: list[Message], model: Model) -> list[Message]:
+def for_model(messages: list[Message], model: Model) -> list[Message]:
     """Leave out what other models thought. As in pi, only its author gets it back."""
     result: list[Message] = []
     for message in messages:
