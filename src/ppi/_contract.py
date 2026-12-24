@@ -356,20 +356,27 @@ async def call[**P, T](
 ) -> T:
     """Call code of an extension. See `contained`."""
 
-    async def work() -> T:
-        with contained():
-            result = function(*args, **kwargs)
-            return await result if inspect.isawaitable(result) else result
+    async def work() -> tuple[T] | Exception:
+        try:
+            with contained():
+                result = function(*args, **kwargs)
+                return (await result if inspect.isawaitable(result) else result,)
+        except Exception as error:  # noqa: BLE001
+            # Not raised here, because asyncio.run() reports what tasks raise at its end.
+            return error
 
     caller = asyncio.current_task()
     before = caller.cancelling() if caller else 0
     try:
         # In its own task, so that it can cancel that one, and not the run.
-        return await asyncio.create_task(work())
+        outcome = await asyncio.create_task(work())
     except asyncio.CancelledError as error:
         if caller and caller.cancelling() > before:
             raise
         raise RuntimeError("it was cancelled") from error
+    if isinstance(outcome, Exception):
+        raise outcome
+    return outcome[0]
 
 
 @contextmanager

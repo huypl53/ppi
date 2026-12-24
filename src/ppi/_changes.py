@@ -8,21 +8,23 @@ import stat
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
+from contextlib import suppress
 from itertools import accumulate, chain, islice, pairwise
 from operator import add
 from pathlib import Path
 from typing import BinaryIO
 
+from ppi._diff import Change, edit_details
 from ppi._signal import CancelSignal
-from ppi._types import Tool
+from ppi._types import Tool, ToolResult
 
 
 def _start_queue() -> None:
     # One thread makes all changes in the order they were requested, whatever path, link
     # or spelling leads to a file.
     # shortcut: changes to different files wait for each other too, and one that hangs
-    # blocks those of every session in this process. Give each file its own queue if a
-    # slow disk makes that noticeable.
+    # blocks those of every session in this process, and the exit of a program that uses
+    # the SDK. Give each file its own queue if a slow disk makes that noticeable.
     global _queue
     _queue = ThreadPoolExecutor(1, "ppi-changes")
 
@@ -112,11 +114,11 @@ type _Place = tuple[int, int]
 
 async def edit(
     cwd: str, signal: CancelSignal, path: str, edits: list[dict[str, str]]
-) -> str:
+) -> ToolResult:
     if not edits:
         raise ValueError("edits must contain at least one replacement.")
 
-    def change() -> str:
+    def change() -> ToolResult:
         try:
             stream = _open(cwd, path)
         except OSError as error:
@@ -136,9 +138,20 @@ async def edit(
             # The model does not see a byte order mark, so it cannot be part of a match.
             text = content.removeprefix("\ufeff")
             mark = content[: len(content) - len(text)]
-            new = mark + apply_edits(text, edits, path)
-            _overwrite(stream, old, new.encode())
-        return f"Successfully replaced {len(edits)} block(s) in {path}."
+            changed, changes = apply_edits(text, edits, path)
+            new = (mark + changed).encode()
+            done = f"Successfully replaced {len(edits)} block(s) in {path}."
+            result: ToolResult = {"content": [{"type": "text", "text": done}]}
+            # What only describes the change must not stop it.
+            with suppress(Exception):
+                result["details"] = edit_details(
+                    path, _unify(text), _unify(changed), changes
+                )
+            # As in pi, because the description may have taken a while.
+            if signal.cancelled:
+                raise ValueError("Operation aborted")
+            _overwrite(stream, old, new)
+        return result
 
     return await _in_turn(change, signal)
 
@@ -158,7 +171,9 @@ async def write(cwd: str, signal: CancelSignal, path: str, content: str) -> str:
     return await _in_turn(change, signal)
 
 
-def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
+def apply_edits(
+    content: str, edits: list[dict[str, str]], path: str
+) -> tuple[str, list[Change]]:
     """The content with every edit made, each matched against the original content.
 
     The rules are pi's. Line endings do not matter for a match, and the content keeps
@@ -249,16 +264,20 @@ def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
     starts = [0, *accumulate(map(len, ended))]
     result = ""
     done = 0
+    changes: list[Change] = []
     for (line, column), (end_line, end_column), _, new in matches:
+        added = new.count("\n")
         new = new.replace("\n", _ending(endings, line))
         result = _join(_join(result, kept[done : starts[line] + column]), new)
+        last = end_line - (end_line > line and not end_column)
+        changes.append((line, last, added - (end_line - line)))
         done = starts[end_line] + end_column
     result = _join(result, kept[done:])
     if _unify(result) == text:
         raise ValueError(
             f"No changes made to {path}. The replacement produced identical content."
         )
-    return result
+    return result, changes
 
 
 def _unify(text: str) -> str:
@@ -293,8 +312,8 @@ def _join(before: str, after: str) -> str:
     return before + seam + after
 
 
-async def _in_turn(change: Callable[[], str], signal: CancelSignal) -> str:
-    def begin() -> str:
+async def _in_turn[T](change: Callable[[], T], signal: CancelSignal) -> T:
+    def begin() -> T:
         if signal.cancelled:
             raise ValueError("Operation aborted")
         return change()

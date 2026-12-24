@@ -136,12 +136,16 @@ def _reserve_stdout() -> TextIO | None:
 
     So does the output of other programs that an extension runs, unlike in pi.
     """
-    if not sys.stderr:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-        # Otherwise the next file that is opened would get what programs print there.
-        os.dup2(sys.stderr.fileno(), 2)
-        # It may already be 2, and then dup2 does not make programs inherit it.
-        os.set_inheritable(2, True)
+    for number, name in ((1, "stdout"), (2, "stderr")):
+        if not getattr(sys, name):
+            null = os.open(os.devnull, os.O_WRONLY)
+            # Stays open when sys.stdout is replaced below.
+            stream = open(null, "w", encoding="utf-8", closefd=False)
+            setattr(sys, name, stream)
+            # Otherwise the next file that is opened would get what programs print there.
+            os.dup2(null, number)
+            # It may be the same one, and then dup2 does not make programs inherit it.
+            os.set_inheritable(number, True)
     answer = sys.stdout
     if isinstance(answer, io.TextIOWrapper):
         number = answer.fileno()
@@ -217,7 +221,12 @@ def _printable(text: str) -> str:
 
 def _report(text: str) -> None:
     """Show an error or a warning, which can quote a server or an imported file."""
-    print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+    try:
+        print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+    except OSError:
+        # Nobody can read it, which must not end the run. Python would fail again when it
+        # flushes stderr at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
 
 
 def _choose(what: str, options: list[str]) -> int:
@@ -382,19 +391,15 @@ async def _run_prompt(
         await session.prompt(prompt)
         last = session.messages[-1]
         if show_usage:
-            print(
-                _describe(session.usage, session.model.cost is not None),
-                file=sys.stderr,
-            )
+            _report(_describe(session.usage, session.model.cost is not None))
     if last["role"] == "assistant":
         if last["stopReason"] in ("error", "aborted"):
             _report(last.get("errorMessage", ""))
             return 1
         if last["stopReason"] == "length":
-            print(
-                "The answer was truncated: the model reached its output "
-                "limit. Ask for a shorter one.",
-                file=sys.stderr,
+            _report(
+                "The answer was truncated: the model reached its output limit. Ask for "
+                "a shorter one."
             )
             return 1
     return 0
@@ -408,9 +413,17 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
-            block["type"] == "text" for block in message["content"]
+            block["type"] == "text" and block["text"] for block in message["content"]
         ):
             print(file=answer, flush=True)
+            if message["stopReason"] == "error":
+                # It cannot be taken back, and that of a retry would seem to continue it.
+                _report("The text above is incomplete, because the request failed.")
+    elif event["type"] == "auto_retry_start":
+        _report(
+            f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
+            f"{event['maxAttempts']}): {event['errorMessage']}"
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:
