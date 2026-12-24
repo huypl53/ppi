@@ -13,7 +13,6 @@ from asyncio.subprocess import DEVNULL, STDOUT, Process
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass
-from pathlib import Path
 from typing import Any, BinaryIO
 
 from ppi import _changes
@@ -209,7 +208,7 @@ async def _read(
 
 
 def _open(cwd: str, name: str) -> BinaryIO:
-    path = Path(cwd, Path(name).expanduser())
+    path = _changes.locate(cwd, name)
     # Anything else, such as a pipe or a terminal, could keep us waiting forever.
     if path.exists() and not path.is_file():
         raise ToolError(f"{path} is not a regular file. Use bash to look at it.")

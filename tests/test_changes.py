@@ -4,8 +4,11 @@ import asyncio
 import json
 import os
 import resource
+import signal
+import subprocess
 import sys
 from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
 import pytest
@@ -80,9 +83,38 @@ async def test_access_list_and_attributes_survive_on_macos(
     assert "user.tag" in text(listed)
 
 
+async def test_changes_happen_in_place(server: FakeServer, project: Path) -> None:
+    locked = project / "locked"
+    locked.mkdir()
+    (locked / "one").write_bytes(b"old")
+    (locked / "one").chmod(0o600)
+    (locked / "two").hardlink_to(locked / "one")
+    before = (locked / "one").stat()
+    if sys.platform == "darwin":
+        # What a directory hands to its new files must not reach an old one.
+        entry = "everyone allow read,file_inherit"
+        await call(server, ("bash", {"command": f"chmod +a '{entry}' locked"}))
+    locked.chmod(0o500)
+    edits = [{"oldText": "longer", "newText": "new"}]
+    results = await call(
+        server,
+        ("write", {"path": "locked/one", "content": "longer than before"}),
+        ("edit", {"path": "locked/two", "edits": edits}),
+        ("bash", {"command": "ls -l locked/one"}),
+    )
+    assert not any(result["isError"] for result in results)
+    assert (locked / "one").read_bytes() == b"new than before"
+    after = (locked / "two").stat()
+    assert (after.st_ino, after.st_mode) == (before.st_ino, before.st_mode)
+    # A plus after the mode would show an access list.
+    assert text(results[2]).startswith("-rw-------")
+    assert not text(results[2]).startswith("-rw-------+")
+
+
 @pytest.fixture
-def small_files_only() -> Iterator[None]:
+def small_files_only(project: Path) -> Iterator[None]:
     """Make the system refuse the rest of a file after 100 kB, like a full disk."""
+    (project / "large").write_bytes(b"o" * 150_000)
     limits = resource.getrlimit(resource.RLIMIT_FSIZE)
     resource.setrlimit(resource.RLIMIT_FSIZE, (100_000, limits[1]))
     yield
@@ -90,67 +122,75 @@ def small_files_only() -> Iterator[None]:
 
 
 @pytest.mark.usefixtures("small_files_only")
-async def test_failed_write_leaves_the_file_as_it_was(
+async def test_failed_write_is_undone_and_explained(
     server: FakeServer, project: Path
 ) -> None:
-    (project / "notes.txt").write_text("Buy milk", encoding="utf-8")
-    (result,) = await call(
-        server, ("write", {"path": "notes.txt", "content": "x" * 200_000})
+    (project / "notes.txt").write_bytes(b"Buy milk")
+    long = "x" * 200_000
+    results = await call(
+        server,
+        ("write", {"path": "notes.txt", "content": long}),
+        ("write", {"path": "new.txt", "content": long}),
+        # Too large to be put back either.
+        ("write", {"path": "large", "content": long}),
     )
-    assert result["isError"]
-    assert "File too large" in text(result)
+    assert all(result["isError"] for result in results)
+    kept, new, lost = map(text, results)
+    failed = "Could not write {}: File too large. "
+    assert kept == failed.format(project / "notes.txt") + "The file is unchanged."
+    assert new == failed.format(project / "new.txt") + "The file was not created."
+    assert lost.startswith(
+        failed.format(project / "large")
+        + "Putting the old content back failed too: File too large. The file is damaged"
+    )
     assert (project / "notes.txt").read_bytes() == b"Buy milk"
-    assert os.listdir(project) == ["notes.txt"]
+    assert not (project / "new.txt").exists()
 
 
-async def test_cancelled_changes_are_whole_and_over_when_the_prompt_ends(
+async def test_change_that_has_begun_is_over_when_the_prompt_ends(
     server: FakeServer, project: Path
 ) -> None:
-    new = {"big": b"x" * 5_000_000, "small": b"new"}
-    for name in new:
-        (project / name).write_bytes(b"old")
+    # So much that the change is still being written when its first byte is there.
+    rest = b"x" * 30_000_000
+    (project / "big").write_bytes(b"old" + rest)
+    (project / "small").write_bytes(b"old")
+    edits = [{"oldText": "old", "newText": "N"}]
     server.reply(
         *anthropic_tools(
-            ("write", {"path": "big", "content": new["big"].decode()}),
-            ("write", {"path": "small", "content": new["small"].decode()}),
+            ("edit", {"path": "big", "edits": edits}),
+            ("edit", {"path": "small", "edits": edits}),
         )
     )
-    async with await create_agent_session(persist=False) as session:
-        prompt = asyncio.create_task(session.prompt("Go"))
-        # A file cannot tell us that it is there.
-        while not any(  # noqa: ASYNC110
-            name.startswith(".ppi-") for name in os.listdir(project)
-        ):
-            await asyncio.sleep(0)
-        prompt.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await prompt
-    assert sorted(os.listdir(project)) == ["big", "small"]
-    for name, content in new.items():
-        assert (project / name).read_bytes() in (b"old", content)
+    with (project / "big").open("rb", buffering=0) as big:
+        async with await create_agent_session(persist=False) as session:
+            prompt = asyncio.create_task(session.prompt("Go"))
+            # A file cannot tell us that it changes.
+            while os.pread(big.fileno(), 1, 0) == b"o":  # noqa: ASYNC110
+                await asyncio.sleep(0)
+            prompt.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await prompt
+            size = os.stat(project / "big").st_size
+    assert size == len(b"N" + rest)
+    assert (project / "big").read_bytes() == b"N" + rest
+    assert (project / "small").read_bytes() in (b"old", b"N")
 
 
-async def test_files_that_cannot_be_replaced_safely_are_refused(
+async def test_what_cannot_be_changed_is_refused(
     server: FakeServer, project: Path
 ) -> None:
     os.mkfifo(project / "fifo")
     (project / "loop").symlink_to("loop")
-    (project / "one").write_text("old", encoding="utf-8")
-    (project / "two").hardlink_to(project / "one")
-    (project / "read-only").write_text("old", encoding="utf-8")
+    (project / "file").write_bytes(b"old")
+    (project / "read-only").write_bytes(b"old")
     (project / "read-only").chmod(0o444)
-    (project / "locked").mkdir()
-    (project / "locked" / "a").write_text("old", encoding="utf-8")
-    (project / "locked").chmod(0o500)
     expected = {
         "fifo": "is not a regular file",
         ".": "is not a regular file",
         "loop": "loop",
-        "one": "hard links",
-        "one/below": "Not a directory",
+        "file/below": "Not a directory",
         "read-only": "Permission denied",
         "gone/../read-only": "Permission denied",
-        "locked/a": "its directory",
     }
     before = sorted(os.listdir(project))
     calls: list[tuple[str, dict[str, object] | str]] = [
@@ -161,8 +201,56 @@ async def test_files_that_cannot_be_replaced_safely_are_refused(
         assert result["isError"]
         assert message in text(result)
     assert sorted(os.listdir(project)) == before
-    for path in ("one", "two", "read-only", "locked/a"):
+    for path in ("file", "read-only"):
         assert (project / path).read_bytes() == b"old"
+
+
+async def test_only_the_users_own_home_is_expanded(
+    server: FakeServer, project: Path, tmp_path: Path
+) -> None:
+    edits = [{"oldText": "a", "newText": "b"}]
+    results = await call(
+        server,
+        ("write", {"path": "~backup.txt", "content": "a"}),
+        ("edit", {"path": "~backup.txt", "edits": edits}),
+        ("write", {"path": "~/notes.txt", "content": "home"}),
+    )
+    results += await call(
+        server, ("read", {"path": "~backup.txt"}), ("read", {"path": "~/notes.txt"})
+    )
+    assert [text(result) for result in results[3:]] == ["b", "home"]
+    assert (project / "~backup.txt").read_bytes() == b"b"
+    assert (tmp_path / "home" / "notes.txt").read_bytes() == b"home"
+
+
+FORK = """
+import asyncio, os
+from ppi import create_agent_session
+
+async def main():
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+
+asyncio.run(main())
+if child := os.fork():
+    raise SystemExit(os.waitstatus_to_exitcode(os.waitpid(child, 0)[1]))
+asyncio.run(main())
+"""
+
+
+def test_forked_process_can_change_files_too(server: FakeServer, project: Path) -> None:
+    for name in ("parent", "child"):
+        server.reply(*anthropic_tools(("write", {"path": name, "content": "new"})))
+        server.reply(*anthropic_reply("Done"))
+    command = [sys.executable, "-W", "ignore", "-c", FORK]
+    # In its own group, so that a child that hangs can be ended as well.
+    with subprocess.Popen(command, start_new_session=True) as process:
+        try:
+            assert process.wait(10) == 0
+        finally:
+            with suppress(ProcessLookupError):
+                os.killpg(process.pid, signal.SIGKILL)
+    assert (project / "child").read_bytes() == b"new"
 
 
 async def test_model_edits_a_file(server: FakeServer, project: Path) -> None:
@@ -197,7 +285,11 @@ async def test_failed_edits_say_why_and_change_nothing(
     (project / "read-only").chmod(0o444)
     milk = {"oldText": "milk", "newText": "beer"}
     cases: list[tuple[str, object, str]] = [
-        ("notes.txt", [{"oldText": "tea", "newText": "x"}], "Found 2 occurrences"),
+        (
+            "notes.txt",
+            [{"oldText": "tea", "newText": "x"}],
+            "Found at least 2 occurrences",
+        ),
         ("notes.txt", [{"oldText": "rum", "newText": "x"}], "Could not find the exact"),
         # One bad edit stops the good one too.
         ("notes.txt", [milk, {"oldText": "rum", "newText": ""}], "find edits[1]"),

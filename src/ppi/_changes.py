@@ -1,14 +1,10 @@
 """The built-in tools that change files. What they raise is for the model to read."""
 
 import asyncio
-import ctypes
 import errno
 import os
 import re
-import secrets
-import shutil
 import stat
-import sys
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
@@ -16,14 +12,24 @@ from contextlib import suppress
 from itertools import accumulate, chain, islice, pairwise
 from operator import add
 from pathlib import Path
+from typing import BinaryIO
 
 from ppi._types import Tool
 
-# One thread makes all changes in the order they were requested, whatever path, link or
-# spelling leads to a file.
-# shortcut: changes to different files wait for each other too, give each file its own
-# queue if a slow disk makes that noticeable.
-_QUEUE = ThreadPoolExecutor(1, "ppi-changes")
+
+def _start_queue() -> None:
+    # One thread makes all changes in the order they were requested, whatever path, link
+    # or spelling leads to a file.
+    # shortcut: changes to different files wait for each other too, give each file its
+    # own queue if a slow disk makes that noticeable.
+    global _queue
+    _queue = ThreadPoolExecutor(1, "ppi-changes")
+
+
+_queue: ThreadPoolExecutor
+_start_queue()
+# A forked process has no threads but its own.
+os.register_at_fork(after_in_child=_start_queue)
 
 EDIT: Tool = {
     "name": "edit",
@@ -96,30 +102,36 @@ _PLAIN = str.maketrans(
 )
 
 
+type _Place = tuple[int, int]
+"""A line and a column."""
+
+
 async def edit(cwd: str, path: str, edits: list[dict[str, str]]) -> str:
     if not edits:
         raise ValueError("edits must contain at least one replacement.")
 
     def change() -> str:
         try:
-            target, before = _find(cwd, path)
-            data = target.read_bytes()
+            stream = _open(cwd, path)
         except OSError as error:
             code = errno.errorcode.get(error.errno or 0, error.strerror)
             raise ValueError(
                 f"Could not edit file: {path}. Error code: {code}."
             ) from error
-        try:
-            content = data.decode()
-        except UnicodeDecodeError as error:
-            raise ValueError(
-                f"{path} is not valid UTF-8, and an edit would damage it: {error}. "
-                "Use bash to change it."
-            ) from error
-        # The model does not see a byte order mark, so it cannot be part of a match.
-        text = content.removeprefix("\ufeff")
-        mark = content[: len(content) - len(text)]
-        _replace(target, before, (mark + apply_edits(text, edits, path)).encode())
+        with stream:
+            old = stream.read()
+            try:
+                content = old.decode()
+            except UnicodeDecodeError as error:
+                raise ValueError(
+                    f"{path} is not valid UTF-8, and an edit would damage it: {error}. "
+                    "Use bash to change it."
+                ) from error
+            # The model does not see a byte order mark, so it cannot be part of a match.
+            text = content.removeprefix("\ufeff")
+            mark = content[: len(content) - len(text)]
+            new = mark + apply_edits(text, edits, path)
+            _overwrite(stream, old, new.encode())
         return f"Successfully replaced {len(edits)} block(s) in {path}."
 
     return await _in_turn(change)
@@ -128,9 +140,13 @@ async def edit(cwd: str, path: str, edits: list[dict[str, str]]) -> str:
 async def write(cwd: str, path: str, content: str) -> str:
     def change() -> str:
         data = content.encode()
-        target, before = _find(cwd, path)
-        target.parent.mkdir(parents=True, exist_ok=True)
-        _replace(target, before, data)
+        try:
+            stream = _open(cwd, path)
+        except FileNotFoundError:
+            _create(locate(cwd, path).resolve(), data)
+        else:
+            with stream:
+                _overwrite(stream, stream.read(), data)
         return f"Successfully wrote to {path}"
 
     return await _in_turn(change)
@@ -142,8 +158,9 @@ def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
     The rules are pi's. Line endings do not matter for a match, and the content keeps
     its own. If a text is not there exactly, one that differs only in spaces at the end
     of a line, quotes, dashes and other compatible characters matches too, and the lines
-    it is on are then normalized. Unlike pi, this also counts matches that overlap, and
-    spaces that end the old text only match the end of a line.
+    it is on are then normalized. Unlike pi, each edit is looked up on its own, matches
+    that overlap count too, and spaces that end the old text only match loosely at the
+    end of a line.
     """
     # Every second part is a line ending.
     parts = re.split("(\r\n|\r|\n)", content)
@@ -156,15 +173,24 @@ def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
             name = "oldText" if single else f"edits[{index}].oldText"
             raise ValueError(f"{name} must not be empty in {path}.")
 
-    loose_text = "\n".join(map(_loosen, lines))
-    base = text if all(old in text for old, _ in pairs) else loose_text
-    matches: list[tuple[int, int, int, str]] = []
+    loose_lines = [_loosen(line) for line in lines]
+    loose_text = "\n".join(loose_lines)
+    normalized: dict[int, str] = {}
+    found: list[tuple[bool, _Place, _Place, int, str]] = []
     for index, (old, new) in enumerate(pairs):
-        exact = _find_all(base, re.escape(old))
+        exact = _find(text, old)
         loose_old = _loosen(old)
-        end = "" if old.endswith("\n") or old == old.rstrip() else r"(?![^\n])"
-        loose = _find_all(loose_text, re.escape(loose_old) + end) if loose_old else []
-        count = max(len(exact), len(loose))
+        others = 0
+        if not loose_old:
+            loose: list[int] = []
+        elif old[-1] != "\n" and old[-1].isspace():
+            loose = _find(loose_text + "\n", loose_old + "\n")
+            # The exact match is one of these only if nothing follows it on its line.
+            if exact and text[exact[0] + len(old) :].partition("\n")[0].strip():
+                others = 1
+        else:
+            loose = _find(loose_text, loose_old)
+        count = max(len(exact), len(loose) + others)
         if not count:
             what = "the exact text" if single else f"edits[{index}]"
             raise ValueError(
@@ -174,38 +200,53 @@ def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
         if count > 1:
             what = "the text" if single else f"edits[{index}]"
             raise ValueError(
-                f"Found {count} occurrences of {what} in {path}. "
+                f"Found at least 2 occurrences of {what} in {path}. "
                 f"{'The text' if single else 'Each oldText'} must be unique. "
                 "Please provide more context to make it unique."
             )
-        start, length = (exact[0], len(old)) if exact else (loose[0], len(loose_old))
-        matches.append((start, start + length, index, new))
-    matches.sort()
-    for (_, end_, first, _), (start, _, second, _) in pairwise(matches):
-        if end_ > start:
+        where, start, size = (
+            (text, exact[0], len(old))
+            if exact
+            else (loose_text, loose[0], len(loose_old))
+        )
+        begin, end = _place(where, start), _place(where, start + size)
+        found.append((bool(exact), begin, end, index, new))
+        if not exact:
+            last = _place(where, start + size - 1)
+            for line in range(begin[0], last[0] + 1):
+                normalized[line] = loose_lines[line]
+
+    def shift(place: _Place) -> _Place:
+        """Where a place in the original text is once its line is normalized."""
+        line, column = place
+        if line not in normalized:
+            return place
+        # The mark keeps the spaces before it.
+        before = len(_loosen(lines[line][:column] + "|")) - 1
+        return line, min(before, len(normalized[line]))
+
+    matches = sorted(
+        (shift(begin), shift(end), index, new) if exact else (begin, end, index, new)
+        for exact, begin, end, index, new in found
+    )
+    for (_, end, first, _), (begin, _, second, _) in pairwise(matches):
+        if end > begin:
             raise ValueError(
                 f"edits[{first}] and edits[{second}] overlap in {path}. Merge them into "
                 "one edit or target disjoint regions."
             )
 
-    def position(offset: int) -> tuple[int, int]:
-        return base.count("\n", 0, offset), offset - base.rfind("\n", 0, offset) - 1
-
-    if base is loose_text:
-        loose_lines = loose_text.split("\n")
-        for start, end_, _, _ in matches:
-            for line in range(position(start)[0], position(end_ - 1)[0] + 1):
-                lines[line] = loose_lines[line]
-    kept = "".join(map(add, lines, endings))
-    starts = [0, *accumulate(map(len, map(add, lines, endings)))]
+    for line, content_ in normalized.items():
+        lines[line] = content_
+    ended = list(map(add, lines, endings))
+    kept = "".join(ended)
+    starts = [0, *accumulate(map(len, ended))]
     result = ""
     done = 0
-    for start, end_, _, new in matches:
-        line, column = position(start)
+    for (line, column), (end_line, end_column), _, new in matches:
         new = new.replace("\n", _ending(endings, line))
         result = _join(_join(result, kept[done : starts[line] + column]), new)
-        line, column = position(end_)
-        done = starts[line] + column
+        done = starts[end_line] + end_column
     result = _join(result, kept[done:])
     if _unify(result) == text:
         raise ValueError(
@@ -223,9 +264,15 @@ def _loosen(text: str) -> str:
     return "\n".join(line.rstrip() for line in lines).translate(_PLAIN)
 
 
-def _find_all(text: str, pattern: str) -> list[int]:
-    # A lookahead, so that matches that overlap are found too.
-    return [match.start() for match in re.finditer(f"(?={pattern})", text)]
+def _find(text: str, part: str) -> list[int]:
+    """The first two places of the part, which may overlap."""
+    first = text.find(part)
+    second = text.find(part, first + 1) if first >= 0 else -1
+    return [place for place in (first, second) if place >= 0]
+
+
+def _place(text: str, offset: int) -> _Place:
+    return text.count("\n", 0, offset), offset - text.rfind("\n", 0, offset) - 1
 
 
 def _ending(endings: list[str], line: int) -> str:
@@ -241,7 +288,7 @@ def _join(before: str, after: str) -> str:
 
 
 async def _in_turn(change: Callable[[], str]) -> str:
-    future = _QUEUE.submit(change)
+    future = _queue.submit(change)
     try:
         return await asyncio.wrap_future(future)
     except asyncio.CancelledError:
@@ -253,62 +300,64 @@ async def _in_turn(change: Callable[[], str]) -> str:
         raise
 
 
-def _find(cwd: str, name: str) -> tuple[Path, os.stat_result | None]:
-    """The file behind all links, and what it is now, or None if it does not exist."""
-    path = Path(cwd, Path(name).expanduser()).resolve()
-    try:
-        before = path.stat()
-    except FileNotFoundError:
-        return path, None
-    if not stat.S_ISREG(before.st_mode):
+def locate(cwd: str, name: str) -> Path:
+    # As in pi. Other names that start with a tilde are ordinary files.
+    if name == "~" or name.startswith("~/"):
+        return Path(name).expanduser()
+    return Path(cwd, name)
+
+
+def _open(cwd: str, name: str) -> BinaryIO:
+    path = locate(cwd, name).resolve()
+    # Anything else, such as a pipe or a terminal, could keep us waiting forever.
+    if not stat.S_ISREG(path.stat().st_mode):
         raise ValueError(f"{path} is not a regular file. Only those can be changed.")
-    # Replacing a file needs no permission for the file itself.
-    if not os.access(path, os.W_OK):
-        raise PermissionError(errno.EACCES, os.strerror(errno.EACCES), str(path))
-    if before.st_nlink > 1:
-        raise ValueError(
-            f"{path} was not changed: it has {before.st_nlink} hard links, and the "
-            "other names would keep the old content. Use bash to change all of them in "
-            "place, or first replace this one with a copy of its own."
-        )
-    return path, before
+    # Without a buffer, whose content would be written again when the file is closed.
+    return path.open("r+b", buffering=0)
 
 
-def _replace(target: Path, before: os.stat_result | None, data: bytes) -> None:
-    """Swap in a finished copy, so that a failure leaves the file as it was."""
-    copy = target.with_name(f".ppi-{secrets.token_hex(8)}")
-
-    def create(path: str, flags: int) -> int:
-        # The content may be private. Only a new file gets the usual permissions.
-        return os.open(path, flags, 0o600 if before else 0o666)
-
+def _create(path: Path, data: bytes) -> None:
+    path.parent.mkdir(parents=True, exist_ok=True)
+    stream = path.open("xb", buffering=0)
     try:
-        with open(copy, "xb", opener=create) as stream:
-            if before:
-                _copy_metadata(target, before, copy)
-            stream.write(data)
-            stream.flush()
-            # Or a power failure could leave the new name with no content.
-            os.fsync(stream.fileno())
-        copy.replace(target)
-    except PermissionError as error:
-        raise ValueError(
-            f"{target} was not changed: {error.strerror}. A change puts a new file in "
-            "place of the old one, so you need write access to its directory, and must "
-            "be allowed to give the new file the same owner and group."
-        ) from error
-    finally:
-        copy.unlink(missing_ok=True)
+        with stream:
+            _fill(stream, data)
+    except OSError as error:
+        failure = f"Could not write {path}: {error.strerror}."
+        try:
+            path.unlink()
+        except OSError as second:
+            raise ValueError(
+                f"{failure} An incomplete file stays behind, because deleting it failed "
+                f"too: {second.strerror}."
+            ) from error
+        raise ValueError(f"{failure} The file was not created.") from error
 
 
-def _copy_metadata(source: Path, before: os.stat_result, copy: Path) -> None:
-    os.chown(copy, before.st_uid, before.st_gid)
-    if sys.platform == "darwin":
-        # shutil leaves out access lists and extended attributes on macOS.
-        libc = ctypes.CDLL(None, use_errno=True)
-        everything = 7  # COPYFILE_METADATA
-        if libc.copyfile(os.fsencode(source), os.fsencode(copy), None, everything):
-            raise OSError(ctypes.get_errno(), "Could not copy the permissions")
-    else:
-        shutil.copystat(source, copy)
-    os.utime(copy)
+def _overwrite(stream: BinaryIO, old: bytes, new: bytes) -> None:
+    # shortcut: a kill or a power failure in the middle leaves the file damaged, as in
+    # pi. Swap in a finished copy if that matters more than the file's links, owner,
+    # access list and mount, which a copy can lose.
+    try:
+        _fill(stream, new)
+    except OSError as error:
+        failure = f"Could not write {stream.name}: {error.strerror}."
+        try:
+            _fill(stream, old)
+        except OSError as second:
+            raise ValueError(
+                f"{failure} Putting the old content back failed too: {second.strerror}. "
+                "The file is damaged: it may hold parts of the old and the new content."
+            ) from error
+        raise ValueError(f"{failure} The file is unchanged.") from error
+
+
+def _fill(stream: BinaryIO, data: bytes) -> None:
+    stream.seek(0)
+    rest = memoryview(data)
+    while rest:
+        rest = rest[stream.write(rest) :]
+    # Only now, so that the old content keeps its space on the disk until then.
+    stream.truncate()
+    # Some disks report only now that they are full.
+    os.fsync(stream.fileno())

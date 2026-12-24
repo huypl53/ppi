@@ -19,10 +19,14 @@ def test_edits_are_matched_against_the_original_in_any_order() -> None:
     [
         ("a\n", [("b", "c")], "Could not find the exact text in a.txt."),
         ("a\n", [("a", "b"), ("c", "d")], "Could not find edits[1] in a.txt."),
-        ("a a\n", [("a", "b")], "Found 2 occurrences of the text in a.txt."),
-        ("a b b\n", [("a", "c"), ("b", "c")], "Found 2 occurrences of edits[1] in"),
-        ("}\n}\n}\n", [("}\n}\n", "}\n")], "Found 2 occurrences"),
-        ('“a”\n"a"\n', [('"a"', "b")], "Found 2 occurrences"),
+        ("a a\n", [("a", "b")], "Found at least 2 occurrences of the text in a.txt."),
+        (
+            "a b b\n",
+            [("a", "c"), ("b", "c")],
+            "Found at least 2 occurrences of edits[1] in",
+        ),
+        ("}\n}\n}\n", [("}\n}\n", "}\n")], "Found at least 2 occurrences"),
+        ('“a”\n"a"\n', [('"a"', "b")], "Found at least 2 occurrences"),
         ("a\n", [("", "b")], "oldText must not be empty in a.txt."),
         ("a\n", [("a", "b"), ("", "b")], "edits[1].oldText must not be empty"),
         ("a\n", [("a", "a")], "No changes made to a.txt."),
@@ -82,6 +86,49 @@ def test_typographic_differences_still_match(
 def test_exact_and_loose_matches_work_in_one_call() -> None:
     content = "a  \n‘b’\nc  \n"
     assert edit(content, ("'b'", "x"), ("a  \n", "y\n")) == "y\nx\nc  \n"
+
+
+QUOTE = ('"q"', "z")
+"""An edit that only matches loosely."""
+
+
+@pytest.mark.parametrize(
+    ("content", "edit_", "expected"),
+    [
+        ("a\u00a0b\na \n", ("a ", "X"), "a\u00a0b\nX\n"),
+        ("a b  \n", ("b", "x"), "a x  \n"),
+        ("a b\na \n", ("a ", "X"), None),
+        # One exact match, and one that is only loose, are two.
+        ("a b\na\n", ("a ", "X"), None),
+        ("a b a\n", ("a ", "X"), None),
+        ("‘a’ 'a'\n", ("'a'", "X"), None),
+    ],
+)
+def test_an_edit_does_not_depend_on_the_others(
+    content: str, edit_: tuple[str, str], expected: str | None
+) -> None:
+    for before, after in (("", "“q”\n"), ("“q”\n", ""), ("", "")):
+        whole = before + content + after
+        edits = [edit_, QUOTE] if before or after else [edit_]
+        if expected is None:
+            with pytest.raises(ValueError, match="Found at least 2 occurrences of"):
+                edit(whole, *edits)
+        else:
+            quoted = [part.replace("“q”", "z") for part in (before, after)]
+            assert edit(whole, *edits) == quoted[0] + expected + quoted[1]
+
+
+def test_exact_and_loose_matches_can_share_a_line() -> None:
+    # The line is normalized, which moves the text of the exact edit.
+    content = "ﬁ “q” ’ b c  \n"
+    assert edit(content, ("’ b", "X"), QUOTE, ("  ", "!")) == "fi z X c!\n"
+
+
+@pytest.mark.timeout(5)
+@pytest.mark.parametrize("end", ["", "b", " ", "’"])
+def test_long_repetitive_text_is_searched_quickly(end: str) -> None:
+    with pytest.raises(ValueError):
+        edit("a" * 1_000_000 + "c", ("a" * 20_000 + end, "x"))
 
 
 def test_spaces_alone_can_be_replaced() -> None:
