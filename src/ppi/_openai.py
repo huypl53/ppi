@@ -48,7 +48,10 @@ async def stream(
                     raise ProviderError(f"{model.provider} error: {detail or error}")
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
-                if chunk.get("model") and chunk["model"] != model.id:
+                if (
+                    chunk.get("model", model.id) != model.id
+                    and "responseModel" not in message
+                ):
                     message = {**message, "responseModel": chunk["model"]}
                 if not started:
                     started = True

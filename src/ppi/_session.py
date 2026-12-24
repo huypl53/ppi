@@ -86,7 +86,11 @@ class AgentSession:
 
     @property
     def model(self) -> Model:
-        """The model that the next prompt uses."""
+        """The model that the next prompt uses.
+
+        If its `cost` is None, its prices are not known and zero is recorded. Warn your
+        users about that, also after `set_model`.
+        """
         return self._model
 
     @property

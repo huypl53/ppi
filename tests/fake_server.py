@@ -229,11 +229,13 @@ def openai_reply(
     return [
         openai_chunk({"role": "assistant", "content": ""}, **more),
         *(
-            part if isinstance(part, Barrier) else openai_chunk({"content": part})
+            part
+            if isinstance(part, Barrier)
+            else openai_chunk({"content": part}, **more)
             for part in parts
         ),
-        openai_chunk(finish_reason=finish_reason),
+        openai_chunk(finish_reason=finish_reason, **more),
         # The usage follows the finish reason, in a chunk without choices.
-        openai_chunk(choices=[], usage=OPENAI_USAGE),
+        openai_chunk(**{**more, "choices": [], "usage": OPENAI_USAGE}),
         "data: [DONE]\n\n",
     ]
