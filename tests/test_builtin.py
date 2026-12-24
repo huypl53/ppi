@@ -405,7 +405,7 @@ def test_a_built_in_extension_delegates(server: FakeServer) -> None:
     # Each names the other, and only the parent can be resumed by accident.
     header, *rest = entries(child)
     assert header["parentSession"] == str(parent)
-    (link,) = (entry for entry in entries(parent) if entry["type"] == "custom")
+    (link,) = (e for e in entries(parent) if e.get("customType") == "sample")
     assert link["data"] == {"id": header["id"], "file": str(child)}
     assert [info.path for info in list_sessions()] == [parent]
     assert list(session_info(child).user_messages.values()) == ["CLEAN UP"]

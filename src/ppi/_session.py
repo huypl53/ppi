@@ -614,7 +614,7 @@ class AgentSession:
                     self._hurry = True
                     run.cancel()
                 cancelled = error
-                self._stop()
+                self._stop_from_outside()
         failure = None if run.cancelled() else run.exception()
         if cancelled:
             raise cancelled from failure
@@ -728,7 +728,7 @@ class AgentSession:
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
-        self._stop()
+        self._stop_from_outside()
         if self._run:
             await asyncio.wait([self._run])
 
@@ -929,7 +929,8 @@ class AgentSession:
         if self._children:
             # Nobody else would stop their tools.
             closing = _Supervisor(self._signal, lambda: self._hurry)
-            await closing.finish(*(child.close() for child in self._children))
+            with _audit.acting(_audit.PARENT):
+                await closing.finish(*(child.close() for child in self._children))
             self._children.clear()
             supervisor.failures += closing.failures
         if reason == "reload":
@@ -1069,7 +1070,7 @@ class AgentSession:
 
     async def _shut_down(self) -> None:
         self._start_over.set()
-        self._stop()
+        self._stop_from_outside()
         while self._run and not self._run.done():
             # The end of the event loop cancels this as well. The time of the run is
             # limited, and extensions must not hear of the end before it is over.
@@ -1177,6 +1178,12 @@ class AgentSession:
             run.add_done_callback(
                 lambda run: None if run.cancelled() else report(run.exception())
             )
+
+    def _stop_from_outside(self) -> None:
+        """For callers that have the session, which an extension gets only of a child."""
+        who = _audit.actor()
+        with _audit.acting(_audit.PARENT if self._is_child and who else who):
+            self._stop()
 
     def _stop(self) -> None:
         if self._run and not self._run.done() and not self._signal.cancelled:

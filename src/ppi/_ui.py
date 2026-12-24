@@ -149,7 +149,9 @@ class ExtensionUI(UserInterface):
 
         def tell() -> None:
             if not self._is_replaced():
-                function(*args)
+                # As with a dialog. It can also be the interface of a parent session.
+                with _audit.acting({}):
+                    function(*args)
 
         if is_here:
             tell()
@@ -172,7 +174,15 @@ class ExtensionUI(UserInterface):
         def may_quote() -> bool:
             return _audit.may_quote(can_redact_results=self._can_redact_results())
 
+        shown_for = None if _audit.actor() else _audit.outcomes.get()
+        """If a child session asks through us. It records the dialog itself, and it alone
+        knows what must not be quoted."""
+        seen: list[str] = []
+
         def note(outcome: str, **more: object) -> bool:
+            if shown_for is not None:
+                shown_for.append(outcome)
+                return True
             texts = asked if may_quote() else {"isTextOmitted": True}
             return self._record(
                 "dialog", dialog=dialog, **texts, outcome=outcome, **more
@@ -187,6 +197,7 @@ class ExtensionUI(UserInterface):
             return None
 
         async def ask() -> T | None:
+            _audit.outcomes.set(seen)
             async with self._turn:
                 # It can have ended while this waited.
                 return None if self._signal._ended.is_set() else await question()
@@ -208,7 +219,8 @@ class ExtensionUI(UserInterface):
             asking.cancel()
             ended.cancel()
         if answer is None:
-            note("ended" if self._signal._ended.is_set() else "dismissed")
+            is_over = self._signal._ended.is_set()
+            note("ended" if is_over else seen[-1] if seen else "dismissed")
             return None
         given: dict[str, object] = {}
         if isinstance(answer, bool) or may_quote():

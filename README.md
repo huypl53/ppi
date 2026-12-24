@@ -347,7 +347,7 @@ What the child session gets from its parent:
 | User | None, so dialogs give no answer. Pass `ctx.ui`, or a `UserInterface` of your own that calls it and says who asks. |
 | `--append-system-prompt`, conversation | Not passed on. |
 
-- It is saved in `session_dir`, under a new name, and its header names the file of the parent. Without `session_dir` it is not saved. `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
+- It is saved in `session_dir`, under a new name, and its header names the file of the parent. Without `session_dir` it is not saved. It has its own [audit entries](#audit). `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
 - Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.
 - `prompt` runs commands of extensions, as always. So do not pass on a text of the model that begins with a slash.
 - Close it after use. The parent does so at the latest when it closes or reloads. Ctrl-C stops only the parent, so watch `ctx.signal` as above.
@@ -474,7 +474,7 @@ The file starts with your first prompt, as in pi. If you open a new session, ans
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
 | `handler_failed` | A handler or command of an extension failed. For `tool_result` and `message_end`, a `CancelledError` says that it did not finish after an interrupt, so the result or message was saved without its change. | `error` with the type of the exception |
 | `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |
-| `run_aborted` | The run was stopped, by the `extension` if there is one, by the failure of `ppi` or an application if there is an `error`, and otherwise by you, the application or a thread of an extension. | `error` |
+| `run_aborted` | The run was stopped, by the `extension` if there is one, by the parent if `by` is `parent` in a [child session](#child-sessions), by the failure of `ppi` or an application if there is an `error`, and otherwise by you, the application or a thread of an extension. | `error`, `by` |
 | `request_retried` | A request was sent again. It comes right before that. | `request` with `answer` or `summary`, `cause` with `failed` or `overflow`, `attempt` |
 
 The `outcome` of a dialog tells an answer from none:
@@ -486,6 +486,8 @@ The `outcome` of a dialog tells an answer from none:
 - `no_user`: nobody was there to ask, as with `ppi -p`.
 - `failed`: the application could not show it, or gave an answer that is none.
 
+A [child session](#child-sessions) has a record of its own, in its own file. What its extensions do is only there, and so is what they ask you, also if the question reaches you through the parent. If an extension of the parent stops the child, or the parent ends, the `run_aborted` of the child has `by` with `parent`, and no tool call, because that call is not in this file: look at the parent's.
+
 **The entries do not hold what an extension took out, with two exceptions.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. A tool can return what you answered, so the texts of its dialogs are left out too if any loaded extension handles `tool_result` or `message_end`. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`. The exceptions are:
 
 - A handler lets a task ask that was started elsewhere, for example while the extension loaded. `ppi` cannot tell then what the question is about, and records its text.
@@ -493,7 +495,7 @@ The `outcome` of a dialog tells an answer from none:
 
 **A session can still contain secrets.** Dialogs of commands and all others are recorded with their title, message, options and answer, also what you type, so an extension must not ask for a password with `input`. A tool input that an extension changed is recorded with the secrets that it put in.
 
-The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it. For a function or another object that an application passes, it is that of the file that defines the function or the type of the object. Other modules that they import do not count, also not the helper modules next to a single file, so put an extension with helpers in a directory. For an extension that is a directory with an `__init__.py`, it covers all `.py` files in it and in its subdirectories, as for a package. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. What links to other directories lead to is not covered. It is `null` if there is no file to read. The files are read right after loading. An extension that could not be loaded is reported, but is not in the list. Nor does the session tell whether you trust the project: the list has the extensions in its `.ppi`, or not.
+The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it. For a function or another object that an application passes, it is that of the file that defines the function or the type of the object. Other modules that they import do not count, also not the helper modules next to a single file, so put an extension with helpers in a directory. For an extension that is a directory with an `__init__.py`, it covers all `.py` files in it and in its subdirectories, as for a package. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. For a built-in extension it covers its own file or directory, and the version is that of `ppi`. What links to other directories lead to is not covered. It is `null` if there is no file to read. The files are read right after loading. An extension that could not be loaded is reported, but is not in the list. Nor does the session tell whether you trust the project: the list has the extensions in its `.ppi`, or not.
 
 **The record explains what happened, but it does not prove it.** Extensions run with the same rights as `ppi`, and can change the file or keep silent about what they do. The same is true for anybody who can write to your files.
 

@@ -14,8 +14,11 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import EntryPoint
+from importlib.metadata import version as installed_version
 from pathlib import Path
 from typing import Any
+
+from ppi import _builtin
 
 TYPE = "ppi.audit"
 """The `customType` of the entries."""
@@ -25,6 +28,15 @@ type Actor = Mapping[str, str]
 
 # A variable of the context, because tasks that the extension starts inherit it.
 _actor: ContextVar[Actor | None] = ContextVar("ppi_actor", default=None)
+
+PARENT: Actor = {"by": "parent"}
+"""What a child session records of its parent, whose tool calls are not in its file."""
+
+outcomes: ContextVar[list[str] | None] = ContextVar("ppi_outcomes", default=None)
+"""Set while a session shows a dialog, for the session that it may pass the dialog on to.
+
+The other one does not record the dialog again, but adds how it ended here.
+"""
 
 _SAW_ONLY_WHAT_IS_SAVED = frozenset(
     {
@@ -107,7 +119,12 @@ def describe_extension(
     version = None
     if isinstance(source, EntryPoint):
         version = source.dist.version if source.dist else None
-        root, files = _package(source.module)
+        outermost = 1
+        if source.module.startswith(f"{_builtin.__name__}."):
+            # Its own code, and not all of ppi.
+            version = installed_version("ppi-agent")
+            outermost = _builtin.__name__.count(".") + 2
+        root, files = _package(source.module, outermost)
     else:
         root = _file(source)
         files = [root] if root else []
@@ -138,13 +155,13 @@ def _file(source: str | os.PathLike[str] | Callable[..., object]) -> Path | None
     return Path(found).absolute() if found else None
 
 
-def _package(module: str) -> tuple[Path | None, list[Path]]:
+def _package(module: str, outermost: int) -> tuple[Path | None, list[Path]]:
     """The outermost package with the module, and its Python files.
 
-    A namespace has no file, and holds other packages as well.
+    `outermost` is how many parts its name has at least. A namespace has no file, and holds other packages as well.
     """
     parts = module.split(".")
-    for end in range(1, len(parts) + 1):
+    for end in range(outermost, len(parts) + 1):
         found = sys.modules.get(".".join(parts[:end]))
         if file := getattr(found, "__file__", None):
             path = Path(file).absolute()
