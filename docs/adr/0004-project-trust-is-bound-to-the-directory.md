@@ -16,4 +16,10 @@ After a failed reload, the command keeps the conversation but sends nothing to t
 
 ## Consequences
 
-Trust is no sandbox, and does not cover what the model reads or runs in the project. Later kinds of project resources, such as instructions and skills, must be listed for the same question before they are read.
+Trust is no sandbox, and does not cover what the model reads or runs in the project. Later kinds of project resources must be listed for the same question before they are read.
+
+Skills and prompt templates are such resources, also the skills in `.agents/skills` of the directories above, up to the root of the repository. A yes for a directory therefore covers skills that lie outside of it. Each resource has a kind, and what can do the most is listed first, because the question names only ten.
+
+Instructions are read without a yes, as in pi and as the spec says: the model can read `AGENTS.md` anyway, and asking about every repository would teach users to say yes. The exception is ours. If the file is a link to a place outside of the repository, it is a resource that needs a yes. Otherwise opening a cloned repository would send any file it names, such as a private key, to the provider.
+
+This is decided for each file at the moment it would be read, and by the repository of its own directory, because the directories above can belong to another one, or to none. Then the directory itself is the limit. A repository that holds the home directory does not count, and `.git` is never inside, because its configuration can hold a token. A link to an untracked file in the repository is not noticed: only Git could tell, and asking it for each start is not worth that.

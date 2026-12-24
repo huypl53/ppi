@@ -4,13 +4,29 @@ import fcntl
 import json
 import os
 import tempfile
-from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Iterable,
+    Iterator,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ppi._contract import call
+from ppi._guidance import (
+    Guidance,
+    Resource,
+    ResourceKind,
+    find_shared_skills,
+    find_skills,
+    find_templates,
+    is_same,
+)
 from ppi._local import find_extensions
 from ppi._models import Models, load_settings, project_settings
 from ppi._types import PpiError, SettingsError
@@ -27,12 +43,15 @@ class ProjectInfo:
 
     path: str
     """Its directory, without symbolic links."""
-    resources: tuple[Path, ...]
-    """The settings file and the files of extensions. Each can be a symbolic link.
+    resources: tuple[Resource, ...]
+    """The settings file, and the files of extensions, skills and prompt templates.
 
-    If the directory of the extensions cannot be read, it is here instead of them.
+    Also instruction files that are links to a place outside of their repository, because
+    the others need no approval. Every file can be a symbolic link. If the directory of the
+    extensions cannot be read, it is here instead of them.
 
-    An extension can import further files. Nothing has been read yet, only listed.
+    An extension can import further files, and a skill can name some for the model to read
+    or run. Nothing has been read yet, only listed.
     """
 
 
@@ -59,6 +78,8 @@ class Resources:
         self._trust = trust
         self.is_trusted = trust is True
         """Whether the user has approved the project, as of the last start or reload."""
+        self.guidance = Guidance()
+        """Without `discover` it stays as it is, for a session that got it from another."""
 
     async def find(self) -> tuple[Models, list[Source]]:
         """The providers of the settings, and the extensions in the order to load them.
@@ -67,8 +88,12 @@ class Resources:
         """
         found = list(self._given)
         settings = self._settings
+        guidance = self.guidance
         if self._discover:
-            project, problem = _look_into(self._cwd, with_settings=settings is None)
+            guidance = Guidance()
+            project, problem = _look_into(
+                self._cwd, guidance, with_settings=settings is None
+            )
             if callable(self._trust):
                 # Each time, because the decision can have changed.
                 self.is_trusted = (
@@ -76,14 +101,41 @@ class Resources:
                 )
             if self.is_trusted and problem:
                 raise problem
-            resources = list(project.resources) if self.is_trusted else []
+            resources = project.resources if self.is_trusted else ()
             if settings is None:
                 settings = load_settings()
-                if resources and resources[0].name == "settings.json":
-                    settings = project_settings(settings, resources.pop(0))
-            found += self._local(resources)
+                for path in _of_kind(resources, "settings"):
+                    settings = project_settings(settings, path)
+            found += self._local(_of_kind(resources, "extension"))
+            self._load(guidance, project.path, resources)
         found += self._packages
-        return Models(settings or {}), found
+        models = Models(settings or {})
+        # The last step, because after a failure the session goes on as it was.
+        self.guidance = guidance
+        return models, found
+
+    @staticmethod
+    def _load(guidance: Guidance, project: str, approved: tuple[Resource, ...]) -> None:
+        """As in pi, what is closer to the project counts more."""
+        user = _global_folder()
+        warnings = guidance.warnings
+        shared = Path.home() / ".agents" / "skills"
+        # Those of packages belong at the end of these lists.
+        guidance.load_skills(
+            [
+                *_of_kind(approved, "skill"),
+                *find_skills(user / "skills", warnings),
+                *find_skills(shared, warnings, is_shared=True),
+            ]
+        )
+        guidance.load_templates(
+            [
+                *_of_kind(approved, "prompt"),
+                *find_templates(user / "prompts", warnings),
+            ]
+        )
+        if _of_kind(approved, "instructions"):
+            guidance.load_instructions(user, Path(project), is_approved=True)
 
     def _local(self, project: list[Path]) -> Iterator[Path]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
@@ -98,16 +150,12 @@ class Resources:
                 yield path
 
 
+def _of_kind(resources: tuple[Resource, ...], kind: str) -> list[Path]:
+    return [resource.path for resource in resources if resource.kind == kind]
+
+
 def _global_folder() -> Path:
     return Path.home() / ".ppi"
-
-
-def _is_same(one: str | Path, other: str | Path) -> bool:
-    """By identity: macOS finds a directory in any case and Unicode form."""
-    try:
-        return os.path.samefile(one, other)
-    except (OSError, ValueError):
-        return str(one) == str(other)
 
 
 def _identity(path: Path) -> object:
@@ -123,27 +171,47 @@ def _identity(path: Path) -> object:
     return file.st_dev, file.st_ino, folder.st_dev, folder.st_ino
 
 
-def _look_into(cwd: str, *, with_settings: bool) -> tuple[ProjectInfo, PpiError | None]:
+def _look_into(
+    cwd: str, guidance: Guidance, *, with_settings: bool
+) -> tuple[ProjectInfo, PpiError | None]:
     """The project, and why its extensions cannot be listed, if so.
 
+    `guidance` gets the instructions that need no approval.
+
     That must not stop us before the project is trusted. As in pi, only the directory
-    itself counts, and not those above it.
+    itself counts, and not those above it, except for skills that agents share.
     """
-    path = os.path.realpath(cwd)
-    folder = Path(path, ".ppi")
-    if _is_same(folder, _global_folder()):
-        # In the home directory it is the user's own.
-        return ProjectInfo(path, ()), None
-    settings = folder / "settings.json"
-    has_settings = with_settings and os.path.lexists(settings)
+    path = Path(os.path.realpath(cwd))
+    folder = path / ".ppi"
+    warnings = guidance.warnings
+    resources: list[Resource] = []
     problem = None
-    try:
-        extensions = find_extensions(folder / "extensions")
-    except PpiError as error:
-        extensions, problem = [folder / "extensions"], error
-    # New kinds of resources that need trust belong here.
-    resources = (*([settings] if has_settings else []), *extensions)
-    return ProjectInfo(path, resources), problem
+
+    def add(kind: ResourceKind, paths: Iterable[Path]) -> None:
+        resources.extend(Resource(kind, item) for item in paths)
+
+    # What can do the most comes first, because the question names only some of them.
+    # The user can keep the own files in a project, and link to them. A link in the
+    # project says nothing.
+    is_own = is_same(folder, _global_folder()) and (
+        not folder.is_symlink() or is_same(path, Path.home())
+    )
+    if not is_own:
+        settings = folder / "settings.json"
+        if with_settings and os.path.lexists(settings):
+            add("settings", [settings])
+        try:
+            add("extension", find_extensions(folder / "extensions"))
+        except PpiError as error:
+            add("extension", [folder / "extensions"])
+            problem = error
+        add("skill", find_skills(folder / "skills", warnings))
+    add("skill", find_shared_skills(path, warnings))
+    if not is_own:
+        add("prompt", find_templates(folder / "prompts", warnings))
+    links = guidance.load_instructions(_global_folder(), path, is_approved=False)
+    add("instructions", links)
+    return ProjectInfo(str(path), tuple(resources)), problem
 
 
 def _file(given: str | os.PathLike[str]) -> Path:
@@ -165,7 +233,7 @@ def load_project_trust(path: str | os.PathLike[str]) -> bool | None:
             decision
             for key, decision in decisions.items()
             if decision is not None
-            and _is_same(key, folder)
+            and is_same(key, folder)
             and not (decision and _has_link(key))
         ]:
             return all(found)
@@ -190,7 +258,7 @@ def save_project_trust(path: str | os.PathLike[str], trusted: bool) -> None:
             decisions = {
                 key: decision
                 for key, decision in _read_decisions().items()
-                if not _is_same(key, place)
+                if not is_same(key, place)
             }
             decisions[place] = trusted
             text = json.dumps(decisions, indent=2, sort_keys=True) + "\n"
