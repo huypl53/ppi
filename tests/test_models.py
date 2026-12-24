@@ -124,7 +124,7 @@ async def test_openai_compatible_endpoint_streams_an_answer(
         {"role": "assistant", "content": "Hello"},
         {"role": "user", "content": [{"type": "text", "text": "Leave"}]},
     ]
-    read, bash = request.body.pop("tools")
+    read, bash, *_ = request.body.pop("tools")
     assert bash["function"]["name"] == "bash"
     assert read["type"] == "function"
     assert read["function"].keys() == {"name", "description", "parameters"}
@@ -674,7 +674,7 @@ async def test_output_limit_leaves_room_for_the_input(
     )
     # The system prompt and the tools take some of the room.
     for limit in sent:
-        assert expected - 600 <= limit <= expected
+        assert expected - 1200 <= limit <= expected
 
 
 async def test_output_limit_counts_what_the_last_answer_reported(
