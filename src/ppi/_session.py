@@ -649,7 +649,7 @@ class AgentSession:
             name: info for name, (info, _) in self._extensions.commands().items()
         }
         for name, description, resource in self._resources.guidance.commands():
-            commands.setdefault(name, CommandInfo(name, description, "", resource))
+            commands.setdefault(name, CommandInfo(name, description, None, resource))
         return list(commands.values())
 
     @property
@@ -658,7 +658,11 @@ class AgentSession:
 
         This is as of the last start or reload, so warn your users after both.
         """
-        return list(self._resources.guidance.warnings)
+        # A path can have line breaks, which must not look like a warning of their own.
+        return [
+            text.replace("\r", r"\r").replace("\n", r"\n")
+            for text in self._resources.guidance.warnings
+        ]
 
     def _command(self, text: str) -> str | None:
         """The name of the command that the text runs."""

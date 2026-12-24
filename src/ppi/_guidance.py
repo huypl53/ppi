@@ -14,7 +14,7 @@ from pathlib import Path
 from typing import Literal
 
 from ppi._front_matter import split_front_matter
-from ppi._types import ExtensionError
+from ppi._types import ExtensionError, PpiError
 
 _INSTRUCTIONS = (
     "AGENTS.override.md",
@@ -145,24 +145,40 @@ def find_shared_skills(cwd: Path, warnings: list[str]) -> Iterator[Path]:
     own = Path.home() / ".agents" / "skills"
     for folder in _up_to(cwd, _repository(cwd)):
         path = folder / ".agents" / "skills"
-        # By identity: macOS finds a directory in any case and Unicode form.
-        is_own = all(map(os.path.exists, (path, own))) and os.path.samefile(path, own)
-        if not is_own:
+        if not is_same(path, own):
             yield from find_skills(path, warnings, is_shared=True)
 
 
-def find_linked_instructions(cwd: Path) -> Iterator[Path]:
-    """The instruction files of the project that are links to a place outside of it.
+def _leads_out(path: Path, place: Path) -> bool:
+    """Whether an instruction file is a link to a `place` that its directory does not own.
 
     Instructions need no approval, but a cloned repository must not get any file of the
     user sent to the provider.
     """
-    root = _repository(cwd) or cwd
-    for folder in _up_to(cwd, root):
-        for path in _instructions_in(folder):
-            if Path(os.path.realpath(path)).is_relative_to(root):
-                break
-            yield path
+    folder, home = path.parent, Path(os.path.realpath(Path.home()))
+    if place == path or is_same(folder, home) or is_same(folder, home / ".ppi"):
+        return False
+    root = _repository(folder)
+    # A repository that holds the home directory holds the private files too.
+    if not root or any(is_same(root, above) for above in (home, *home.parents)):
+        root = folder
+    is_private = any(is_same(home, above) for above in place.parents)
+    if is_private and not any(is_same(home, above) for above in root.parents):
+        # The directory lies above the home directory.
+        return True
+    if not place.is_relative_to(root):
+        return True
+    # The configuration of a clone can have a token, and no commit can bring it.
+    inside = place.relative_to(root).parents
+    return any(is_same(root / part, (root / part).parent / ".git") for part in inside)
+
+
+def is_same(one: str | Path, other: str | Path) -> bool:
+    """By identity: macOS finds a directory in any case and Unicode form."""
+    try:
+        return os.path.samefile(one, other)
+    except (OSError, ValueError):
+        return str(one) == str(other)
 
 
 def _instructions_in(folder: Path) -> list[Path]:
@@ -170,6 +186,8 @@ def _instructions_in(folder: Path) -> list[Path]:
     found: dict[object, Path] = {}
     for name in _INSTRUCTIONS:
         with suppress(OSError):
+            # shortcut: a link to a network drive that does not answer holds up the start.
+            # Look in a thread with a time limit when somebody meets that.
             info = os.stat(folder / name)
             if stat.S_ISREG(info.st_mode):
                 found.setdefault((info.st_dev, info.st_ino), folder / name)
@@ -211,18 +229,35 @@ def _main_checkout(worktree: Path) -> Path | None:
 # Reading them
 
 
-def _read(path: Path) -> str:
+def _read(path: Path, *, is_place: bool = False) -> str:
+    """The text of a file. With `is_place`, no link may have come into its path."""
+
     def open_file(name: str, flags: int) -> int:
         # A pipe would block us for ever.
         return os.open(name, flags | os.O_NONBLOCK)
 
     with open(path, "rb", opener=open_file) as file:
-        if not stat.S_ISREG(os.fstat(file.fileno()).st_mode):
+        info = os.fstat(file.fileno())
+        if not stat.S_ISREG(info.st_mode):
             raise ValueError("it is no regular file")
+        if is_place and not (
+            os.path.samestat(info, os.stat(path))
+            and os.path.realpath(path) == str(path)
+        ):
+            raise ValueError("it was replaced while ppi opened it")
         data = file.read(MAX_BYTES + 1)
     if len(data) > MAX_BYTES:
         raise ValueError(f"it is larger than {MAX_BYTES // 1_000_000} MB")
     return data.decode("utf-8", errors="replace").removeprefix("\ufeff")
+
+
+def _distinct(paths: Iterable[Path]) -> Iterator[Path]:
+    """Each file once, because a project can link to the directories of the user."""
+    seen: set[str] = set()
+    for path in paths:
+        if (place := os.path.realpath(path)) not in seen:
+            seen.add(place)
+            yield path
 
 
 def _why(error: OSError | ValueError) -> str:
@@ -230,7 +265,10 @@ def _why(error: OSError | ValueError) -> str:
 
 
 class Guidance:
-    """What a session tells the model, as of the last start or reload."""
+    """What a session tells the model, as of the last start or reload.
+
+    A reload makes a new one and leaves this one as it is, so sessions can share it.
+    """
 
     def __init__(self) -> None:
         self.warnings: list[str] = []
@@ -240,16 +278,22 @@ class Guidance:
         self._templates: dict[str, _Template] = {}
 
     def load_instructions(
-        self, user: Path, cwd: Path, not_approved: Collection[Path]
-    ) -> None:
-        """Those in the directory `user`, and then from the root down to `cwd`."""
+        self, user: Path, cwd: Path, *, is_approved: bool
+    ) -> list[Path]:
+        """Those in the directory `user`, and then from the root down to `cwd`.
+
+        Returns the links that were left out because they need the approval of the user.
+        `cwd` must have no links in it.
+        """
+        links: list[Path] = []
         repository, own_name = _repository(cwd), ""
         main = _main_checkout(repository) if repository else None
-        first = self._read_instructions(user, ())
+        first = self._read_instructions(user, links, is_approved=True)
         found: list[_Instructions] = []
         seen = {os.path.realpath(first.path)} if first else set()
         for folder in (cwd, *cwd.parents):
-            if not (one := self._read_instructions(folder, not_approved)):
+            one = self._read_instructions(folder, links, is_approved=is_approved)
+            if not one:
                 continue
             if folder == repository:
                 own_name = one.path.name
@@ -260,28 +304,28 @@ class Guidance:
                 seen.add(place)
                 found.insert(0, one)
         self._instructions = [*([first] if first else []), *found]
+        return links
 
     def _read_instructions(
-        self, folder: Path, not_approved: Collection[Path]
+        self, folder: Path, links: list[Path], *, is_approved: bool
     ) -> _Instructions | None:
         for path in _instructions_in(folder):
-            if path in not_approved:
+            place = Path(os.path.realpath(path))
+            if not is_approved and _leads_out(path, place):
+                links.append(path)
                 continue
             try:
-                return _Instructions(path, _read(path))
+                return _Instructions(path, _read(place, is_place=True))
             except (OSError, ValueError) as error:
-                self.warnings.append(
-                    f"The instructions in {path} were left out: {_why(error)}."
-                )
+                warning = f"The instructions in {path} were left out: {_why(error)}."
+                # They are read again after a yes.
+                if warning not in self.warnings:
+                    self.warnings.append(warning)
         return None
 
     def load_skills(self, paths: Iterable[Path]) -> None:
         """The first one of a name counts."""
-        seen: set[str] = set()
-        for path in paths:
-            if (place := os.path.realpath(path)) in seen:
-                continue
-            seen.add(place)
+        for path in _distinct(paths):
             is_declared = path.name == "SKILL.md"
             try:
                 fields, _ = split_front_matter(_read(path))
@@ -308,12 +352,17 @@ class Guidance:
             )
             if other := self._skills.get(name):
                 self._warn_about_name(f'skill "{name}"', path, other.path)
-            else:
-                self._skills[name] = skill
+                continue
+            self._skills[name] = skill
+            if re.search(r"\s", name):
+                self.warnings.append(
+                    f'The skill "{name}" in {path} has no command, because its name has '
+                    "white space. Use hyphens there."
+                )
 
     def load_templates(self, paths: Iterable[Path]) -> None:
         """The first one of a name counts."""
-        for path in paths:
+        for path in _distinct(paths):
             try:
                 if re.search(r"\s", path.stem):
                     raise ValueError(
@@ -411,9 +460,11 @@ class Guidance:
             try:
                 _, content = split_front_matter(_read(skill.path))
             except (OSError, ValueError) as error:
-                raise ExtensionError(
-                    str(skill.path), f"command /{name}", error
-                ) from error
+                problem = PpiError(
+                    f"The skill in {skill.path} could not be read: {_why(error)}. "
+                    "Use /reload to update the list of skills."
+                )
+                raise ExtensionError("", f"command /{name}", problem) from problem
             block = (
                 f'<skill name="{skill.name}" location="{skill.path}">\n'
                 f"References are relative to {skill.path.parent}.\n\n"

@@ -100,7 +100,15 @@ Review $1. Focus on ${2:-correctness}.
 
 Both kinds of commands also work with `ppi -p "/review main.py"`, and in messages that you send during an answer. If names are equal, the project wins over you, and `.ppi` over `.agents`. The commands of `ppi` win over those of extensions, and these over prompt templates.
 
-The files are read when `ppi` starts. `/reload` reads them again, and the model gets what has changed with your next message. A file that cannot be used, or is larger than 1 MB, is left out, and `ppi` says why. The lines between the `---` are YAML, of which `ppi` knows what such files use: a text that contains a colon and a space needs quotes. A `.gitignore` in a directory of skills is not read.
+The files are read when `ppi` starts. `/reload` reads them again, and the model gets what has changed with your next message. A file that cannot be used, or is larger than 1 MB, is left out, and `ppi` says why. The lines between the `---` are YAML of at most 64 KB. `ppi` reads `name`, `description`, `disable-model-invocation` and `argument-hint`, and skips all other fields. A text that contains a colon and a space needs quotes.
+
+What is not as in pi:
+
+- `.gitignore`, `.ignore` and `.fdignore` in a directory of skills are not read.
+- On macOS, a file named `skill.md` counts as a `SKILL.md`.
+- After `/skill:name`, a line break or a tab can also come before your text, and not only a space.
+- `ppi` does not warn about a name that breaks the rules for skills, unless it has white space and so no command, or about a very long description.
+- A mistake in a field that `ppi` does not read does no harm.
 
 ## Extensions
 
@@ -171,7 +179,7 @@ Know what a yes covers:
 - It also counts for later changes, so look at `.ppi` and `.agents` after a `git pull`, and for whatever else is put at the same path.
 - An extension can import and run any other file, and a skill can name other files for the model.
 
-**Instructions need no yes**, as in pi: the model gets the `AGENTS.md` of any project that you start `ppi` in, so look at it first. Unlike in pi, there is one exception: if it is a link to a file outside of the repository, `ppi` asks, because it could be any file of yours. Without a repository, that is outside of the current directory.
+**Instructions need no yes**, as in pi: the model gets the `AGENTS.md` of any project that you start `ppi` in, so look at it first. Unlike in pi, there is one exception: if it is a link that leads out of the repository, or into its `.git`, `ppi` asks, because it could be any file of yours. This holds for each directory above, too, with the repository that it belongs to. If it belongs to none, or to one that holds your home directory, the link must not lead out of the directory itself. Links in `~/.ppi` and directly in your home directory are your own. **`ppi` does not notice a link to another file in the repository, such as an `.env` that Git ignores.** Its content is sent, so look at links in a repository that you do not trust.
 
 Trust is no sandbox, and a no is no protection from the rest of the project: the model can still read its files and be misled by them, and run its programs. `ppi` does not import modules from the current directory, unless you tell Python to, for example with an empty entry in `PYTHONPATH`. What you name with `-e` runs without a question, wherever it is.
 

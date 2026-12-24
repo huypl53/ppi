@@ -2,15 +2,24 @@
 
 import json
 import re
+from itertools import dropwhile
+from textwrap import dedent
 
-# shortcut: the part of YAML that such files use, where a list or a mapping only counts as
-# "not a text". Take a YAML library when a field that ppi reads needs more.
+# shortcut: the part of YAML that texts in such files use, where a list only counts as "not
+# a text". Take a YAML library when a field that ppi reads needs more.
 
-_KEY = re.compile(r"([^\s:#\[{-][^:]*?)[ \t]*:(?:[ \t]+(.*))?")
+MAX_LENGTH = 64_000
+"""Of all fields together. They are read while everything else waits."""
+
+_KEY = re.compile(
+    r"""(["']?)(name|description|disable-model-invocation|argument-hint)\1[ \t]*:"""
+    r"(?:[ \t]+(.*))?"
+)
+"""The fields that ppi reads. As the others are skipped, they can have any YAML."""
 _BLOCK = re.compile(r"([|>])(?:([+-])?([1-9])?|([1-9])([+-]))[ \t]*(?:#.*)?")
 _DOUBLE = re.compile(r'("(?:[^"\\]|\\.)*")[ \t]*(?:#.*)?', re.DOTALL)
 _SINGLE = re.compile(r"'((?:[^']|'')*)'[ \t]*(?:#.*)?", re.DOTALL)
-_COMMENT = re.compile(r"(?:^|[ \t]+)#.*")
+_COMMENT = re.compile(r"(?<![^ \t])#.*")
 _BOOL = re.compile(r"(true|True|TRUE)|false|False|FALSE")
 _NO_TEXT = re.compile(
     r"~|null|Null|NULL|0o[0-7]+|0x[0-9a-fA-F]+|[+-]?(\.inf|\.Inf|\.INF)|\.nan|\.NaN|\.NAN|"
@@ -19,7 +28,7 @@ _NO_TEXT = re.compile(
 
 
 def split_front_matter(text: str) -> tuple[dict[str, str | bool], str]:
-    """The fields and the text below them. Raises ValueError if they cannot be read.
+    """The fields that ppi reads, and the text below. Raises ValueError if they are wrong.
 
     Fields that are no text, true or false are left out.
     """
@@ -27,7 +36,10 @@ def split_front_matter(text: str) -> tuple[dict[str, str | bool], str]:
     end = text.find("\n---", 3) if text.startswith("---") else -1
     if end < 0:
         return {}, text
-    return _fields(text[4:end].removesuffix("\n").split("\n")), text[end + 4 :].strip()
+    if end > MAX_LENGTH:
+        raise ValueError(f"its front matter is larger than {MAX_LENGTH // 1000} KB")
+    lines = dedent(text[4:end]).removesuffix("\n").split("\n")
+    return _fields(lines), text[end + 4 :].strip()
 
 
 def _fields(lines: list[str]) -> dict[str, str | bool]:
@@ -36,14 +48,9 @@ def _fields(lines: list[str]) -> dict[str, str | bool]:
     while index < len(lines):
         line = lines[index]
         index += 1
-        if not line.strip() or line.startswith("#"):
-            continue
         if not (match := _KEY.fullmatch(line.rstrip())):
-            raise ValueError(
-                f"its front matter has the line {line[:80]!r}, which is not a field like "
-                '"name: value"'
-            )
-        key, value = match[1].strip("\"'"), match[2] or ""
+            continue
+        key, value = match[2], match[3] or ""
         start = index
         while index < len(lines) and (
             not lines[index].strip()
@@ -56,6 +63,12 @@ def _fields(lines: list[str]) -> dict[str, str | bool]:
             raise ValueError(f"its front matter has the field {key!r} twice")
         try:
             fields[key] = _value(value, lines[start:index])
+            rest = (line for line in lines[index:] if line.strip() and line[0] != "#")
+            if not re.match(r"[^ \t].*:", line := next(rest, "next:")):
+                raise ValueError(
+                    f"is followed by {line[:80]!r}, which is no field. If that is part of "
+                    "the text, put all of it in quotes on one line"
+                )
         except ValueError as error:
             raise ValueError(f"the field {key!r} of its front matter {error}") from None
     return {name: value for name, value in fields.items() if value is not None}
@@ -64,14 +77,11 @@ def _fields(lines: list[str]) -> dict[str, str | bool]:
 def _value(first: str, more: list[str]) -> str | bool | None:
     """`more` are the lines that belong to it, with their indentation."""
     if not first or first.startswith("#"):
-        while more and not _COMMENT.sub("", more[0]).strip():
-            more = more[1:]
+        more = list(dropwhile(lambda line: not _COMMENT.sub("", line).strip(), more))
         if not more:
             return None
         first, more = more[0].strip(), more[1:]
-        if re.match(r"-(\s|$)", first) or _KEY.fullmatch(first):
-            return None
-    if first[0] in "[{":
+    if first[0] in "[{" or re.match(r"-(\s|$)", first):
         return None
     if first[0] in "|>":
         return _block(first, more)
@@ -109,6 +119,10 @@ def _block(header: str, lines: list[str]) -> str:
     indent = (
         int(size) if size else len(texts[0]) - len(texts[0].lstrip(" ")) if texts else 0
     )
+    if any(line[:indent].strip() for line in texts):
+        raise ValueError(
+            "has lines with less indentation than the first one. Indent all lines alike"
+        )
     lines = [line[indent:] if line.strip() else "" for line in lines]
     end = len(lines)
     while end and not lines[end - 1]:

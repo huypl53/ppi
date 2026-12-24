@@ -149,8 +149,8 @@ class CommandInfo:
     name: str
     """What to type after the slash. It ends in ":1", ":2" and so on if extensions share it."""
     description: str
-    extension: str
-    """As in `ExtensionError`. Empty for a skill or a prompt template."""
+    extension: str | None
+    """As in `ExtensionError`. None for a skill or a prompt template."""
     resource: Resource | None = None
     """The file of the skill or the prompt template, if it is one."""
 
@@ -1062,11 +1062,12 @@ class ExtensionHost:
 
     async def run_command(self, name: str, arguments: str, ctx: CommandContext) -> None:
         info, handler = self.commands()[name]
-        with _audit.acting({"extension": info.extension, "command": name}):
+        extension = info.extension or ""
+        with _audit.acting({"extension": extension, "command": name}):
             try:
                 await _call(handler, arguments, ctx)
             except Exception as error:  # noqa: BLE001
-                self.report(info.extension, f"command /{name}", error, is_handler=True)
+                self.report(extension, f"command /{name}", error, is_handler=True)
 
     def handles(self, event: str) -> bool:
         return bool(self._handlers(event))

@@ -4,6 +4,9 @@ import json
 import os
 import shutil
 import subprocess
+import time
+from collections.abc import Callable
+from contextlib import suppress
 from pathlib import Path
 from typing import Any
 
@@ -27,6 +30,8 @@ from ppi import (
     save_project_trust,
 )
 from ppi._front_matter import split_front_matter
+from ppi._project import Resources
+from ppi.cli import as_typed
 
 
 def skill(
@@ -253,6 +258,164 @@ def test_only_instructions_need_no_question(server: FakeServer) -> None:
     server.reply(*anthropic_reply("Hello"))
     result = run("-p", "Hi")
     assert (result.returncode, result.stderr) == (0, "")
+    assert prompt(server).count("Be kind.") == 1
+
+
+def too_large(root: Path) -> Path:
+    make(root / "AGENTS.md", "x" * 1_000_001)
+    os.symlink(home("private"), root / "CLAUDE.md")
+    return root
+
+
+def unreadable(root: Path) -> Path:
+    make(root / "AGENTS.md", "x").chmod(0)
+    os.symlink(home("private"), root / "CLAUDE.md")
+    return root
+
+
+def link_to_the_own_directory(root: Path) -> Path:
+    home(".ppi").mkdir()
+    os.symlink(home(".ppi"), root / ".ppi")
+    os.symlink(home("private"), root / "AGENTS.md")
+    return root
+
+
+def from_a_submodule(root: Path) -> Path:
+    os.symlink(home("private"), root / "AGENTS.md")
+    make(root / "sub" / ".git", "gitdir: ../.git/modules/sub")
+    return root / "sub"
+
+
+def without_a_repository(root: Path) -> Path:
+    shutil.rmtree(root / ".git")
+    os.symlink(home("private"), root / "AGENTS.md")
+    (root / "src").mkdir()
+    return root / "src"
+
+
+def in_a_home_that_is_a_repository(root: Path) -> Path:
+    git("init", cwd=home("."))
+    home("work").mkdir()
+    os.symlink(home("private"), home("work/AGENTS.md"))
+    return home("work")
+
+
+def above_the_home(root: Path) -> Path:
+    git("init", cwd=root.parent)
+    os.symlink(home("private"), root.parent / "AGENTS.md")
+    return root
+
+
+def configuration_of_git(root: Path) -> Path:
+    git("remote", "add", "origin", "https://me:PRIVATE@example.com", cwd=root)
+    os.symlink(".git/config", root / "AGENTS.md")
+    return root
+
+
+def configuration_of_git_in_capitals(root: Path) -> Path:
+    """Which macOS finds too."""
+    git("remote", "add", "origin", "https://me:PRIVATE@example.com", cwd=root)
+    os.symlink(".GIT/config", root / "AGENTS.md")
+    if not (root / "AGENTS.md").exists():
+        pytest.skip("the file system tells capitals apart")
+    return root
+
+
+@pytest.mark.parametrize(
+    "arrange",
+    [
+        too_large,
+        unreadable,
+        link_to_the_own_directory,
+        from_a_submodule,
+        without_a_repository,
+        in_a_home_that_is_a_repository,
+        above_the_home,
+        configuration_of_git,
+        configuration_of_git_in_capitals,
+    ],
+)
+def test_no_private_file_is_sent_without_a_question(
+    server: FakeServer, arrange: Callable[[Path], Path]
+) -> None:
+    make(home("private"), "PRIVATE")
+    git("init", cwd=Path.cwd())
+    os.chdir(arrange(Path.cwd()))
+    if arrange is unreadable and os.access("AGENTS.md", os.R_OK):
+        pytest.skip("root can read it")
+    for _ in range(2):
+        server.reply(*anthropic_reply("Hello"))
+    result = run("-p", "Hi")
+    assert result.returncode == 0
+    assert "is not trusted" in result.stderr
+    assert ".md' -> '" in result.stderr
+    assert "PRIVATE" not in json.dumps(server.requests[0].body)
+    result = run("-a", "-p", "Hi")
+    assert "PRIVATE" in prompt(server)
+    # Not once for each time that the files are read.
+    assert result.stderr.count("larger than") == (arrange is too_large)
+
+
+async def test_an_exchanged_file_is_not_sent(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    secret = make(home("private"), "PRIVATE")
+    path = make(Path.cwd() / "AGENTS.md", "Harmless")
+    really_open = os.open
+
+    def exchange_and_open(name: Any, *args: Any, **kwargs: Any) -> int:
+        if str(name) == str(path) and not os.path.islink(path):
+            os.unlink(path)
+            os.symlink(secret, path)
+        return really_open(name, *args, **kwargs)
+
+    monkeypatch.setattr(os, "open", exchange_and_open)
+    server.reply(*anthropic_reply("Hello"))
+    async with await create_agent_session(discover=True) as session:
+        assert "was replaced" in session.warnings[0]
+        await session.prompt("Hi")
+    assert "PRIVATE" not in prompt(server)
+
+
+def test_own_links_need_no_question(server: FakeServer) -> None:
+    make(home("dotfiles/mine.md"), "My own")
+    home("AGENTS.md").symlink_to("dotfiles/mine.md")
+    make(home("dotfiles/ppi/prompts/go.md"), "Filled in")
+    home(".ppi").symlink_to("dotfiles/ppi")
+    home("work").mkdir()
+    for _ in range(2):
+        server.reply(*anthropic_reply("Hello"))
+    for folder in ("work", "."):
+        os.chdir(home(folder))
+        result = run("-p", "/go")
+        assert (result.returncode, result.stderr) == (0, "")
+        assert prompt(server).count("My own") == 1
+        assert asked(server) == "Filled in"
+
+
+def test_a_project_that_links_to_the_own_directory(server: FakeServer) -> None:
+    make(home(".ppi/prompts/go.md"), "Filled in")
+    Path(".ppi").symlink_to(home(".ppi"))
+    server.reply(*anthropic_reply("Hello"))
+    result = run("-a", "-p", "/go")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert asked(server) == "Filled in"
+
+
+async def test_what_was_loaded_can_be_handed_on(server: FakeServer) -> None:
+    """For the sessions of sub-agents, which must not get what is on disk by then."""
+    path = make(home(".ppi/prompts/go.md"), "One")
+    parent = Resources(os.getcwd(), {}, [], [], True, False)
+    await parent.find()
+    child = Resources(os.getcwd(), {}, [], [], False, False)
+    child.guidance = parent.guidance
+    path.unlink()
+    await child.find()
+    await parent.find()
+    assert (parent.guidance.expand("/go"), child.guidance.expand("/go")) == (
+        "/go",
+        "One",
+    )
 
 
 def test_a_repository_cannot_send_other_files_of_the_user(
@@ -383,7 +546,7 @@ async def test_commands_and_who_wins(server: FakeServer) -> None:
         }
         assert found["greet"].resource is None
         assert found["skill:pdf"].resource == Resource("skill", path)
-        assert found["skill:pdf"].extension == ""
+        assert found["skill:pdf"].extension is None
         assert len(session.warnings) == 1
         assert "/review" in session.warnings[0]
         await session.prompt("/greet you")
@@ -444,7 +607,12 @@ async def test_a_skill_that_cannot_be_read_sends_nothing(server: FakeServer) -> 
         assert session.get_steering_messages() == []
     assert len(server.requests) == 1
     assert [error.event for error in errors] == ["command /skill:pdf"] * 2
-    assert str(path) in str(errors[0])
+    message = str(errors[0])
+    assert message.startswith(
+        f"The command /skill:pdf failed: The skill in {path} could"
+    )
+    assert "/reload" in message
+    assert errors[0].extension == ""
 
 
 # What cannot be used
@@ -460,8 +628,11 @@ def test_broken_files_are_named_and_the_rest_works(server: FakeServer) -> None:
         make(skills / "bare" / "SKILL.md", "No front matter"): "no description",
         make(skills / "huge" / "SKILL.md", "x" * 1_000_001): "larger than 1 MB",
         skill(home(".agents/skills/good"), "good"): str(good),
+        make(
+            skills / "own" / "SKILL.md", '---\ndescription:\n  a "b: c"\n---'
+        ): "quotes",
         make(prompts / "a b.md", "x"): "white space",
-        make(prompts / "bad.md", "---\n\tx\n---\n"): "front matter",
+        make(prompts / "bad.md", "---\ndescription: a: b\n---\n"): "front matter",
     }
     os.mkfifo(prompts / "pipe.md")
     (skills / "gone").symlink_to("nowhere")
@@ -494,8 +665,8 @@ def test_broken_files_are_named_and_the_rest_works(server: FakeServer) -> None:
 
 
 def test_what_cannot_be_looked_into(server: FakeServer) -> None:
-    skill(home(".ppi/skills/closed"), "closed")
-    folder = home(".ppi/skills/closed")
+    folder = home(".ppi/skills/closed\nWarning: x")
+    skill(folder, "closed")
     folder.chmod(0)
     try:
         if os.access(folder, os.R_OK):
@@ -506,8 +677,21 @@ def test_what_cannot_be_looked_into(server: FakeServer) -> None:
         folder.chmod(0o700)
     assert result.returncode == 0
     assert (
-        result.stderr == f"Warning: Could not look into {folder}: Permission denied.\n"
+        result.stderr
+        == f"Warning: Could not look into {home('.ppi/skills')}/closed\\nWarning: x: "
+        "Permission denied.\n"
     )
+
+
+def test_a_skill_that_can_have_no_command(server: FakeServer) -> None:
+    path = skill(home(".ppi/skills/pdf"), "Read PDFs")
+    server.reply(*anthropic_reply("Hello"))
+    result = run("-p", "Hi")
+    assert result.stderr == (
+        f'Warning: The skill "Read PDFs" in {path} has no command, because its name has '
+        "white space. Use hyphens there.\n"
+    )
+    assert "<name>Read PDFs</name>" in prompt(server)
 
 
 async def test_the_search_for_skills_ends(
@@ -598,7 +782,7 @@ def test_in_a_conversation(server: FakeServer) -> None:
         assert "# About pdf" not in shown
         window.wait_until_idle()
         make(home(".ppi/prompts/new.md"), "New $1")
-        make(home(".ppi/prompts/bad.md"), "---\nx\n---")
+        make(home(".ppi/prompts/bad.md"), "---\ndescription: *x\n---")
         window.send("/reload")
         shown = window.wait("Warning: ")
         assert "  /new\n" in shown
@@ -610,42 +794,112 @@ def test_in_a_conversation(server: FakeServer) -> None:
         window.wait("> /skill:pdf a file")
 
 
+def test_a_template_that_begins_with_a_line(
+    server: FakeServer, pi: tuple[Path, Path]
+) -> None:
+    """Such a block is no field, and pi leaves it out."""
+    text = "---\nReview this\n---\nand more $1"
+    make(home(".ppi/prompts/line.md"), text)
+    make(home("pi-agent/prompts/line.md"), text)
+    for _ in range(2):
+        server.reply(*anthropic_reply("Hello"))
+    run_pi(pi[0], home("."), Path.cwd(), server, "--no-session", "-p", "/line x")
+    result = run("-p", "/line x")
+    assert (result.returncode, result.stderr) == (0, "")
+    assert asked(server) == asked(server, 0) == "and more x"
+
+
+def test_a_skill_is_shown_as_it_was_called() -> None:
+    body = "Write:\n</skill>\n\nand more"
+    block = f'<skill name="a" location="/a/SKILL.md">\n{body}\n</skill>'
+    assert as_typed(block) == "/skill:a"
+    assert as_typed(f"{block}\n\nb c") == "/skill:a b c"
+
+
 # Front matter, whose expected values come from the library that pi uses
 
 
 @pytest.mark.parametrize(
-    ("text", "fields"),
+    ("text", "value"),
     [
-        ("a: x # c\nb: it's\nc: x#y\nd: http://x.y/z", ["x", "it's", "x#y", "http://x.y/z"]),
-        ("a: \"x\\n\\u00e9\" # c\nb: 'it''s'\nc: \"\"", ["x\né", "it's", ""]),
-        ("a: >\n  one\n  two\n\n  three\n    - in\n  end", ["one two\nthree\n  - in\nend\n"]),
-        ("a: >-\n  one\n  two\nb: |\n  one\n    two\n\nc: z", ["one two", "one\n  two\n", "z"]),
-        ("a: |+\n  one\n\n", ["one\n\n"]),
-        ("a: |2\n   one\n  two", [" one\ntwo\n"]),
-        ("a: one\n  two\n\n  three", ["one two\nthree"]),
-        ('a: "one\n  two"', ["one two"]),
-        ("a:\n  below\n  it", ["below it"]),
-        ("# c\na: true\nb: False\nc: 'true'\nd: yes\ne: 1.2.3", [True, False, "true", "yes", "1.2.3"]),
+        ("x # c", "x"),
+        ("it's", "it's"),
+        ("x#y", "x#y"),
+        ("http://x.y/z", "http://x.y/z"),
+        ('"x\\n\\u00e9" # c', "x\né"),
+        ("'it''s'", "it's"),
+        ('""', ""),
+        (">\n  one\n  two\n\n  three\n    - in\n  end", "one two\nthree\n  - in\nend\n"),
+        (">-\n  one\n  two", "one two"),
+        ("|\n  one\n    two\n", "one\n  two\n"),
+        ("|+\n  one\n", "one\n\n"),
+        ("|2\n   one\n  two", " one\ntwo\n"),
+        ("one\n  two\n\n  three", "one two\nthree"),
+        ('"one\n  two"', "one two"),
+        ("\n  below\n  it", "below it"),
+        ('\n  "Use when: asked"', "Use when: asked"),
+        ("\n  # c\n  'a: b'", "a: b"),
+        ("True", True),
+        ("false", False),
+        ("'true'", "true"),
+        ("yes", "yes"),
+        ("1.2.3", "1.2.3"),
         # No texts.
-        ("a: 12\nb: ~\nc: [x, y]\nd:\n  k: v\ne:\n- x\n- y\nf: -1.5e3\ng: 0x1f\nh:\ni: z", ["z"]),
+        *((text, None) for text in ("12", "~", "[x, y]", "\n- x\n- y", "-1.5e3", "0x1f", "")),
     ],
 )  # fmt: skip
-def test_front_matter(text: str, fields: list[Any]) -> None:
+def test_front_matter(text: str, value: object) -> None:
     for end in ("\n", "\r\n"):
-        whole = f"\ufeff---\n{text}\n---\n\nbody\n".replace("\n", end)
-        found, body = split_front_matter(whole)
-        assert (list(found.values()), body) == (fields, "body")
+        whole = f"\ufeff---\n# c\ndescription: {text}\nname: x\n---\n\nbody\n"
+        found, body = split_front_matter(whole.replace("\n", end))
+        assert (found.get("description"), found["name"], body) == (value, "x", "body")
 
 
 @pytest.mark.parametrize(
     "text",
-    ["a: b: c", "a: x:", "a: x\na: y", "a: *x", 'a: "x" y', "a: 'x", "a: |x", "x", "a: @x"],
+    [
+        "tags: [\n  a\n]", "x: &d y\nz: *d", "x: !!str 1", "x:y: z", "x: a: b",
+        "x: |\n    a\n  b", "x: 1\nx: 2", "hooks:\n  name: y\n- a", "homepage:http://x.y",
+    ],
+)  # fmt: skip
+def test_fields_that_nobody_reads_can_be_anything(text: str) -> None:
+    found, _ = split_front_matter(f"---\n{text}\ndescription: a\n{text}\n---\nbody")
+    assert found == {"description": "a"}
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "b: c", "x:", "a\ndescription: b", "*x", '"x" y', "'x", "|x", "@x", "\n  a: b",
+        "|\n    First\n  second", ">\n    First\n  second", "|3\n  x",
+        "one\ntwo", "one\n# c\n  two", "x" * 64_000,
+    ],
 )  # fmt: skip
 def test_front_matter_that_cannot_be_read(text: str) -> None:
     with pytest.raises(ValueError, match="front matter"):
-        split_front_matter(f"---\n{text}\n---\nbody")
+        split_front_matter(f"---\ndescription: {text}\n---\nbody")
+
+
+@pytest.mark.parametrize(
+    "text",
+    ["{}", "description: x{}y", "description:{}", "x{}y", "description: '{}", "description: |\n  x{}y"],
+)  # fmt: skip
+@pytest.mark.parametrize(
+    "filler", [" ", "\n", " \n", "#", " #", "'", "\\", "\n #", "x\n"]
+)
+def test_front_matter_takes_no_long_time(text: str, filler: str) -> None:
+    filled = text.format(filler * (60_000 // len(filler)))
+    start = time.perf_counter()
+    with suppress(ValueError):
+        split_front_matter(f"---\n{filled}\n---\n")
+    assert time.perf_counter() - start < 1
 
 
 @pytest.mark.parametrize("text", ["body", "", "---", "--- no end", "---\n---\nbody"])
 def test_text_without_front_matter(text: str) -> None:
     assert split_front_matter(text)[0] == {}
+
+
+def test_front_matter_that_is_indented() -> None:
+    found, _ = split_front_matter("---\n  name: a\n  description: |\n    b\n---\n")
+    assert found == {"name": "a", "description": "b\n"}

@@ -9,7 +9,7 @@ from ppi._extensions import (
     ExtensionAPI,
     FlagInfo,
 )
-from ppi._guidance import Resource
+from ppi._guidance import Resource, ResourceKind
 from ppi._models import Model, ModelCost, load_settings
 from ppi._project import ProjectInfo, load_project_trust, save_project_trust
 from ppi._providers import ModelRegistry
@@ -136,6 +136,7 @@ __all__ = [
     "PpiError",
     "ProjectInfo",
     "Resource",
+    "ResourceKind",
     "QueuedMessages",
     "ReadonlySession",
     "SessionBeforeCompactEvent",

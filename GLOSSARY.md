@@ -65,7 +65,7 @@ Copying a session file of **Pi** into the agent's own directory, to continue the
 _Avoid_: Open, convert
 
 **Project Trust**:
-The user's approval for the agent to load **Extensions**, settings, **Skills** and **Prompt Templates** supplied by a project directory. **Instructions** need none, except as a link to a file outside of the project.
+The user's approval for the agent to load **Extensions**, settings, **Skills** and **Prompt Templates** supplied by a project directory. **Instructions** need none, except as a link to a file outside of their repository.
 _Avoid_: Permission, sandbox
 
 **Instructions**:

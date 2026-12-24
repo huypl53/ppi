@@ -23,6 +23,7 @@ from ppi import (
     Model,
     PpiError,
     ProjectInfo,
+    ResourceKind,
     SessionInfo,
     ThinkingLevel,
     Usage,
@@ -46,28 +47,12 @@ STUCK_SECONDS = 1.0
 LISTED_FILES = 10
 """How many files of a project are named, so that the question fits in a small window."""
 
-_KINDS: dict[str, str] = {
-    "settings": "settings",
-    "extension": "extensions",
-    "skill": "skills",
-    "prompt": "prompt templates",
-    "instructions": "instructions",
-}
-_RISKS: dict[str, str] = {
-    "extension": "Extensions run with all the rights of your user account, and can "
-    "import more files.",
-    "settings": "Settings can choose where your messages and API keys go.",
-    "skill": "Skills tell the model what to do and which programs to run.",
-    "prompt": "Prompt templates are sent when you use their command.",
-    "instructions": "Instructions that are a link send another file to the model.",
-}
-"""What the user should know about each kind before a yes."""
-
 _FLAG = "flag "
 """What the names of extension flags begin with among the arguments."""
 
+# The last end, because the text of a skill can have one in it.
 _SKILL = re.compile(
-    r'<skill name="([^"\n]+)" location="[^"\n]+">\n.*?\n</skill>(?:\n\n(.+))?',
+    r'<skill name="([^"\n]+)" location="[^"\n]+">\n.*\n</skill>(?:\n\n(.+))?',
     re.DOTALL,
 )
 _CONTROL = re.compile(
@@ -332,7 +317,7 @@ async def _choose_trust(
         dialogs.notify(text, "warning") if dialogs else _report(text)
 
     path, files = _quoted(project.path, 400), _list_files(project)
-    kinds = {resource.kind for resource in project.resources}
+    kinds = dict.fromkeys(resource.kind for resource in project.resources)
     decision = None
     try:
         decision = load_project_trust(project.path)
@@ -347,7 +332,7 @@ async def _choose_trust(
         decision = await dialogs.confirm(
             "This project wants to load these files:",
             f"{files}\n"
-            f"{' '.join(_RISKS[kind] for kind in _RISKS if kind in kinds)} "
+            f"{' '.join(_about(kind)[1] for kind in kinds)} "
             "Read them first. The answer is remembered, also for later changes to the "
             "project and for the directories inside of it.\n"
             # Last, because this is what surely stays in view.
@@ -372,6 +357,38 @@ async def _choose_trust(
     return False
 
 
+def _about(kind: ResourceKind) -> tuple[str, str]:
+    """Its files in words, and what the user should know about them before a yes."""
+    # No default, so that the type check finds a kind that is missing here.
+    match kind:
+        case "settings":
+            return (
+                "settings",
+                "Settings can choose where your messages and API keys go.",
+            )
+        case "extension":
+            return (
+                "extensions",
+                "Extensions run with all the rights of your user account, and can import "
+                "more files.",
+            )
+        case "skill":
+            return (
+                "skills",
+                "Skills tell the model what to do and which programs to run.",
+            )
+        case "prompt":
+            return (
+                "prompt templates",
+                "Prompt templates are sent when you use their command.",
+            )
+        case "instructions":
+            return (
+                "instructions",
+                "Instructions that are a link send another file to the model.",
+            )
+
+
 def _list_files(project: ProjectInfo) -> str:
     """The files, each on a line of its own, whatever a hostile project calls them."""
     lines = []
@@ -383,7 +400,7 @@ def _list_files(project: ProjectInfo) -> str:
         else:
             lines.append(f"  {_quoted(name, 36)} -> {_quoted(target, 36)}")
     if hidden := Counter(item.kind for item in project.resources[LISTED_FILES:]):
-        counts = ", ".join(f"{_KINDS[kind]}: {hidden[kind]}" for kind in hidden)
+        counts = ", ".join(f"{_about(kind)[0]}: {hidden[kind]}" for kind in hidden)
         lines.append(f"  and {hidden.total()} more ({counts})")
     return "\n".join(lines)
 
