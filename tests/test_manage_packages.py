@@ -985,6 +985,21 @@ def test_a_wrong_value_for_an_extension(index: Path) -> None:
     assert 'as in "my_package:extension"' in errors
 
 
+def test_a_wrong_value_for_another_program_is_named_if_it_matters(
+    server: FakeServer, index: Path
+) -> None:
+    """Since Python 3.15, nothing that looks for entry points works next to it."""
+    make_wheel(index, "odd", {}, "[other.program]\nodd = not/a:value\n")
+    publish(index, "one", "1.0", needs="odd")
+    if sys.version_info >= (3, 15):
+        errors = refused("install", "pypi:one")
+        assert "The package odd cannot be installed" in errors
+        assert "not/a:value" in errors
+    else:
+        done("install", "pypi:one")
+        assert use(server, "one") == "one 1.0"
+
+
 def test_a_source_is_shown_as_it_can_be_given_again(ppi_home: Path) -> None:
     source = "git:ssh://deploy@example.com:2222/a.git@main"
     ppi_home.mkdir()
