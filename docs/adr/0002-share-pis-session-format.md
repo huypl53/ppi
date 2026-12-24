@@ -1,0 +1,10 @@
+# Share pi's session format
+
+Sessions use pi's JSONL v3 format as written by pi 1.11.0, so pi can open files we write and we can read files pi writes. The session is the only execution record: we considered a separate span trace file and dropped it, because the need is a faithful record like pi's, which already carries the system prompt, tool declarations, messages and usage.
+
+## Consequences
+
+- Entry types we do not understand must survive a read and write unchanged.
+- We cannot add new entry types freely. Extension data goes in `custom` entries.
+- Sessions live in our own directory. Pi's sessions are imported as copies, never modified in place.
+- Pi's format does not show what extensions changed: a rewritten tool input runs while the session keeps the model's original. We record such changes in `custom` entries of type `ppi.audit`, which pi ignores.
