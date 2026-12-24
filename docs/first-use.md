@@ -1,0 +1,94 @@
+# First use
+
+First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one prompt and exits, and `ppi` alone opens a conversation.
+
+## In a conversation
+
+- `/help` lists the commands and keys, also those of extensions, skills and prompt templates. `/quit` leaves.
+- While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done.
+- Ctrl-C stops the agent and gives you back those of your messages that it has not been sent yet.
+- `/model provider/model` uses another model from the next request on, and `/model` alone shows the present one.
+- `/compact` summarizes the older part of the conversation, with what you write after it as instructions. A long one is [compacted by itself](reference/running.md#long-conversations).
+- Of tool output you see the last five lines. The session holds all that the model got.
+
+## Choose a model
+
+The default is Claude Opus 5.6. For another one, use `--model provider/model`, or write it into `~/.ppi/settings.json`. There you can also add any service that speaks OpenAI's chat completions API, such as Ollama on your own computer:
+
+```json
+{
+  "defaultProvider": "ollama",
+  "defaultModel": "qwen3-coder",
+  "providers": {
+    "ollama": {
+      "baseUrl": "http://localhost:11434/v1",
+      "models": [
+        {
+          "id": "qwen3-coder",
+          "contextWindow": 32768,
+          "maxTokens": 8192,
+          "cost": { "input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0 }
+        }
+      ]
+    },
+    "my-service": { "baseUrl": "https://llm.example.com/v1", "apiKey": "$MY_SERVICE_KEY" }
+  }
+}
+```
+
+The providers `anthropic` and `openai` are built in, and read their keys from `ANTHROPIC_API_KEY` and `OPENAI_API_KEY`. `--thinking high` lets a model think more, and `--usage` shows the tokens and cost after the answer, or when you leave a conversation. [More about models](reference/running.md#models).
+
+## Go on later
+
+Every conversation is saved as a session:
+
+```sh
+ppi -n "Fix the parser" -p "Which tests fail?"
+ppi -c -p "Fix the first one"
+```
+
+`-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one. The files are in `~/.ppi/sessions/`, in a subdirectory for each project, and `ls -t ~/.ppi/sessions/*/*.jsonl | head -1` names the newest. [More about sessions](reference/running.md#sessions).
+
+**A session can contain secrets**: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. The commands of the model see your environment, so one like `env` puts your API keys into the session. Only your user account can read the files. Use `--no-session` to save nothing.
+
+## Tell it about your project
+
+Write what the model should always know, such as how to run the tests, into an `AGENTS.md` in your project.
+
+For a prompt that you need again and again, write a prompt template. As `~/.ppi/prompts/review.md`, this one becomes the command `/review`:
+
+```markdown
+---
+description: Review a file
+argument-hint: "<file> [focus]"
+---
+Review $1. Focus on ${2:-correctness}.
+```
+
+```sh
+ppi -p "/review main.py 'error handling'"
+```
+
+A skill holds directions that the model reads only when a task calls for them. [More about all three](reference/guidance.md).
+
+A project can bring skills, prompt templates, settings and extensions of its own. `ppi` asks before it reads them, because they can come from anybody who wrote to the repository. [What a yes covers](reference/project-trust.md).
+
+## Turn on more
+
+Two extensions come with `ppi`, and are off. With `todo` the model keeps a list for longer work, and with `subagent` it hands tasks to other agents. Turn them on in `~/.ppi/settings.json`, or for one run with `-e builtin:todo`:
+
+```json
+{ "extensions": ["builtin:todo", "builtin:subagent"] }
+```
+
+[What they do](reference/built-in-extensions.md).
+
+## In a script
+
+```sh
+git diff | ppi -p "Review this change."
+```
+
+What you pipe to `ppi` comes before the prompt. [What to know about it](reference/running.md#piped-input).
+
+With `-p`, stdout holds only the answer. Warnings and errors go to stderr, and the exit status is 1 if there is no complete answer. `--tools` allows only the tools that it names. For a program that wants to follow what happens, there is a [JSON mode](reference/running.md#json-mode).

@@ -685,7 +685,7 @@ async def test_none_after_a_failed_reload(server: FakeServer) -> None:
 
 
 async def test_interrupting_a_tool_can_stop_its_child(server: FakeServer) -> None:
-    """The recipe of the README."""
+    """The recipe of docs/reference/child-sessions.md."""
     children: list[AgentSession] = []
 
     def extension(pi: ExtensionAPI) -> None:

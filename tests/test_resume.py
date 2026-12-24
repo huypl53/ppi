@@ -128,14 +128,14 @@ async def ask(server: FakeServer, source: Path, **options: Any) -> list[Any]:
     return conversation(server)
 
 
-def conversation(server: FakeServer) -> list[Any]:
+def conversation(server: FakeServer, number: int = -1) -> list[Any]:
     """The last request, with each block of text as the text alone."""
     return [
         (
             message["role"],
             *(block.get("text", block) for block in message["content"]),
         )
-        for message in server.requests[-1].body["messages"]
+        for message in server.requests[number].body["messages"]
     ]
 
 

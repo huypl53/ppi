@@ -1021,7 +1021,7 @@ class Conversation:
             # An extension can have changed the input.
             what = _describe_call(event["toolName"], event["args"])
             self._tools[event["toolCallId"]] = what
-            text = "".join(part["text"] for part in event["partialResult"]["content"])
+            text = "\n".join(part["text"] for part in event["partialResult"]["content"])
             self._progress[event["toolCallId"]] = text.strip().split("\n")[-1]
         elif event["type"] == "tool_execution_end":
             self._show_outcome(
@@ -1091,7 +1091,7 @@ class Conversation:
         self._terminal.show(
             f"\n{'✗' if failed else '✓'} {what}", "ansired" if failed else "ansigreen"
         )
-        text = "".join(part["text"] for part in content)
+        text = "\n".join(part["text"] for part in content)
         lines = printable(text).rstrip().split("\n")
         shown = [_shorten(line, 500) for line in lines[-OUTCOME_LINES:]]
         if hidden := len(lines) - len(shown):
