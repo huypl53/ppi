@@ -22,13 +22,16 @@ from fake_server import (
     anthropic_text,
     anthropic_tools,
 )
+from real_pi import run_pi
 from test_cli import PPI
-from test_sessions import continue_in_pi, read
+from test_sessions import read
 from test_tools import LINGER, Alive, numbered, private_bytes, text
 
 from ppi import (
     AgentEvent,
     AgentSession,
+    Extension,
+    ExtensionAPI,
     SessionClosedError,
     ToolResultMessage,
     create_agent_session,
@@ -240,18 +243,117 @@ def drive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[HungDrive
     drive.answer.set()
 
 
-async def test_change_that_has_begun_finishes_although_tools_are_given_up(
-    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+class HungDisk:
+    """Does not finish a change until it is told to answer."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.reached = threading.Event()
+        self.answer = threading.Event()
+        sync = os.fsync
+
+        def slow(descriptor: int) -> None:
+            self.reached.set()
+            self.answer.wait(20)
+            sync(descriptor)
+
+        monkeypatch.setattr(os, "fsync", slow)
+
+
+@pytest.fixture
+def disk(monkeypatch: pytest.MonkeyPatch) -> Iterator[HungDisk]:
+    disk = HungDisk(monkeypatch)
+    yield disk
+    disk.answer.set()
+
+
+HUNG = (
+    "The change had begun, but did not finish in time after the abort. It may still "
+    "take effect: read the file before you go on."
+)
+HUNG_CALLS = [
+    ("bash", {"command": "echo done"}),
+    ("write", {"path": "first", "content": "new"}),
+    ("write", {"path": "second", "content": "new"}),
+]
+
+
+@pytest.mark.parametrize("how", ["abort", "close", "cancel", "cancel all the time"])
+async def test_change_that_hangs_is_given_up(
+    server: FakeServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    disk: HungDisk,
+    how: str,
 ) -> None:
-    begun, disk = threading.Event(), threading.Event()
-    sync = os.fsync
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.2)
+    monkeypatch.setattr("ppi._session.CHANGE_SECONDS", 0.2, raising=False)
+    server.reply(*anthropic_tools(*HUNG_CALLS))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session() as session:
+        tools = Tools(session, "toolu_0")
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.wait_for(tools.wanted.wait(), 5)
+        assert await asyncio.to_thread(disk.reached.wait, 5)
+        # So that a failure does not take the 20 seconds.
+        rescue = threading.Timer(3, disk.answer.set)
+        rescue.start()
+        while how == "cancel all the time" and not prompt.done():
+            prompt.cancel()
+            await asyncio.wait([prompt], timeout=0.02)
+        await stop(session, prompt, how)
+        rescue.cancel()
+        assert not disk.answer.is_set()
+        before = recorded(session)
+        shown = [(text(result), result["isError"]) for result in results(session)]
+        assert shown == [("done\n", False), (HUNG, True), ("Operation aborted", True)]
 
-    def slow(descriptor: int) -> None:
-        begun.set()
-        disk.wait(20)
-        sync(descriptor)
+        disk.answer.set()
+        if how != "close":
+            await session.prompt("Go on")
+            assert recorded(session)[: len(before)] == before
+            assert sorted(tools.ended) == ["toolu_0", "toolu_1", "toolu_2"]
+    assert not (tmp_path / "project" / "second").exists()
 
-    monkeypatch.setattr(os, "fsync", slow)
+
+def hanging_extension(pi: ExtensionAPI) -> None:
+    @pi.on("tool_execution_end")
+    async def handler(event: object, ctx: object) -> None:
+        await asyncio.sleep(100)
+
+
+@pytest.mark.parametrize("extensions", [[], [hanging_extension]])
+def test_event_loop_ends_although_a_change_hangs(
+    server: FakeServer,
+    monkeypatch: pytest.MonkeyPatch,
+    disk: HungDisk,
+    extensions: list[Extension],
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.2)
+    monkeypatch.setattr("ppi._session.CHANGE_SECONDS", 0.2, raising=False)
+    server.reply(*anthropic_tools(*HUNG_CALLS))
+    sessions: list[AgentSession] = []
+
+    async def ask() -> None:
+        async with await create_agent_session(extensions=extensions) as session:
+            sessions.append(session)
+            await session.prompt("Go")
+
+    async def main() -> asyncio.Task[None]:
+        prompt = asyncio.create_task(ask())
+        assert await asyncio.to_thread(disk.reached.wait, 5)
+        return prompt
+
+    rescue = threading.Timer(3, disk.answer.set)
+    rescue.start()
+    assert asyncio.run(main()).cancelled()
+    rescue.cancel()
+    assert not disk.answer.is_set()
+    assert text(results(sessions[0])[1]) == HUNG
+
+
+async def test_change_that_has_begun_finishes_although_tools_are_given_up(
+    server: FakeServer, tmp_path: Path, disk: HungDisk
+) -> None:
     first, second = (tmp_path / "project" / name for name in ("first", "second"))
     server.reply(
         *anthropic_tools(
@@ -262,14 +364,14 @@ async def test_change_that_has_begun_finishes_although_tools_are_given_up(
     async with await create_agent_session() as session:
         prompt = asyncio.create_task(session.prompt("Go"))
         try:
-            assert await asyncio.to_thread(begun.wait, 5)
+            assert await asyncio.to_thread(disk.reached.wait, 5)
             for _ in range(3):
                 prompt.cancel()
                 # Longer than the tools get after the second time.
                 await asyncio.wait([prompt], timeout=0.2)
             assert not prompt.done()
         finally:
-            disk.set()
+            disk.answer.set()
         with pytest.raises(asyncio.CancelledError):
             await prompt
         recorded(session)
@@ -569,6 +671,58 @@ def test_command_ends_although_a_tool_does_not(
         assert answer["stopReason"] == "aborted"
 
 
+HUNG_DISK = """
+import os, sys, threading
+from ppi import _session
+from ppi.cli import main
+
+def stuck(descriptor):
+    print("stuck", file=sys.stderr)
+    threading.Event().wait()
+
+os.fsync = stuck
+_session.CHANGE_SECONDS = 0.3
+sys.argv = ["ppi", "-p", "Go"]
+sys.exit(main())
+"""
+
+
+def test_command_ends_although_a_change_hangs(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    signals = [[signal.SIGINT], [signal.SIGINT] * 2, [signal.SIGTERM]]
+    # There already, because only one process could create it.
+    (tmp_path / "project" / "first").touch()
+    for _ in signals:
+        # The first call is over before the others start.
+        server.reply(*anthropic_tools(("read", {}), *HUNG_CALLS[1:]))
+    python = PPI.with_name("python")
+    with (
+        started(python, "-c", HUNG_DISK) as one,
+        started(python, "-c", HUNG_DISK) as two,
+        started(python, "-c", HUNG_DISK) as term,
+    ):
+        processes = (one, two, term)
+        for process in processes:
+            assert process.stderr
+            assert process.stderr.readline() == b"stuck\n"
+        for process, numbers in zip(processes, signals, strict=True):
+            for number in numbers:
+                process.send_signal(number)
+                time.sleep(0.05)
+        for process in processes:
+            assert process.communicate(timeout=6) == (b"", b"")
+    assert [process.returncode for process in processes] == [-2, -2, 143]
+    paths = list((tmp_path / "home").rglob("*.jsonl"))
+    assert len(paths) == 3
+    for path in paths:
+        done, hung, waiting, answer = [e["message"] for e in read(path)[-4:]]
+        assert "'path' is a required property" in done["content"][0]["text"]
+        assert hung["content"][0]["text"] == HUNG
+        assert waiting["content"][0]["text"] == "Operation aborted"
+        assert answer["stopReason"] == "aborted"
+
+
 @pytest.mark.parametrize("how", ["together", "held"])
 def test_many_signals_do_not_lose_results(
     server: FakeServer, tmp_path: Path, how: str
@@ -613,7 +767,7 @@ def test_second_interrupt_ends_a_command_that_nobody_reads(server: FakeServer) -
 
 
 async def test_aborted_session_goes_on_in_ppi_and_in_pi(
-    server: FakeServer, tmp_path: Path
+    server: FakeServer, tmp_path: Path, pi: tuple[Path, Path]
 ) -> None:
     server.reply(
         *anthropic_tools(
@@ -637,7 +791,13 @@ async def test_aborted_session_goes_on_in_ppi_and_in_pi(
         await session.prompt("Again")
     assert session.session_file
     original = session.session_file.read_bytes()
-    copy = await continue_in_pi(server, tmp_path, session.session_file)
+    copy = pi[1] / "copy.jsonl"
+    copy.write_bytes(original)
+    server.reply(*anthropic_reply("Welcome"))
+    args = ("--session", str(copy), "-p", "More")
+    project = tmp_path / "project"
+    output = await asyncio.to_thread(run_pi, *pi, project, server, *args)
+    assert output == "Welcome\n"
     assert copy.read_bytes().startswith(original)
 
     def sent(body: dict[str, Any]) -> list[object]:

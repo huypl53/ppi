@@ -20,8 +20,9 @@ from ppi._types import Tool
 def _start_queue() -> None:
     # One thread makes all changes in the order they were requested, whatever path, link
     # or spelling leads to a file.
-    # shortcut: changes to different files wait for each other too, give each file its
-    # own queue if a slow disk makes that noticeable.
+    # shortcut: changes to different files wait for each other too, and one that hangs
+    # blocks those of every session in this process. Give each file its own queue if a
+    # slow disk makes that noticeable.
     global _queue
     _queue = ThreadPoolExecutor(1, "ppi-changes")
 
@@ -30,6 +31,9 @@ _queue: ThreadPoolExecutor
 _start_queue()
 # A forked process has no threads but its own.
 os.register_at_fork(after_in_child=_start_queue)
+
+GIVE_UP = "give up"
+"""The message of a cancel that ends the wait for a change that has begun."""
 
 EDIT: Tool = {
     "name": "edit",
@@ -299,9 +303,10 @@ async def _in_turn(change: Callable[[], str], signal: CancelSignal) -> str:
     while True:
         try:
             return await asyncio.wrap_future(future)
-        except asyncio.CancelledError:
-            # A change that has begun cannot be stopped, so its result still counts.
-            if future.cancel():
+        except asyncio.CancelledError as error:
+            # A change that has begun cannot be stopped, so its result still counts, until
+            # the session gives it up.
+            if future.cancel() or error.args == (GIVE_UP,):
                 raise
 
 

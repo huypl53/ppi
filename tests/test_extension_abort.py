@@ -11,7 +11,7 @@ from typing import Any
 
 import pytest
 from fake_server import FakeServer, anthropic_reply, anthropic_text, anthropic_tools
-from test_abort import HOW, recorded, results, started, stop
+from test_abort import HOW, HUNG, recorded, results, started, stop
 from test_cli import PPI
 from test_extensions import ran
 from test_tools import text
@@ -383,6 +383,64 @@ async def test_result_of_a_change_that_ends_late_reaches_extensions_once(
         assert kinds == ["tool_execution_start", "tool_execution_end"]
         assert seen.count(f"tool_execution_end{call}") == 1
     assert events[-1]["type"] == "agent_settled"
+
+
+@pytest.mark.parametrize("handler_hangs", [False, True])
+async def test_given_up_change_reaches_extensions_once(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, handler_hangs: bool
+) -> None:
+    monkeypatch.setattr("ppi._session.CHANGE_SECONDS", 0.2)
+    disk = SlowDisk(monkeypatch)
+    returned: list[str] = []
+    ended: list[tuple[str, str]] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        def result(event: ToolResultEvent, ctx: ExtensionContext) -> None:
+            returned.append(event["toolCallId"])
+
+        @pi.on("tool_execution_end")
+        async def end(event: Any, ctx: ExtensionContext) -> None:
+            ended.append((event["toolCallId"], text(event["result"])))
+            await asyncio.sleep(100 if handler_hangs else 0)
+
+    write = {"content": "new"}
+    server.reply(
+        *anthropic_tools(
+            ("write", write | {"path": "first"}), ("write", write | {"path": "second"})
+        )
+    )
+    server.reply(*anthropic_reply("Fine"))
+    events: list[AgentEvent] = []
+    async with await create_agent_session(extensions=[extension]) as session:
+        session.subscribe(events.append)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        assert await asyncio.to_thread(disk.begun.wait, 5)
+        try:
+            await asyncio.wait_for(interrupt_twice(prompt), 2)
+            before = recorded(session)
+        finally:
+            disk.goes_on.set()
+        # The change returns during this prompt.
+        await session.prompt("Go on")
+        assert recorded(session)[: len(before)] == before
+        assert [text(result) for result in results(session)] == [
+            HUNG,
+            "Operation aborted",
+        ]
+    assert not returned
+    assert ended == [("toolu_0", HUNG), ("toolu_1", "Operation aborted")]
+    kinds = [
+        (event["type"], event["toolCallId"])
+        for event in events
+        if "toolCallId" in event
+    ]
+    assert kinds == [
+        ("tool_execution_start", "toolu_0"),
+        ("tool_execution_start", "toolu_1"),
+        ("tool_execution_end", "toolu_0"),
+        ("tool_execution_end", "toolu_1"),
+    ]
 
 
 async def test_tool_that_replaces_edit_can_be_given_up(server: FakeServer) -> None:

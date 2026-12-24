@@ -25,6 +25,11 @@ MAX_BYTES = 50 * 1024
 MAX_TIMEOUT = 2_147_483.647
 """In seconds, the same as in pi."""
 
+HUNG_CHANGE = (
+    "The change had begun, but did not finish in time after the abort. It may still take "
+    "effect: read the file before you go on."
+)
+
 IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""
 

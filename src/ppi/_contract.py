@@ -128,9 +128,11 @@ class RegisteredTool:
             return _in_thread(self.function, arguments, ctx)
 
         try:
-            output = await call(start)
+            # A task in between could lose the result of a change, or the message of the
+            # cancel that gives it up. Only built-in tools change files this way.
+            output = start() if self.changes_files else await call(start)
             if inspect.isawaitable(output):
-                output = await call(lambda: output)
+                output = await (output if self.changes_files else call(lambda: output))
             return to_result(output)
         except ToolError:
             raise

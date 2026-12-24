@@ -10,7 +10,7 @@ from typing import Any, Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _responses, _tools
+from ppi import _anthropic, _changes, _openai, _responses, _tools
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
@@ -58,6 +58,9 @@ GRACE_SECONDS = 2.0
 
 HURRY_SECONDS = 0.1
 """How long they get when the prompt is cancelled a second time."""
+
+CHANGE_SECONDS = 5.0
+"""How much longer a change to a file may take that has begun and cannot be stopped."""
 
 
 def _log_error(error: ExtensionError) -> None:
@@ -243,8 +246,9 @@ class AgentSession:
     async def abort(self) -> None:
         """Stop a running prompt, and return once the agent has settled.
 
-        Tools get two seconds to clean up and return. As in pi, the prompt then returns
-        normally, and the last message has the stopReason "aborted".
+        Tools get two seconds to clean up and return, and a change to a file that has
+        begun gets five more. As in pi, the prompt then returns normally, and the last
+        message has the stopReason "aborted".
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
@@ -526,6 +530,8 @@ class AgentSession:
             returning = asyncio.Event()
             if tool.changes_files:
                 supervisor.changes[asyncio.current_task()] = returning
+                # Counts if the change is given up before it returns.
+                returned[index] = to_result(_tools.HUNG_CHANGE), True
             started[index] = time.perf_counter()
             result: ToolResult
             is_error = False
@@ -535,6 +541,11 @@ class AgentSession:
                 )
             except ToolError as error:
                 result, is_error = to_result(str(error)), True
+            except asyncio.CancelledError as error:
+                if error.args != (_changes.GIVE_UP,):
+                    # Only a change that has not begun ends like this.
+                    returned.pop(index, None)
+                raise
             finally:
                 returning.set()
                 # Comes after every update that the tool has sent. Later ones are ignored.
@@ -652,7 +663,8 @@ class _Supervisor:
                 # Once, to tell the extensions what became of the calls.
                 self._overtime = True
                 self._deadline = now() + HURRY_SECONDS
-        running = {asyncio.create_task(item) for item in work}
+        tasks = [asyncio.create_task(item) for item in work]
+        running = set(tasks)
         while running and now() < self._deadline:
             try:
                 done, running = await asyncio.wait(
@@ -667,7 +679,8 @@ class _Supervisor:
                 continue
             if self._failed(done):
                 self._limit()
-        for task in running:
+        # In the order of the calls, so that events of those given up come in that order.
+        for task in tasks:
             task.cancel()
         # A change to a file that has begun goes on after that, and its result counts.
         changing = running & self.changes.keys()
@@ -680,13 +693,22 @@ class _Supervisor:
                 done, running = await asyncio.wait(running, timeout=end - now())
                 self._failed(done)
         for task in running & changing:
-            task.cancel()
+            # Again, because a cancel by the end of the event loop can hide the first one.
+            task.cancel(_changes.GIVE_UP)
 
     async def _wait_for_changes(self, tasks: set[asyncio.Task[None]]) -> None:
+        """Give up those that hang. Nothing extends or shortens their time."""
+        now = asyncio.get_running_loop().time
+        limit = now() + CHANGE_SECONDS
         for task in tasks:
-            while not self.changes[task].is_set():
-                with suppress(asyncio.CancelledError):
-                    await self.changes[task].wait()
+            returned = self.changes[task]
+            while not returned.is_set() and now() < limit:
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    async with asyncio.timeout_at(limit):
+                        await returned.wait()
+        for task in tasks:
+            if not self.changes[task].is_set():
+                task.cancel(_changes.GIVE_UP)
 
     def _limit(self) -> None:
         """Set the signal and the deadline, which only ever moves closer.
