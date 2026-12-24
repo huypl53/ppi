@@ -1,6 +1,6 @@
 """A small terminal coding agent, extended through Python extensions and packages."""
 
-from ppi._contract import ExtensionContext, ToolContext
+from ppi._contract import CommandContext, ExtensionContext, ToolContext
 from ppi._custom import StreamRequest
 from ppi._extensions import (
     CommandInfo,
@@ -10,6 +10,7 @@ from ppi._extensions import (
     FlagInfo,
 )
 from ppi._models import Model, ModelCost, load_settings
+from ppi._project import ProjectInfo, load_project_trust, save_project_trust
 from ppi._providers import ModelRegistry
 from ppi._session import AgentSession, create_agent_session
 from ppi._session_file import (
@@ -104,6 +105,7 @@ __all__ = [
     "BeforeAgentStartResult",
     "BeforeProviderRequestEvent",
     "CancelSignal",
+    "CommandContext",
     "CommandInfo",
     "CompactionError",
     "CompactionPreparation",
@@ -131,6 +133,7 @@ __all__ = [
     "ModelRegistry",
     "NewCustomMessage",
     "PpiError",
+    "ProjectInfo",
     "QueuedMessages",
     "ReadonlySession",
     "SessionBeforeCompactEvent",
@@ -172,6 +175,8 @@ __all__ = [
     "import_session",
     "latest_session",
     "list_sessions",
+    "load_project_trust",
     "load_settings",
+    "save_project_trust",
     "session_info",
 ]

@@ -87,6 +87,22 @@ class ExtensionContext:
 
 
 @dataclass(frozen=True)
+class CommandContext(ExtensionContext):
+    """What a command gets besides its arguments.
+
+    Only ppi creates contexts. Later versions may add fields.
+    """
+
+    reload: Callable[[], Awaitable[None]]
+    """Load the settings and extensions again, like `AgentSession.reload()`.
+
+    Return right after it: this instance of the extension has then been replaced, and its
+    API no longer works. As in pi, only commands have this, because a handler or a tool
+    would wait for itself.
+    """
+
+
+@dataclass(frozen=True)
 class ToolContext(ExtensionContext):
     """What a tool gets besides its arguments.
 

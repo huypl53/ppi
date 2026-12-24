@@ -5,21 +5,18 @@ import inspect
 import itertools
 import os
 import re
-import sys
 import time
 from collections import Counter
 from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
 from dataclasses import dataclass, field
-from importlib.machinery import SourceFileLoader
 from importlib.metadata import EntryPoint
-from importlib.util import module_from_spec, spec_from_loader
-from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, overload
 
 from pydantic import Field, TypeAdapter, ValidationError
 
 from ppi import _tools
 from ppi._contract import (
+    CommandContext,
     ExtensionContext,
     RegisteredTool,
     ToolError,
@@ -30,6 +27,7 @@ from ppi._contract import (
     json_copy,
     problems,
 )
+from ppi._local import forget, import_file
 from ppi._models import Model, Models
 from ppi._signal import CancelSignal
 from ppi._tools import ExecResult
@@ -77,10 +75,11 @@ from ppi._types import (
 
 if TYPE_CHECKING:
     from ppi._custom import StreamFunction
+    from ppi._project import Source
     from ppi._session import AgentSession
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
-type CommandHandler = Callable[[str, ExtensionContext], Awaitable[object] | object]
+type CommandHandler = Callable[[str, CommandContext], Awaitable[object] | object]
 type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
 type Notice = (
     SessionStartEvent
@@ -137,7 +136,6 @@ _CONVERSATION: TypeAdapter[list[_Conversation]] = TypeAdapter(
     list[Annotated[_Conversation, Field(discriminator="role")]]
 )
 _PAYLOAD = TypeAdapter(dict[str, Any] | None)
-_modules = itertools.count(1)
 
 
 @dataclass(frozen=True)
@@ -207,7 +205,8 @@ class ExtensionAPI:
     """What the `extension` function of an extension receives.
 
     Each session calls the function again, so keep the state of an extension inside of
-    it, and not in the module.
+    it, and not in the module. So does a reload, after which the old instance can do
+    nothing any more.
 
     Call the actions on the event loop, as handlers and async tools do. A tool that is not
     async runs in a thread, where they raise a PpiError. After the session has closed they
@@ -222,6 +221,8 @@ class ExtensionAPI:
         self.events = EventBus(self)
         self._host = host
         self._name = name
+        self._module: str | None = None
+        """The module of an extension from a file. Its helpers are submodules of it."""
         self._has_failed = False
         """Whether it could not be loaded, and so must not do anything."""
         self._registrations: list[Callable[[], None]] | None = []
@@ -494,7 +495,9 @@ class ExtensionAPI:
 
         - `session_start`: the session is ready. `session_shutdown`: it closes, also after
           Ctrl-C or a termination signal. Release processes and connections there. All
-          handlers of it together get two seconds.
+          handlers of it together get two seconds. A reload ends the extensions with the
+          one and starts the new ones with the other, and both then have the `reason`
+          "reload".
         - `session_before_compact`: the older part of the conversation is about to be
           summarized. Return `{"cancel": True}` to prevent that, or your own summary as
           `{"compaction": {"summary": "...", "firstKeptEntryId": "...",
@@ -848,6 +851,7 @@ class ExtensionHost:
         ] = {}
         self._tasks: dict[asyncio.Task[Any], ExtensionAPI | None] = {}
         self._closed = False
+        self._modules: list[str] = []
 
     def check(self) -> None:
         """Raise if no extension can use its API here and now."""
@@ -863,8 +867,9 @@ class ExtensionHost:
             )
         if self._closed:
             raise SessionClosedError(
-                "The session of this extension is closed. End what the extension does in "
-                "the background in a session_shutdown handler."
+                "The session of this extension is closed, or was reloaded with a new "
+                "instance of it. End what the extension does in the background in a "
+                "session_shutdown handler."
             )
 
     def publish(self, channel: str, data: object) -> None:
@@ -915,14 +920,19 @@ class ExtensionHost:
     async def close(self, seconds: float) -> None:
         """Refuse all calls from now on, and end what runs in the background."""
         self._closed = True
+        self.channels.clear()
         for task in self._tasks:
             task.cancel()
         if self._tasks:
             await asyncio.wait(self._tasks, timeout=seconds)
+        for module in self._modules:
+            forget(module)
 
-    async def load(
-        self, source: str | os.PathLike[str] | EntryPoint | Extension
-    ) -> None:
+    async def load_all(self, found: "Sequence[Source]") -> None:
+        for source in found:
+            await self.load(source)
+
+    async def load(self, source: "Source") -> None:
         """Add one extension, or report why that is not possible and add nothing."""
         if isinstance(source, str | os.PathLike):
             name = os.fspath(source)
@@ -935,7 +945,8 @@ class ExtensionHost:
         api = ExtensionAPI(self, name)
         try:
             if isinstance(source, str | os.PathLike):
-                source = await _call(_from_file, name)
+                api._name, api._module, source = await _call(_from_file, name)
+                self._modules.append(api._module)
             elif isinstance(source, EntryPoint):
                 source = await _call(source.load)
             await _call(source, api)
@@ -946,12 +957,15 @@ class ExtensionHost:
             for task, owner in self._tasks.items():
                 if owner is api:
                     task.cancel()
-            self._report(ExtensionError(name, None, error))
+            self._report(ExtensionError(api._name, None, error))
         else:
             for add in api._registrations or ():
                 add()
             api._registrations = None
             self._loaded.append(api)
+
+    def names(self) -> list[str]:
+        return [api._name for api in self._loaded]
 
     def tools(self) -> dict[str, RegisteredTool]:
         """The first extension to register a name wins."""
@@ -986,6 +1000,15 @@ class ExtensionHost:
                 )
         self.flag_values = dict(values)
 
+    def keep_flags(self, values: Flags) -> None:
+        """Set what the user chose before a reload, for the flags that are still there."""
+        flags = self.flags()
+        self.flag_values = {
+            name: value
+            for name, value in values.items()
+            if name in flags and isinstance(value, flags[name].type)
+        }
+
     def commands(self) -> dict[str, tuple[CommandInfo, CommandHandler]]:
         """By the name that runs them. Names are made unique as in pi."""
         found = [
@@ -1004,9 +1027,7 @@ class ExtensionHost:
             commands[unique] = CommandInfo(unique, description, extension), handler
         return commands
 
-    async def run_command(
-        self, name: str, arguments: str, ctx: ExtensionContext
-    ) -> None:
+    async def run_command(self, name: str, arguments: str, ctx: CommandContext) -> None:
         info, handler = self.commands()[name]
         try:
             await _call(handler, arguments, ctx)
@@ -1224,28 +1245,14 @@ async def _call[**P, T](
             raise asyncio.CancelledError
 
 
-def _from_file(name: str) -> Extension:
-    # shortcut: the file cannot import modules that lie next to it, give each extension
-    # its own import path when extension directories are loaded (ticket 14).
-    path = Path(name).expanduser()
-    # Compiled here, because an import would leave a `__pycache__` next to the file and
-    # trust an outdated one. Each load is a new module, with its own state.
-    loader = SourceFileLoader(f"ppi_extension_{next(_modules)}", str(path.absolute()))
-    spec = spec_from_loader(loader.name, loader)
-    assert spec
-    module = module_from_spec(spec)
-    code = compile(path.read_bytes(), name, "exec")
-    # Dataclasses, among others, look up their module there.
-    sys.modules[module.__name__] = module
-    try:
-        exec(code, vars(module))
-        extension = getattr(module, "extension", None)
-        if not callable(extension):
-            raise TypeError(
-                "it has no function named `extension`. Define one that takes the "
-                "ExtensionAPI."
-            )
-    except BaseException:
-        del sys.modules[module.__name__]
-        raise
-    return extension
+def _from_file(name: str) -> tuple[str, str, Extension]:
+    """The name of the file, the module that it became, and its entry function."""
+    name, module = import_file(name)
+    extension = getattr(module, "extension", None)
+    if not callable(extension):
+        forget(module.__name__)
+        raise TypeError(
+            "it has no function named `extension`. Define one that takes the "
+            "ExtensionAPI."
+        )
+    return name, module.__name__, extension

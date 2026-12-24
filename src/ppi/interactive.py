@@ -597,6 +597,10 @@ class Conversation:
             ),
             "/help": Command("Show the commands and keys", lambda _: self._help()),
             "/quit": Command("Leave", lambda _: self._quit()),
+            "/reload": Command(
+                "Load the settings and extensions again, after you have edited them",
+                lambda _: self._start(self._reload()),
+            ),
         }
         self._dialogs = dialogs
         self._terminal = terminal = dialogs.terminal
@@ -690,13 +694,7 @@ class Conversation:
         # Extensions may have asked something without waiting for the answer.
         await self._dialogs.wait_until_closed()
         self._terminal.show(f"ppi {version('ppi-agent')}. /help lists the commands.")
-        for command in self._session.commands:
-            if f"/{command.name}" in self.commands:
-                self._terminal.show(
-                    f'The command /{command.name} of the extension "{command.extension}" '
-                    "cannot be used here, because ppi has one with that name.",
-                    "ansiyellow",
-                )
+        self._warn_about_commands()
         self._show_earlier_messages()
         self._dialogs.use(self._app)
         if not self._session.is_idle:
@@ -716,6 +714,31 @@ class Conversation:
                 with suppress(asyncio.CancelledError):
                     await asyncio.wait(tasks)
         return 0
+
+    def _warn_about_commands(self) -> None:
+        for command in self._session.commands:
+            if f"/{command.name}" in self.commands:
+                self._terminal.show(
+                    f'The command /{command.name} of the extension "{command.extension}" '
+                    "cannot be used here, because ppi has one with that name.",
+                    "ansiyellow",
+                )
+
+    async def _reload(self) -> None:
+        try:
+            await self._session.reload()
+        except asyncio.CancelledError:
+            self._show_error(
+                "The reload was stopped, so there may be no extensions now. Use /reload "
+                "again before you go on."
+            )
+            raise
+        names = "\n".join(f"  {name}" for name in self._session.extensions)
+        self._terminal.show(
+            f"\nLoaded the settings again, and these extensions:\n{names or '  (none)'}",
+            "dim",
+        )
+        self._warn_about_commands()
 
     def _keys(self) -> KeyBindings:
         keys = KeyBindings()

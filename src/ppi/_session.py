@@ -31,6 +31,7 @@ from ppi._context import (
     system_change,
 )
 from ppi._contract import (
+    CommandContext,
     ExtensionContext,
     RegisteredTool,
     ToolContext,
@@ -57,6 +58,7 @@ from ppi._models import (
     usable_level,
     with_unique_ids,
 )
+from ppi._project import Resources, Source, TrustChooser
 from ppi._providers import ModelRegistry, request_key, stream, unchanged
 from ppi._session_file import ReadonlySession, SessionFile, current_directory
 from ppi._signal import CancelSignal
@@ -94,6 +96,7 @@ from ppi._types import (
     Usage,
     UsageRecord,
     UserMessage,
+    describe,
 )
 from ppi._ui import ExtensionUI, UserInterface
 
@@ -123,6 +126,13 @@ CHANGE_SECONDS = 5.0
 """How much longer a change to a file may take that has begun and cannot be stopped."""
 
 
+_RELOADING = "The session is reloading its extensions. Wait until that is over."
+_BROKEN = (
+    "The session has no extensions now, and one of them may be a permission gate. So it "
+    "sends nothing to the model until a reload succeeds. Fix the cause and reload."
+)
+
+
 def _log_error(error: ExtensionError) -> None:
     logging.getLogger("ppi").error("%s", error, exc_info=error.__cause__)
 
@@ -141,6 +151,9 @@ async def create_agent_session(
     on_event: Listener | None = None,
     ui: UserInterface | None = None,
     flags: Flags | FlagChooser | None = None,
+    discover: bool = False,
+    trust_project: bool | TrustChooser = False,
+    packages: Sequence[EntryPoint] = (),
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -178,12 +191,22 @@ async def create_agent_session(
     `flags` holds the values of flags that extensions have registered, by name. If you do
     not know them yet, pass a function: it gets a list of `FlagInfo` once the extensions
     have loaded, and returns the values.
+
+    With `discover`, the extensions in `~/.ppi/extensions` load after those in
+    `extensions`, and without `settings` the user's settings file is read. A project can
+    have both too, in its own `.ppi`, but these files can run any code and send your keys
+    anywhere. So they are only used with `trust_project`: its extensions load before those
+    of the user, and its settings win. `trust_project` can be a function, which may be
+    async. If the project has something to load, it gets a `ProjectInfo` and returns
+    whether the user approves. Only True is a yes. A reload calls it again.
+    `load_project_trust` and `save_project_trust` remember what the user decided.
+
+    `packages` are entry points that load after all others, as the packages of `ppi` do.
     """
     check_level(thinking_level)
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
-    models = Models(settings or {})
     restored = None
     if session_file is None:
         file = SessionFile.new(current_directory(), persist=persist)
@@ -194,17 +217,22 @@ async def create_agent_session(
     try:
         if session_file is not None:
             restored = restore(entries, file.branch)
+        resources = Resources(
+            file.cwd, settings, extensions, packages, discover, trust_project
+        )
+        models, found = await resources.find()
         host = ExtensionHost(on_extension_error, file.cwd, models)
         try:
-            for extension in extensions:
-                await host.load(extension)
+            await host.load_all(found)
             host.set_flags(flags or {})
             # Only now, because it may be a model of an extension.
             chosen = _chosen_model(models, model, restored)
         except BaseException:
             await host.close(HURRY_SECONDS)
             raise
-        session = AgentSession(chosen, models, file.cwd, file, host, options, restored)
+        session = AgentSession(
+            chosen, models, file.cwd, file, host, resources, options, restored
+        )
         return await _started(session)
     except BaseException:
         file.close()
@@ -227,7 +255,8 @@ def _chosen_model(models: Models, name: str | None, restored: Restored | None) -
 
 async def _started(session: "AgentSession") -> "AgentSession":
     try:
-        await session._start()
+        await session._start("startup")
+        await session._go_on([])
     except BaseException:
         with suppress(Exception):
             await session.close()
@@ -271,6 +300,7 @@ class AgentSession:
         cwd: str,
         file: SessionFile,
         extensions: ExtensionHost,
+        resources: Resources,
         options: _Options,
         restored: Restored | None = None,
     ) -> None:
@@ -309,6 +339,14 @@ class AgentSession:
         self._append_system_prompt = options.append_system_prompt
         self._extensions = extensions
         extensions.session = self
+        self._flag_values = extensions.flag_values
+        """What the user chose, also for a flag that is gone since a reload."""
+        self._resources = resources
+        self._reloading: asyncio.Task[None] | None = None
+        self._is_broken = False
+        """Whether the last reload failed, so that there may be no permission gate."""
+        self._statuses: set[str] = set()
+        """The keys of the status texts of extensions."""
         self._tools: dict[str, RegisteredTool] = {}
         """Those that the model was told about."""
         self._allowed = None if options.tools is None else frozenset(options.tools)
@@ -328,6 +366,7 @@ class AgentSession:
         self._run_messages: list[AgentMessage] = []
         """What the present run has added, also if it has been summarized since."""
         self._is_starting = True
+        """Whether the extensions are being started, now or by a reload."""
         self._start_over = asyncio.Event()
         """Set once the extensions have started, or never will."""
         self._compactions: set[asyncio.Task[None]] = set()
@@ -349,8 +388,8 @@ class AgentSession:
         self._ui = options.ui
         self._dialog = asyncio.Lock()
         """Held while a dialog is open."""
-        self._commands: set[asyncio.Task[None]] = set()
-        """Those of extensions that run now."""
+        self._commands: dict[asyncio.Task[None], CancelSignal] = {}
+        """Those of extensions that run now, each with its signal."""
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
 
@@ -488,12 +527,16 @@ class AgentSession:
                 "This session is closed. Create a new one to send a prompt."
             )
         if name := self._command(text):
+            if self._is_starting:
+                raise SessionBusyError(_RELOADING)
             await self._run_command(name, text.partition(" ")[2])
             return
-        if self._is_running:
+        if self._is_running or self._is_starting:
             if not streaming_behavior:
                 raise SessionBusyError(
-                    "The session is still answering another prompt. Wait for that one "
+                    _RELOADING
+                    if self._is_starting
+                    else "The session is still answering another prompt. Wait for that one "
                     "first, or pass streaming_behavior to queue this one."
                 )
             self._enqueue(_Queued(_user_message(text), streaming_behavior))
@@ -574,6 +617,14 @@ class AgentSession:
         self._enqueue(_Queued(_user_message(text), "followUp"))
 
     @property
+    def extensions(self) -> list[str]:
+        """The names of the extensions that have loaded, in that order.
+
+        As in `ExtensionError`, it is the path for one from a file.
+        """
+        return self._extensions.names()
+
+    @property
     def commands(self) -> list[CommandInfo]:
         """The slash commands of the extensions. `prompt` runs them."""
         return [info for info, _ in self._extensions.commands().values()]
@@ -595,13 +646,15 @@ class AgentSession:
         signal = CancelSignal()
         is_hurried = False
         supervisor = _Supervisor(signal, lambda: is_hurried or self._hurry)
-        ctx = self._context(signal)
+        ctx = CommandContext(
+            **vars(self._context(signal)), reload=lambda: self._reload_for(signal)
+        )
         # Its own task, so that the end of the session can stop it.
         work = asyncio.create_task(
             supervisor.finish(self._extensions.run_command(name, arguments, ctx))
         )
-        self._commands.add(work)
-        work.add_done_callback(self._commands.discard)
+        self._commands[work] = signal
+        work.add_done_callback(self._commands.pop)
         cancelled = None
         while not work.done():
             try:
@@ -657,14 +710,14 @@ class AgentSession:
 
     @property
     def is_idle(self) -> bool:
-        """Whether no prompt or compaction runs, so that a new prompt can be sent.
+        """Whether no prompt, compaction or reload runs, so that you can send a prompt.
 
         An extension can start one too, already while the session is created.
         """
         return not self._work_left()
 
     async def wait_for_idle(self) -> None:
-        """Return once no prompt or compaction runs. Cancelling this stops neither.
+        """Return once no prompt, compaction or reload runs. Cancelling this stops none.
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
@@ -672,8 +725,8 @@ class AgentSession:
             await asyncio.wait(work)
 
     def _work_left(self) -> list[asyncio.Task[None]]:
-        """The run, and the compactions that extensions asked for."""
-        tasks = (self._run, *self._compactions)
+        """The run or reload, and the compactions that extensions asked for."""
+        tasks = (self._run, self._reloading, *self._compactions)
         return [task for task in tasks if task and not task.done()]
 
     def set_model(self, name: str) -> None:
@@ -709,6 +762,151 @@ class AgentSession:
         """Take over what an extension changed about the provider of the model."""
         if not self._is_running:
             self._use(self._models.renewed(self._model), "")
+
+    async def reload(self) -> None:
+        """Load the settings and the extensions again, to pick up what was edited.
+
+        The extensions get `session_shutdown` and all that they registered is gone. Then
+        they load as new instances, also those that are functions, and get
+        `session_start`, both with the reason "reload". The code of packages and other
+        installed modules stays as it was. The conversation, the model, the values of
+        flags and the tools that were turned off stay.
+
+        Raises a SessionBusyError during a prompt, a compaction or a command. If the
+        settings cannot be used, this raises too, and nothing has changed.
+
+        `on_extension_error` is told about an extension that does not load any more. As
+        when the session is created, the session works without it, unless that function
+        raises. Then, and if the reload is cancelled, the session has no extensions, and
+        refuses all prompts until a later reload succeeds: one of them may be the
+        permission gate that the user relies on.
+
+        Do not await this in a tool or a handler. A command has `ctx.reload()`.
+        """
+        await self._reload_for(None)
+
+    async def _reload_for(self, command: CancelSignal | None) -> None:
+        """`command` is the signal of the command that asks for it, and may go on."""
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Open it again to load its extensions."
+            )
+        if self._reloading and not self._reloading.done():
+            raise SessionBusyError(_RELOADING)
+        others = [signal for signal in self._commands.values() if signal is not command]
+        if self._work_left() or others:
+            what = "command" if others else "prompt or compaction"
+            raise SessionBusyError(
+                f"A {what} is still running. Wait for its end before you reload, or "
+                "stop it."
+            )
+        self._is_starting = True
+        # Its own task, so that the end of the session can stop it.
+        work = self._reloading = asyncio.create_task(self._reload())
+        cancelled = None
+        while not work.done():
+            try:
+                await asyncio.wait([work])
+            except asyncio.CancelledError as error:
+                self._hurry = cancelled is not None
+                cancelled = error
+                work.cancel()
+        failure = None if work.cancelled() else work.exception()
+        if cancelled:
+            raise cancelled from failure
+        if self._closed:
+            raise SessionClosedError("The session was closed during the reload.")
+        if failure:
+            raise failure
+
+    async def _reload(self) -> None:
+        self._start_over.clear()
+        earlier = [*self._steering, *self._follow_up]
+        try:
+            # Whoever decides about the project may ask the user.
+            async with self._dialog:
+                models, found = await self._resources.find()
+            self._is_broken = True
+            try:
+                await self._replace_extensions(models, found)
+                await self._start("reload")
+            except Exception as error:
+                text = str(error) if isinstance(error, PpiError) else describe(error)
+                raise PpiError(f"{text}\n{_BROKEN}") from error
+            self._is_broken = False
+        except BaseException:
+            failed = self._extensions
+            if self._is_broken:
+                # No dialog of theirs stays open.
+                self._first_signal._end()
+                self._extensions = self._no_extensions()
+                self._clear_statuses()
+            # Nobody goes on with what the extensions have asked for.
+            self._is_active = self._is_starting = False
+            self._start_over.set()
+            if self._is_broken:
+                # The last step, because another cancel can end it.
+                await failed.close(HURRY_SECONDS)
+            raise
+        await self._go_on(earlier)
+
+    async def _replace_extensions(
+        self, models: Models, found: Sequence[Source]
+    ) -> None:
+        self._first_signal._end()
+        self._hurry = False
+        supervisor = await self._end_extensions("reload")
+        self._models = models
+        new = self._no_extensions()
+        # No command or tool of the old ones is there from now on.
+        self._extensions = self._no_extensions()
+        supervisor.check()
+        if self._signal.cancelled:
+            raise asyncio.CancelledError
+        self._signal = self._first_signal = CancelSignal()
+        self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
+        try:
+            await self._supervisor.finish(new.load_all(found))
+            self._supervisor.check()
+            if self._signal.cancelled:
+                raise asyncio.CancelledError
+        except BaseException:
+            await new.close(HURRY_SECONDS)
+            raise
+        new.keep_flags(self._flag_values)
+        new.session = self
+        self._extensions = new
+        # Without its provider, the next prompt says so.
+        with suppress(ModelNotFoundError):
+            self._renew_model()
+
+    def _no_extensions(self) -> ExtensionHost:
+        return ExtensionHost(self._extensions._report, self._cwd, self._models)
+
+    async def _end_extensions(self, reason: Literal["quit", "reload"]) -> "_Supervisor":
+        """Let them clean up, for a limited time, and take away what they leave."""
+        self._signal = CancelSignal()
+        # Nobody may be there any more to answer.
+        self._signal._end()
+        supervisor = self._supervisor = _Supervisor(
+            self._signal, lambda: self._hurry, GRACE_SECONDS
+        )
+        if self._compactions:
+            # They tell the extensions that asked for them that it is over.
+            await _Supervisor(self._signal, lambda: self._hurry, GRACE_SECONDS).finish(
+                self._end_compactions()
+            )
+        await self._notify({"type": "session_shutdown", "reason": reason})
+        await self._extensions.close(HURRY_SECONDS)
+        if reason == "reload":
+            self._clear_statuses()
+        return supervisor
+
+    def _clear_statuses(self) -> None:
+        for key in self._statuses:
+            if self._ui:
+                self._ui.set_status(key, None)
+        self._statuses.clear()
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -750,20 +948,12 @@ class AgentSession:
                 command.cancel()
             with suppress(asyncio.CancelledError):
                 await asyncio.wait(self._commands)
-        self._signal = CancelSignal()
-        # Nobody may be there any more to answer.
-        self._signal._end()
-        supervisor = self._supervisor = _Supervisor(
-            self._signal, lambda: self._hurry, GRACE_SECONDS
-        )
+        while self._reloading and not self._reloading.done():
+            self._reloading.cancel()
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait([self._reloading])
         try:
-            if self._compactions:
-                # They tell the extensions that asked for them that it is over.
-                await _Supervisor(
-                    self._signal, lambda: self._hurry, GRACE_SECONDS
-                ).finish(self._end_compactions())
-            await self._notify({"type": "session_shutdown", "reason": "quit"})
-            await self._extensions.close(HURRY_SECONDS)
+            supervisor = await self._end_extensions("quit")
         finally:
             self._file.close()
             await self._client.aclose()
@@ -776,9 +966,9 @@ class AgentSession:
             for task in self._compactions:
                 task.cancel()
 
-    async def _start(self) -> None:
-        """Let the extensions begin, and then the runs that they asked for."""
-        await self._notify({"type": "session_start", "reason": "startup"})
+    async def _start(self, reason: Literal["startup", "reload"]) -> None:
+        """Let the extensions begin."""
+        await self._notify({"type": "session_start", "reason": reason})
         self._supervisor.check()
         if self._signal.cancelled:
             # The supervisor took note of it and went on.
@@ -790,13 +980,26 @@ class AgentSession:
                 f"There is no tool named {', '.join(map(repr, unknown))}. Choose from: "
                 f"{', '.join(available)}."
             )
+
+    async def _go_on(self, earlier: list[_Queued]) -> None:
+        """Begin the runs that the extensions asked for while they started.
+
+        What was queued `earlier` still waits for the next prompt.
+        """
         self._is_starting = False
         self._start_over.set()
         if self._compactions:
             # Otherwise they would stop the first prompt.
             await asyncio.wait(self._compactions)
-        if self._steering and not self._is_running:
-            self._begin_alone(self._steering.pop(0))
+        queued = [*self._steering, *self._follow_up]
+        new = [item for item in queued if all(item is not one for one in earlier)]
+        if new and not self._is_running:
+            queue = self._steering if new[0] in self._steering else self._follow_up
+            self._is_active = True
+            self._begin_alone(new[0])
+            if self._is_running or new[0].extension:
+                queue.remove(new[0])
+            # Otherwise the user gets back what could not be sent.
 
     @property
     def _is_running(self) -> bool:
@@ -805,6 +1008,8 @@ class AgentSession:
     def _begin(
         self, work: Callable[[], Coroutine[Any, Any, None]]
     ) -> asyncio.Task[None]:
+        if self._is_broken:
+            raise PpiError(f"The last reload failed. {_BROKEN}")
         # A provider can have been registered again since the last run.
         model = self._models.renewed(self._model)
         self._use(model, request_key(model))
@@ -873,6 +1078,7 @@ class AgentSession:
 
     def _context(self, command: CancelSignal | None = None) -> ExtensionContext:
         """`command` is the signal of a command, which belongs to no run."""
+        host = self._extensions
         signal, thread = command or self._signal, threading.get_ident()
         loop = asyncio.get_running_loop()
 
@@ -881,7 +1087,15 @@ class AgentSession:
             if command or signal is self._signal:
                 self._stop()
 
+        def check() -> None:
+            if host is not self._extensions:
+                raise SessionClosedError(
+                    "This instance of the extension was replaced by a reload, so it "
+                    "cannot do anything any more."
+                )
+
         def abort() -> None:
+            check()
             # Tools that are not async call this from their own thread.
             if threading.get_ident() == thread:
                 stop()
@@ -894,6 +1108,8 @@ class AgentSession:
             on_complete: Callable[[CompactionResult], object] | None = None,
             on_error: Callable[[PpiError], object] | None = None,
         ) -> None:
+            check()
+
             def start() -> None:
                 work = self._compact_later(custom_instructions, on_complete, on_error)
                 task = loop.create_task(work)
@@ -907,7 +1123,17 @@ class AgentSession:
 
         session = ReadonlySession(self._file)
         models = ModelRegistry(self._models, self._extensions, self._client, signal)
-        ui = ExtensionUI(self._ui, signal, self._dialog)
+        ui = ExtensionUI(
+            self._ui,
+            signal,
+            self._dialog,
+            self._statuses,
+            # The command that asked for the reload still tells how it went.
+            lambda: (
+                host is not self._extensions
+                and (command is None or command._ended.is_set())
+            ),
+        )
         has_ui = self._ui is not None
         return ExtensionContext(
             self._cwd,

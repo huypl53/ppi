@@ -41,7 +41,7 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
 
-`--usage` shows the tokens and cost after the answer, or when you leave a conversation. Project settings are not read yet. `packages` lists the installed [packages](#packages).
+`--usage` shows the tokens and cost after the answer, or when you leave a conversation. A project can have settings of its own, once you [trust](#project-trust) it. `packages` lists the installed [packages](#packages).
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
@@ -76,7 +76,7 @@ It is published as `ppi-agent`, because an unrelated project owns the name `ppi`
 
 ## Extensions
 
-An extension is one Python file with a function named `extension`. This one adds a tool, and blocks a command:
+An extension is a Python file, or a directory with an `__init__.py`, that has a function named `extension`. This one adds a tool, and blocks a command:
 
 ```python
 from ppi import (
@@ -108,6 +108,70 @@ uv run ppi -e my_extension.py -p "How many words does README.md have?"
 ```
 
 `register_tool` and `on` document the rest: a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and what each event is for and may change. An application passes the same function to `create_agent_session(extensions=[extension])`.
+
+### Where they are found
+
+`ppi` loads extensions in this order:
+
+1. Those given with `-e`.
+2. Those of the project, in `.ppi/extensions/` of the current directory, if you [trust](#project-trust) it.
+3. Your own, in `~/.ppi/extensions/`.
+4. Those of [packages](#packages).
+
+In the directories, every `name.py` and `name/__init__.py` is an extension, in the order of their names. What begins with `.` or `_` is not. A file that is found twice loads once. If a directory cannot be read, or a link leads nowhere, `ppi` stops, because that may be your permission gate.
+
+An extension can import the modules next to its file, with `from . import helper` or `import helper`. They belong to it alone, so another one can have a `helper` too. If a library has the same name, a plain `import` gets the library.
+
+`/reload` loads the settings and all extensions again, with their modules, to pick up your edits, and names the extensions that it loaded. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
+
+- It waits for nothing: during an answer, a compaction or a command it is refused.
+- If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
+- A command of an extension can call `await ctx.reload()`, with a `ctx` of the type `CommandContext`. It should return right after that.
+
+### Project Trust
+
+The extensions and settings in the `.ppi` directory of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, and `.ppi/settings.json` can send your messages and API keys to another address. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
+
+- Your answer is remembered in `~/.ppi/trust.json`, by the path of the directory without symbolic links. Another spelling of the path, as macOS allows, is the same directory. To change the answer, edit or remove the entry there. `/reload` reads it again: a no then counts at once, and without an entry the yes that you gave since the start still does. Without an answer, `ppi` starts without these files and asks again next time.
+- With `ppi -p` and `--mode json` nobody is asked. A project without a decision is not trusted, and stderr names what was skipped.
+- `--approve` loads the files for one run, and is not remembered.
+- If `trust.json` is damaged or cannot be read, nothing is trusted.
+
+Know what a yes covers:
+
+- It also counts for the directories inside of the project, unless they have a decision of their own, and so for a repository that is cloned into it.
+- It also counts for later changes, so look at `.ppi` after a `git pull`, and for whatever else is put at the same path.
+- An extension can import and run any other file.
+
+Trust is no sandbox, and a no is no protection from the rest of the project: the model can still read its files and be misled by them, and run its programs. `ppi` does not import modules from the current directory, unless you tell Python to, for example with an empty entry in `PYTHONPATH`. What you name with `-e` runs without a question, wherever it is.
+
+The settings of a project are merged with yours, and win. Lists are replaced as a whole. Its `packages` are ignored. In your home directory, `.ppi` is your own, and needs no approval.
+
+An application chooses this itself. Without `discover`, a session loads only what it is given:
+
+```python
+from ppi import (
+    ProjectInfo,
+    create_agent_session,
+    load_project_trust,
+    save_project_trust,
+)
+
+
+async def choose(project: ProjectInfo) -> bool | None:
+    decision = load_project_trust(project.path)
+    if decision is None:
+        decision = await my_window.ask(project.path, project.resources)
+        if decision is not None:
+            save_project_trust(project.path, decision)
+    return decision
+
+
+session = await create_agent_session(discover=True, trust_project=choose)
+await session.reload()
+```
+
+### Acting on its own
 
 Besides the events of tools, there are those of the session, the user's input, the agent, its turns and messages, and each request to the model. An extension also acts on its own:
 
@@ -263,7 +327,7 @@ ppi -e push.py --branch dev
 - `ctx.ui` has `select`, `confirm` and `input`, which wait for the user, and `notify` and `set_status`, which do not. A status stays in view until you set it to `None`.
 - **No answer is `None`, and is not a "no".** You get it at once if there is no user, as with `ppi -p` and `--mode json`, and also when the user closes the dialog with Ctrl-C or Escape, or the run ends. A permission gate must therefore allow a call only if `confirm` `is True`, or if `select` returned the very option that allows it. `ctx.has_ui` tells whether a user is present, for example to give another reason.
 - Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting. A tool that opens a dialog must be `async`.
-- A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, as in pi, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
+- A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, as in pi, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
 - `ppi -p "/push origin"` runs a command as well, and then waits for the agent if the command started it. The exit status is 1 if the command failed.
 - Flags are read once all extensions have loaded, so their values are there from `session_start` on. `ppi --help`, together with your `-e` options, lists them. A flag that no extension has is an error. Write a value that begins with a dash as `--branch=-x`: in `--branch -e.py`, `ppi` takes `-e.py` for its own option and runs that file, because it does not know the flag before the extensions have loaded. A session does not remember them.
 
@@ -302,7 +366,7 @@ A gate sees the default values of a typed tool, but not those that JSON cannot h
 
 On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
 
-Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
+Only ppi creates `ExtensionContext`, `CommandContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session and each reload calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
 
 A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.
 
@@ -331,10 +395,10 @@ ppi install ./my-package
 **A package runs with all the rights of your user account**: when it is built, when `ppi install` checks that its extensions can be imported, and whenever `ppi` starts. Read its code before you install it. Its dependencies, and what it needs to be built, are downloaded from PyPI, or from the index that you have configured for uv.
 
 - Edits to the code apply when `ppi` starts next. Install the package again after you change its entry points or dependencies.
-- Its extensions load after those given with `-e`. If one does not load, `ppi` stops, as it does for `-e`.
+- Its extensions load [after all others](#where-they-are-found). If one does not load, `ppi` stops.
 - `ppi` keeps its packages in an environment of its own in `~/.ppi/packages/`. It does not touch the virtual environment of your project. All packages share it, so two that need different versions of a library cannot be installed together.
 - An install that fails or is interrupted changes nothing.
 - `packages` in `~/.ppi/settings.json` lists the directories. A relative path starts at `~/.ppi`. To remove a package, remove it from the list. When the list or `ppi` itself has changed, the next start prepares the environment again, which can need the network.
 - So far, only a directory can be installed.
 
-An application that uses the SDK does not see these packages. It can pass entry points of its own environment: `create_agent_session(extensions=[*entry_points(group="ppi.extensions")])`, with `entry_points` from `importlib.metadata`.
+An application that uses the SDK does not see these packages. It can pass entry points of its own environment: `create_agent_session(packages=[*entry_points(group="ppi.extensions")])`, with `entry_points` from `importlib.metadata`.
