@@ -14,7 +14,7 @@ You are working on `ppi`, a small terminal coding agent in Python. It ports the 
 
 ### Issue tracker
 
-Specs and tickets are markdown files under `.scratch/<feature>/`. Read the ticket and its `spec.md` before building a feature. When creating or updating one, see `docs/agents/issue-tracker.md`.
+Specs and tickets are GitHub issues. A ticket's parent issue is its spec: read both before building a feature. When creating or updating one, see `docs/agents/issue-tracker.md`.
 
 ### Triage labels
 
