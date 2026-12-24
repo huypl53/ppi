@@ -195,3 +195,45 @@ def anthropic_reply(
         *anthropic_text(0, *parts),
         *anthropic_stop(stop_reason),
     ]
+
+
+def openai_chunk(
+    delta: dict[str, Any] | None = None, finish_reason: str | None = None, **more: Any
+) -> str:
+    """https://platform.openai.com/docs/api-reference/chat-streaming"""
+    choice = {"index": 0, "delta": delta or {}, "finish_reason": finish_reason}
+    chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1798102723,
+        "model": "local-1",
+        "choices": [choice],
+        "usage": None,
+    }
+    return f"data: {json.dumps(chunk | more, ensure_ascii=False)}\n\n"
+
+
+OPENAI_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "total_tokens": 1200,
+    "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 100},
+    "completion_tokens_details": {"reasoning_tokens": 50},
+}
+
+
+def openai_reply(
+    *parts: str | Barrier, finish_reason: str = "stop", **more: Any
+) -> list[str | Barrier]:
+    """A complete chat completion that streams each string as one delta."""
+    return [
+        openai_chunk({"role": "assistant", "content": ""}, **more),
+        *(
+            part if isinstance(part, Barrier) else openai_chunk({"content": part})
+            for part in parts
+        ),
+        openai_chunk(finish_reason=finish_reason),
+        # The usage follows the finish reason, in a chunk without choices.
+        openai_chunk(choices=[], usage=OPENAI_USAGE),
+        "data: [DONE]\n\n",
+    ]

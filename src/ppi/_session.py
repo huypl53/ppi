@@ -1,14 +1,16 @@
 import asyncio
 import os
 import time
-from collections.abc import Callable
+from collections.abc import Callable, Mapping
 from contextlib import aclosing
 from pathlib import Path
 from typing import Self
 
 import httpx
 
-from ppi import _anthropic
+from ppi import _anthropic, _openai
+from ppi._http import api_key
+from ppi._models import Model, Models
 from ppi._session_file import SessionFile
 from ppi._types import (
     AgentEvent,
@@ -24,31 +26,46 @@ type Listener = Callable[[AgentEvent], None]
 
 
 async def create_agent_session(
-    *, model: str = "claude-opus-5-6", persist: bool = True
+    *,
+    model: str | None = None,
+    settings: Mapping[str, object] | None = None,
+    persist: bool = True,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
-    With `persist=False` it is kept in memory only. Nothing is discovered or trusted
-    unless you ask for it.
+    With `persist=False` it is kept in memory only. `model` is written `provider/id`, or
+    as the ID alone if it is a known one, and overrides the default in `settings`.
+    Nothing is discovered or trusted unless you ask for it: pass `load_settings()` to
+    use the settings file of the user.
     """
+    models = Models(settings or {})
+    chosen = models.default() if model is None else models.find(model)
     try:
         cwd = os.getcwd()
     except FileNotFoundError:
         raise PpiError(
             "The current directory no longer exists. Change to another one."
         ) from None
-    return AgentSession(model, cwd, SessionFile(cwd) if persist else None)
+    return AgentSession(chosen, models, cwd, SessionFile(cwd) if persist else None)
 
 
 class AgentSession:
     """One conversation. Get one from `create_agent_session`, and close it after use."""
 
-    def __init__(self, model: str, cwd: str, file: SessionFile | None) -> None:
+    def __init__(
+        self, model: Model, models: Models, cwd: str, file: SessionFile | None
+    ) -> None:
         self._model = model
+        self._models = models
         self._cwd = cwd
         self._file = file
         if file:
-            file.append("model_change", save=False, provider="anthropic", modelId=model)
+            file.append(
+                "model_change",
+                save=False,
+                provider=model.provider,
+                modelId=model.id,
+            )
             # shortcut: requests leave the level out, and "medium" is what the default
             # model then uses, but not every older one. Record the level that is sent
             # when it can be chosen (ticket 21).
@@ -118,9 +135,10 @@ class AgentSession:
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
-        key = _anthropic.api_key()
+        model = self._model
+        key = api_key(model.provider, model.key_variable) if model.key_variable else ""
         # Its own task, so that close() can stop the run without cancelling the caller.
-        self._run = asyncio.create_task(self._answer(text, key))
+        self._run = asyncio.create_task(self._answer(text, model, key))
         try:
             await self._run
         except asyncio.CancelledError:
@@ -154,7 +172,7 @@ class AgentSession:
         self._messages.append(message)
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str, key: str) -> None:
+    async def _answer(self, text: str, model: Model, key: str) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -169,7 +187,8 @@ class AgentSession:
             self._record(system)
         self._emit({"type": "message_start", "message": user})
         self._record(user)
-        stream = _anthropic.stream(self._client, key, self._model, self._messages)
+        provider = _anthropic if model.api == "anthropic-messages" else _openai
+        stream = provider.stream(self._client, key, model, self._messages)
         async with aclosing(stream):
             async for event in stream:
                 if event["type"] == "message_end":

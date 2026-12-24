@@ -137,3 +137,11 @@ class SessionFileError(PpiError):
 
 class SessionClosedError(PpiError):
     """The session was used after it was closed, or closed during a prompt."""
+
+
+class SettingsError(PpiError):
+    """The settings could not be read, or hold something that cannot be used."""
+
+
+class ModelNotFoundError(PpiError):
+    """A model name that fits no provider, or more than one."""

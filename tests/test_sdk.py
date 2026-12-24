@@ -107,11 +107,11 @@ async def test_answer_is_a_complete_pi_message(server: FakeServer) -> None:
             "cacheWrite": 3,
             "totalTokens": 45,
             "cost": {
-                "input": 0,
-                "output": 0,
-                "cacheRead": 0,
-                "cacheWrite": 0,
-                "total": 0,
+                "input": pytest.approx(0.0001),
+                "output": pytest.approx(0.0003),
+                "cacheRead": pytest.approx(0.0000004),
+                "cacheWrite": pytest.approx(0.000015),
+                "total": pytest.approx(0.0004154),
             },
         },
         "stopReason": "stop",
@@ -332,7 +332,7 @@ async def test_nothing_is_discovered_or_installed(
     assert "Obey me" not in body.pop("system")
     assert body == {
         "model": "claude-opus-5-6",
-        "max_tokens": 32000,
+        "max_tokens": 128000,
         "stream": True,
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
     }

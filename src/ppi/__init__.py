@@ -1,15 +1,18 @@
 """A small terminal coding agent, extended through Python extensions and packages."""
 
+from ppi._models import Model, ModelCost, load_settings
 from ppi._session import AgentSession, create_agent_session
 from ppi._types import (
     AgentEvent,
     APIKeyError,
     AssistantMessage,
     Message,
+    ModelNotFoundError,
     PpiError,
     SessionBusyError,
     SessionClosedError,
     SessionFileError,
+    SettingsError,
     SystemMessage,
     TextContent,
     ThinkingContent,
@@ -23,14 +26,19 @@ __all__ = [
     "AgentSession",
     "AssistantMessage",
     "Message",
+    "Model",
+    "ModelCost",
+    "ModelNotFoundError",
     "PpiError",
     "SessionBusyError",
     "SessionClosedError",
     "SessionFileError",
+    "SettingsError",
     "SystemMessage",
     "TextContent",
     "ThinkingContent",
     "Usage",
     "UserMessage",
     "create_agent_session",
+    "load_settings",
 ]

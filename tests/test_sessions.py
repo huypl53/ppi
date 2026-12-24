@@ -73,13 +73,8 @@ async def test_conversation_has_the_same_entries_as_in_pi(server: FakeServer) ->
         volatile = dict.fromkeys(("id", "parentId", "timestamp"))
         assert mine | volatile == theirs | volatile
     for mine, theirs in zip(ours[4:], pis[4:], strict=True):
-        volatile = {"timestamp": 0, "usage": {}}
+        volatile = {"timestamp": 0}
         assert mine["message"] | volatile == theirs["message"] | volatile
-    assert ours[5]["message"]["usage"] == {
-        **{"input": 25, "output": 15, "cacheRead": 2, "cacheWrite": 3},
-        "totalTokens": 45,
-        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
-    }
 
 
 async def test_entries_form_one_chain_with_pis_identifiers(server: FakeServer) -> None:
