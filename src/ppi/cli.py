@@ -538,6 +538,10 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
             if message["stopReason"] == "error":
                 # It cannot be taken back, and that of a retry would seem to continue it.
                 _report("The text above is incomplete, because the request failed.")
+    elif event["type"] == "compaction_start":
+        _report("The conversation is long. Summarizing its older part.")
+    elif event["type"] == "compaction_end" and "errorMessage" in event:
+        _report(event["errorMessage"])
     elif event["type"] == "auto_retry_start":
         _report(
             f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "

@@ -6,7 +6,14 @@ import os
 import re
 import threading
 import time
-from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
+from collections.abc import (
+    AsyncGenerator,
+    Callable,
+    Coroutine,
+    Generator,
+    Mapping,
+    Sequence,
+)
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint
@@ -15,9 +22,10 @@ from typing import Any, Literal, Self, cast, get_args
 
 import httpx
 
-from ppi import _anthropic, _changes, _openai, _responses, _tools
+from ppi import _anthropic, _changes, _compaction, _openai, _responses, _tools
 from ppi._context import (
     Restored,
+    conversation,
     for_provider,
     request_system_message,
     restore,
@@ -29,10 +37,11 @@ from ppi._contract import (
     RegisteredTool,
     ToolContext,
     ToolError,
+    contained,
     to_result,
 )
 from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
-from ppi._http import api_key
+from ppi._http import ReplyEnd, api_key
 from ppi._models import (
     Model,
     Models,
@@ -51,11 +60,17 @@ from ppi._types import (
     AutoRetryEnd,
     BeforeAgentStartEvent,
     BeforeProviderRequestEvent,
+    CompactionError,
+    CompactionReason,
+    CompactionResult,
     ContextEvent,
     CustomMessage,
     ExtensionError,
     InputEvent,
+    Message,
     MessageEnd,
+    MessageStart,
+    MessageUpdate,
     ModelNotFoundError,
     PpiError,
     QueuedMessages,
@@ -81,6 +96,10 @@ PROVIDERS = {
 }
 
 type Listener = Callable[[AgentEvent], None]
+type Request = Callable[
+    [list[Message]], AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]
+]
+"""Sends a conversation to the model, and streams the answer."""
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
 
 MAX_RETRIES = 3
@@ -295,7 +314,15 @@ class AgentSession:
         """What extensions send instead of the system prompt, until the agent settles."""
         self._listeners = [options.on_event] if options.on_event else []
         self._run: asyncio.Task[None] | None = None
+        self._run_messages: list[AgentMessage] = []
+        """What the present run has added, also if it has been summarized since."""
         self._is_starting = True
+        self._start_over = asyncio.Event()
+        """Set once the extensions have started, or never will."""
+        self._compactions: set[asyncio.Task[None]] = set()
+        """What extensions asked for."""
+        self._has_recovered = False
+        """Whether the conversation was compacted because the last request did not fit."""
         self._retries = 0
         """How often the last request was sent again."""
         self._is_active = False
@@ -443,7 +470,45 @@ class AgentSession:
                 )
             self._enqueue(_Queued(_user_message(text), streaming_behavior))
             return
-        run = self._begin(_Queued(_user_message(text)))
+        first = _Queued(_user_message(text))
+        await self._finish(self._begin(lambda: self._work(first)))
+
+    async def compact(self, custom_instructions: str | None = None) -> CompactionResult:
+        """Replace the older part of the conversation with a summary by the model.
+
+        About 20,000 tokens at the end are kept word for word, and the file keeps
+        everything. `custom_instructions` tell the model what matters in the summary.
+        Long conversations are compacted without this too, before they fill the context.
+
+        As in pi, this first stops a running prompt like `abort()`. Subscribers get
+        "compaction_start" and "compaction_end". If there is nothing to summarize, the
+        summary fails, or it is cancelled, by `abort()` or an extension, this raises
+        CompactionError, and the conversation stays as it is. Cancelling the task that
+        awaits this stops it too.
+
+        Messages that are queued during the compaction are sent after it, and then this
+        returns once the agent has settled. Those from before wait for the next prompt.
+
+        Do not await this in a tool or a handler, which have `ctx.compact()`.
+        """
+        while True:
+            if self._closed:
+                raise SessionClosedError(
+                    "This session is closed. Open it again to compact it."
+                )
+            if not self._is_running:
+                break
+            await self.abort()
+        done: list[CompactionResult] = []
+        await self._finish(
+            self._begin(lambda: self._compact_alone(custom_instructions, done))
+        )
+        if not done:
+            raise CompactionError("The compaction was cancelled.")
+        return done[0]
+
+    async def _finish(self, run: asyncio.Task[None]) -> None:
+        """Wait for the run. Cancelling this stops it, and waits for its end."""
         signal = self._signal
         cancelled = None
         while not run.done():
@@ -458,7 +523,7 @@ class AgentSession:
         failure = None if run.cancelled() else run.exception()
         if cancelled:
             raise cancelled from failure
-        if failure:
+        if failure and not (self._closed and isinstance(failure, CompactionError)):
             raise failure
         if self._closed and signal.cancelled:
             raise SessionClosedError("The session was closed during the prompt.")
@@ -585,12 +650,16 @@ class AgentSession:
             raise failure
 
     async def _shut_down(self) -> None:
+        self._start_over.set()
         self._stop()
         while self._run and not self._run.done():
             # The end of the event loop cancels this as well. The time of the run is
             # limited, and extensions must not hear of the end before it is over.
             with suppress(asyncio.CancelledError):
                 await asyncio.wait([self._run])
+        if self._compactions:
+            # They tell the extensions that asked for them that it is over.
+            await asyncio.wait(self._compactions)
         self._signal = CancelSignal()
         supervisor = self._supervisor = _Supervisor(
             self._signal, lambda: self._hurry, GRACE_SECONDS
@@ -618,21 +687,27 @@ class AgentSession:
                 f"{', '.join(available)}."
             )
         self._is_starting = False
-        if self._steering:
+        self._start_over.set()
+        if self._compactions:
+            # Otherwise they would stop the first prompt.
+            await asyncio.wait(self._compactions)
+        if self._steering and not self._is_running:
             self._begin_alone(self._steering.pop(0))
 
     @property
     def _is_running(self) -> bool:
         return bool(self._run and not self._run.done())
 
-    def _begin(self, first: _Queued) -> asyncio.Task[None]:
+    def _begin(
+        self, work: Callable[[], Coroutine[Any, Any, None]]
+    ) -> asyncio.Task[None]:
         self._key = _key(self._model)
         self._signal = CancelSignal()
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         # Its own task, so that the run can record how it ended before the caller goes on.
-        self._run = asyncio.create_task(self._work(first))
-        return self._run
+        run = self._run = asyncio.create_task(work())
+        return run
 
     def _begin_alone(self, first: _Queued) -> None:
         """Start a run that nobody waits for, so the extension answers for its errors."""
@@ -645,7 +720,7 @@ class AgentSession:
                 self._extensions.report(first.extension or "", action, error)
 
         try:
-            run = self._begin(first)
+            run = self._begin(lambda: self._work(first))
         except PpiError as error:
             report(error)
         else:
@@ -704,8 +779,25 @@ class AgentSession:
             else:
                 loop.call_soon_threadsafe(stop)
 
+        def compact(
+            custom_instructions: str | None = None,
+            *,
+            on_complete: Callable[[CompactionResult], object] | None = None,
+            on_error: Callable[[PpiError], object] | None = None,
+        ) -> None:
+            def start() -> None:
+                work = self._compact_later(custom_instructions, on_complete, on_error)
+                task = loop.create_task(work)
+                self._compactions.add(task)
+                task.add_done_callback(self._compactions.discard)
+
+            if threading.get_ident() == thread:
+                start()
+            else:
+                loop.call_soon_threadsafe(start)
+
         session = ReadonlySession(self._file)
-        return ExtensionContext(self._cwd, self._model, session, signal, abort)
+        return ExtensionContext(self._cwd, self._model, session, signal, abort, compact)
 
     async def _notify(self, event: Notice) -> None:
         if self._extensions.handles(event["type"]):
@@ -893,6 +985,7 @@ class AgentSession:
         else:
             entry_id = self._file.append("message", save=save, message=message)
         self._messages.append(message)
+        self._run_messages.append(message)
         if message["role"] == "assistant" or message["role"] == "toolResult":
             # As in pi, what a tool spent on model calls counts too.
             if usage := message.get("usage"):
@@ -941,12 +1034,107 @@ class AgentSession:
             self._put_back()
         self._supervisor.check()
 
+    async def _compact_later(
+        self,
+        custom_instructions: str | None,
+        on_complete: Callable[[CompactionResult], object] | None,
+        on_error: Callable[[PpiError], object] | None,
+    ) -> None:
+        """For an extension, which does not wait for it."""
+        await self._start_over.wait()
+        try:
+            with contained():
+                try:
+                    result = await self.compact(custom_instructions)
+                except PpiError as error:
+                    if on_error:
+                        on_error(error)
+                else:
+                    if on_complete:
+                        on_complete(result)
+        except Exception as error:  # noqa: BLE001
+            # For a file, that is the name of the extension.
+            code = getattr(on_complete or on_error, "__code__", None)
+            name = code.co_filename if code else "unknown"
+            self._extensions.report(name, "compact", error)
+
+    async def _compact_alone(
+        self, custom_instructions: str | None, done: list[CompactionResult]
+    ) -> None:
+        """The run of `compact()`, with what was sent while it lasted."""
+        earlier = [*self._steering, *self._follow_up]
+        failure = CompactionError(
+            "There is nothing to compact: the conversation, or what was added to it since "
+            "the last time, is so short that all of it would be kept."
+        )
+        try:
+            result = await _compaction.compact(
+                self, self._request(), "manual", instructions=custom_instructions
+            )
+            if result:
+                done.append(result)
+        except CompactionError as error:
+            failure = error
+        while not self._signal.cancelled and (
+            new := [
+                queued
+                for queued in (*self._steering, *self._follow_up)
+                if all(queued is not one for one in earlier)
+            ]
+        ):
+            queue = self._steering if new[0] in self._steering else self._follow_up
+            queue.remove(new[0])
+            self._taken.append(new[0])
+            self._emit_queue()
+            await self._work(new[0])
+        if not done:
+            raise failure
+
+    async def _compact(
+        self, reason: CompactionReason, failed: str | None = None
+    ) -> bool:
+        """Returns whether the conversation is shorter now. If not, the run goes on."""
+        if self._signal.cancelled:
+            return False
+        try:
+            return bool(
+                await _compaction.compact(self, self._request(), reason, failed=failed)
+            )
+        except CompactionError:
+            # Subscribers have heard of it.
+            return False
+
+    async def _compact_if_full(self) -> None:
+        if _compaction.is_full(self._messages, self._model):
+            await self._compact("threshold")
+
+    def _request(self) -> Request:
+        """For the present model, also if it is changed before the request is sent."""
+        client, model, key = self._client, self._model, self._key
+        level = self._level
+
+        async def prepare(payload: dict[str, Any]) -> dict[str, Any]:
+            return payload
+
+        return lambda messages: PROVIDERS[model.api].stream(
+            client, key, model, level, messages, prepare
+        )
+
+    def _omit(self, entry_id: str) -> None:
+        """Take a failed answer out of the conversation. It stays in the file."""
+        self._file.append("context_edit", targetId=entry_id, replacement=None)
+        self._messages = conversation(self._file.branch)
+
+    def _retry_delays(self) -> list[float]:
+        return [RETRY_SECONDS * 2**number for number in range(MAX_RETRIES)]
+
     async def _answer(self, first: UserMessage | CustomMessage) -> bool:
         """Work until the agent settles. Returns whether it was aborted."""
         self._is_active = True
         self._retries = 0
         outcome = "done"
         try:
+            await self._compact_if_full()
             waiting = list(self._next_prompt)
             added = await self._before_start(first)
             self._add_waiting()
@@ -1006,7 +1194,8 @@ class AgentSession:
         self, messages: list[UserMessage | CustomMessage]
     ) -> Literal["done", "aborted", "retry"]:
         """Work until there is nothing left to do, or the provider fails."""
-        signal, start = self._signal, len(self._messages)
+        signal = self._signal
+        self._run_messages = []
         run = asyncio.current_task()
         assert run
         await self._tell({"type": "agent_start"})
@@ -1017,6 +1206,8 @@ class AgentSession:
             )
             if messages or not signal.cancelled:
                 await self._declare_tools()
+            if messages:
+                self._has_recovered = False
             for message in messages:
                 await self._tell({"type": "message_start", "message": message})
                 await self._record(message)
@@ -1037,12 +1228,12 @@ class AgentSession:
             stream = provider.stream(
                 self._client, key, model, level, context, self._prepare
             )
-            entry_id, transient = "", False
+            entry_id, transient, overflow = "", False, False
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
                         # From the provider, whatever extensions make of the message.
-                        transient = event["transient"]
+                        transient, overflow = event["transient"], event["overflow"]
                         _, entry_id = await self._record(
                             with_unique_ids(event["message"], self._messages)
                         )
@@ -1070,23 +1261,37 @@ class AgentSession:
                 },
             )
             if can_retry and not signal.cancelled:
-                return await self._retry(answer, entry_id, start)
+                return await self._retry(answer, entry_id)
             self._add_waiting()
             if failed:
                 break
+            self._has_recovered = False
+            if results or self._steering or self._follow_up:
+                await self._compact_if_full()
             later = [] if results else [self._follow_up]
             messages = await self._next_queued(self._steering, *later)
             if not messages and not results:
                 break
-        await self._end_agent(start)
+        await self._end_agent()
         if self._retries:
             self._end_retries(answer)
+        if overflow and not (signal.cancelled or self._has_recovered):
+            # Once for each request, because a second time would not help either.
+            self._has_recovered = True
+            if await self._compact("overflow", entry_id):
+                return "retry"
+            if signal.cancelled:
+                # As when the wait for a retry is interrupted, an aborted answer follows.
+                self._omit(entry_id)
+                return "retry"
+        elif not failed:
+            await self._compact_if_full()
         aborted = signal.cancelled or answer["stopReason"] == "aborted"
         return "aborted" if aborted else "done"
 
-    async def _end_agent(self, start: int, *, can_retry: bool = False) -> bool:
+    async def _end_agent(self, *, can_retry: bool = False) -> bool:
         """Returns whether another run follows. As in pi, extensions are not told."""
-        messages = self._messages[start:]
+        messages = list(self._run_messages)
         await self._notify({"type": "agent_end", "messages": messages})
         # A handler may have ended it all.
         will_retry = can_retry and not self._signal.cancelled
@@ -1095,7 +1300,7 @@ class AgentSession:
         return will_retry
 
     async def _retry(
-        self, failed: AssistantMessage, entry_id: str, start: int
+        self, failed: AssistantMessage, entry_id: str
     ) -> Literal["aborted", "retry"]:
         """Take the failed answer out of the conversation, and wait.
 
@@ -1105,16 +1310,15 @@ class AgentSession:
         # As in pi, what comes later waits for the end of the next turn.
         waiting = len(self._after_turn)
         # As in pi, each attempt is a run of its own.
-        if not await self._end_agent(start, can_retry=True):
+        if not await self._end_agent(can_retry=True):
             if self._retries:
                 self._end_retries(failed)
             return "aborted"
-        self._file.append("context_edit", targetId=entry_id, replacement=None)
-        self._messages.pop()
+        self._omit(entry_id)
         # Not before, because it would come between the answer and its edit.
         self._add_waiting(waiting)
         self._retries += 1
-        seconds = RETRY_SECONDS * 2 ** (self._retries - 1)
+        seconds = self._retry_delays()[self._retries - 1]
         self._emit(
             {
                 "type": "auto_retry_start",

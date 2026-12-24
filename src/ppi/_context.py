@@ -58,7 +58,7 @@ def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
         if usage
     ]
     return Restored(
-        messages=_valid(_messages(branch)),
+        messages=conversation(branch),
         usage=total_usage(spent),
         model=model,
         thinking_level=level,
@@ -142,8 +142,15 @@ def for_provider(message: AgentMessage) -> Message:
     return message
 
 
-def _messages(branch: list[Entry]) -> list[AgentMessage]:
-    """The messages of the entries that are still part of the context."""
+def conversation(branch: list[Entry]) -> list[AgentMessage]:
+    return _valid([message for _, found in projected(branch) for message in found])
+
+
+def projected(branch: list[Entry]) -> list[tuple[Entry, list[AgentMessage]]]:
+    """The entries that are still part of the context, with the messages of each.
+
+    The latest compaction comes first, followed by the entries that it kept.
+    """
     selected, kept = branch, list[Entry]()
     places = [i for i, e in enumerate(branch) if e.get("type") == "compaction"]
     if places:
@@ -162,8 +169,10 @@ def _messages(branch: list[Entry]) -> list[AgentMessage]:
         if entry.get("type") == "context_edit" and "replacement" in entry:
             edits[str(entry.get("targetId"))] = entry["replacement"]
 
-    messages: list[AgentMessage] = []
+    result: list[tuple[Entry, list[AgentMessage]]] = []
     for index, entry in enumerate(selected):
+        messages: list[AgentMessage] = []
+        result.append((entry, messages))
         edit = edits.get(entry["id"], {})
         if edit is None:
             continue
@@ -177,8 +186,16 @@ def _messages(branch: list[Entry]) -> list[AgentMessage]:
                 # It counts what has been summarized since, and would leave the next
                 # answer hardly any room.
                 message["usage"]["totalTokens"] = 0
+                if message["api"] == "anthropic-messages":
+                    # It is signed for the messages that came before it, and the summary
+                    # is there now, so Anthropic would refuse it. OpenAI needs it back.
+                    message["content"] = [
+                        block
+                        for block in message["content"]
+                        if block["type"] != "thinking"
+                    ]
             messages.append(message)
-    return messages
+    return result
 
 
 def _raw_messages(entry: Entry) -> list[Entry]:

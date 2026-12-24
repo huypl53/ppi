@@ -50,7 +50,9 @@ Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file
 
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
-If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds, as in pi. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request, an empty account and a full context are not tried again. A `retry-after` header is not read.
+If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds, as in pi. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
+
+A long conversation is compacted, as in pi: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
 
 Ctrl-C stops the agent, also while it waits to try again. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
@@ -137,6 +139,7 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
 - `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`.
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
+- `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
 
 When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.

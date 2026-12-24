@@ -1,0 +1,497 @@
+"""Replaces the older part of a long conversation with a summary, by pi's rules.
+
+The file keeps all entries. A new one holds the summary and says where the part begins
+that the model still gets word for word.
+"""
+
+import asyncio
+import json
+import time
+from collections.abc import Mapping
+from contextlib import aclosing
+from typing import TYPE_CHECKING, Any
+
+from ppi._context import conversation, current_system_message, projected
+from ppi._extensions import CompactionDecision
+from ppi._models import Model, estimated_tokens, input_tokens, total_usage
+from ppi._session_file import Entry
+from ppi._types import (
+    AgentMessage,
+    CompactionEnd,
+    CompactionError,
+    CompactionPreparation,
+    CompactionReason,
+    CompactionResult,
+    CompactionSettings,
+    Message,
+    SessionBeforeCompactEvent,
+    ToolCall,
+    Usage,
+)
+
+if TYPE_CHECKING:
+    from ppi._session import AgentSession, Request
+
+RESERVE_TOKENS = 16_384
+KEEP_RECENT_TOKENS = 20_000
+
+MAX_RESULT_LENGTH = 2000
+"""How many characters of a tool's result the summary is made from."""
+
+SYSTEM_PROMPT = """\
+You are a context summarization assistant. Your task is to read a conversation between a \
+user and an AI assistant, then produce a structured summary following the exact format \
+specified.
+
+Do NOT continue the conversation. Do NOT respond to any questions in the conversation. \
+ONLY output the structured summary."""
+
+FIRST_PROMPT = """\
+The messages above are a conversation to summarize. Create a structured context \
+checkpoint summary that another LLM will use to continue the work.
+
+Use this EXACT format:
+
+## Goal
+[What is the user trying to accomplish? Can be multiple items if the session covers \
+different tasks.]
+
+## Constraints & Preferences
+- [Any constraints, preferences, or requirements mentioned by user]
+- [Or "(none)" if none were mentioned]
+
+## Progress
+### Done
+- [x] [Completed tasks/changes]
+
+### In Progress
+- [ ] [Current work]
+
+### Blocked
+- [Issues preventing progress, if any]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale]
+
+## Next Steps
+1. [Ordered list of what should happen next]
+
+## Critical Context
+- [Any data, examples, or references needed to continue]
+- [Or "(none)" if not applicable]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."""
+
+UPDATE_PROMPT = """\
+The messages above are NEW conversation messages to incorporate into the existing \
+summary provided in <previous-summary> tags.
+
+Update the existing structured summary with new information. RULES:
+- PRESERVE all existing information from the previous summary
+- ADD new progress, decisions, and context from the new messages
+- UPDATE the Progress section: move items from "In Progress" to "Done" when completed
+- UPDATE "Next Steps" based on what was accomplished
+- PRESERVE exact file paths, function names, and error messages
+- If something is no longer relevant, you may remove it
+
+Use this EXACT format:
+
+## Goal
+[Preserve existing goals, add new ones if the task expanded]
+
+## Constraints & Preferences
+- [Preserve existing, add new ones discovered]
+
+## Progress
+### Done
+- [x] [Include previously done items AND newly completed items]
+
+### In Progress
+- [ ] [Current work - update based on progress]
+
+### Blocked
+- [Current blockers - remove if resolved]
+
+## Key Decisions
+- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+
+## Next Steps
+1. [Update based on current state]
+
+## Critical Context
+- [Preserve important context, add new if needed]
+
+Keep each section concise. Preserve exact file paths, function names, and error messages."""
+
+TURN_PROMPT = """\
+The messages above are earlier context from an ongoing conversation. Later messages are \
+stored separately and do not need to be reconstructed.
+
+Create a concise checkpoint of the user's request and the progress shown above. This \
+checkpoint will be placed before the later messages so the conversation can continue \
+with the necessary context.
+
+## Original Request
+[What did the user ask for?]
+
+## Progress So Far
+- [Key decisions and work completed in these messages]
+
+## Context Needed to Continue
+- [Information from these messages needed to understand the later work]
+
+Only summarize information explicitly present above. Do not infer or recreate later \
+messages."""
+
+
+class _Cancelled(CompactionError):
+    def __init__(self) -> None:
+        super().__init__("The compaction was cancelled. The conversation is unchanged.")
+
+
+def is_full(messages: list[AgentMessage], model: Model) -> bool:
+    """Whether the next answer may not fit, if the size of the context is known."""
+    if model.context_window is None:
+        return False
+    reserve = _settings(model)["reserveTokens"]
+    return input_tokens(messages) > model.context_window - reserve
+
+
+async def compact(
+    session: "AgentSession",
+    request: "Request",
+    reason: CompactionReason,
+    *,
+    instructions: str | None = None,
+    failed: str | None = None,
+) -> CompactionResult | None:
+    """Summarize the older part of the conversation. Works inside of a run.
+
+    `failed` is the entry of an answer that is taken out of the conversation too. Returns
+    None if there is nothing to summarize. Until the summary is saved, nothing changes.
+    """
+    branch = [entry for entry in session._file.branch if entry["id"] != failed]
+    preparation = prepare(branch, session._messages, session._model, reason)
+    if not preparation:
+        return None
+    will_retry = reason == "overflow"
+    session._emit({"type": "compaction_start", "reason": reason})
+    try:
+        event: SessionBeforeCompactEvent = {
+            "type": "session_before_compact",
+            "preparation": preparation,
+            "branchEntries": branch,
+            "reason": reason,
+            "willRetry": will_retry,
+        }
+        if instructions:
+            event["customInstructions"] = instructions
+        decision = CompactionDecision()
+        if session._extensions.handles("session_before_compact"):
+            await session._supervisor.finish(
+                session._extensions.before_compact(event, session._context(), decision)
+            )
+            session._supervisor.check()
+        if decision.cancel or session._signal.cancelled:
+            raise _Cancelled
+        result = decision.result or await _summarize(
+            session, request, preparation, instructions
+        )
+        if failed:
+            session._omit(failed)
+        _save(session, result, is_from_extension=decision.result is not None)
+    except Exception as error:
+        end: CompactionEnd = {
+            "type": "compaction_end",
+            "reason": reason,
+            "aborted": isinstance(error, _Cancelled),
+            "willRetry": False,
+        }
+        if not end["aborted"]:
+            end["errorMessage"] = str(error)
+        session._emit(end)
+        raise
+    result = result.copy()
+    result["estimatedTokensAfter"] = input_tokens(session._messages)
+    await session._notify(
+        {
+            "type": "session_compact",
+            "compactionEntry": session._file.branch[-1],
+            "fromExtension": decision.result is not None,
+            "reason": reason,
+            "willRetry": will_retry,
+        }
+    )
+    session._emit(
+        {
+            "type": "compaction_end",
+            "reason": reason,
+            "result": result,
+            "aborted": False,
+            "willRetry": will_retry,
+        }
+    )
+    session._supervisor.check()
+    return result
+
+
+def prepare(
+    branch: list[Entry],
+    messages: list[AgentMessage],
+    model: Model,
+    reason: CompactionReason,
+) -> CompactionPreparation | None:
+    """Choose what to summarize. `messages` is the conversation that the branch holds."""
+    if branch and branch[-1]["type"] == "compaction":
+        return None
+    entries: list[tuple[Entry, list[AgentMessage]]] = [
+        (entry, [message for message in found if message["role"] != "system"])
+        for entry, found in projected(branch)
+    ]
+    previous: Mapping[str, object] = {}
+    if entries and entries[0][0].get("type") == "compaction":
+        previous = entries.pop(0)[0]
+    sizes = [sum(map(estimated_tokens, found)) for _, found in entries]
+    settings = _settings(model)
+    if reason == "overflow":
+        # Unlike in pi, whose user can set how much is kept. The model may be a small one,
+        # and then the usual amount would be the whole conversation.
+        keep = min(settings["keepRecentTokens"], sum(sizes) // 2)
+        settings["keepRecentTokens"] = keep
+
+    # Never a tool's result, because the answer with its call has to come before it.
+    cuts = [
+        index
+        for index, (_, found) in enumerate(entries)
+        if any(message["role"] != "toolResult" for message in found)
+    ]
+    if not cuts:
+        return None
+    cut, kept = cuts[0], 0
+    for index in reversed(range(len(entries))):
+        kept += sizes[index]
+        if sizes[index] and kept >= settings["keepRecentTokens"]:
+            # After an overflow it must get shorter, also if this is one huge message.
+            first = index + (reason == "overflow")
+            cut = next((place for place in cuts if place >= first), cuts[-1])
+            break
+    while cut and not entries[cut - 1][1]:
+        cut -= 1
+
+    # A turn of the user that is cut in two gets a summary of its own.
+    start = cut
+    while start and not _starts_turn(entries[start][1]):
+        start -= 1
+    if not _starts_turn(entries[start][1]):
+        start = cut
+    history = [message for _, found in entries[:start] for message in found]
+    prefix = [message for _, found in entries[start:cut] for message in found]
+    if not (history or prefix):
+        return None
+
+    files: dict[str, set[str]] = {"read": set(), "write": set(), "edit": set()}
+    details = previous.get("details")
+    if isinstance(details, dict) and not previous.get("fromHook"):
+        files["read"] |= _strings(details.get("readFiles"))
+        files["edit"] |= _strings(details.get("modifiedFiles"))
+    for message in (*history, *prefix):
+        for call in _calls(message):
+            path = call["arguments"].get("path")
+            if call["name"] in files and path and isinstance(path, str):
+                files[call["name"]].add(path)
+    preparation: CompactionPreparation = {
+        "firstKeptEntryId": str(entries[cut][0]["id"]),
+        "messagesToSummarize": history,
+        "turnPrefixMessages": prefix,
+        "isSplitTurn": start != cut,
+        "tokensBefore": input_tokens(messages),
+        "fileOps": {
+            "read": sorted(files["read"]),
+            "written": sorted(files["write"]),
+            "edited": sorted(files["edit"]),
+        },
+        "settings": settings,
+    }
+    summary = previous.get("summary")
+    if summary and isinstance(summary, str):
+        preparation["previousSummary"] = summary
+    return preparation
+
+
+def _settings(model: Model) -> CompactionSettings:
+    """Pi's numbers, but less for a small model.
+
+    They are settings in pi. With its defaults a model with a context of 32,000 tokens
+    would be summarized again before every answer, and one with 16,000 never.
+    """
+    reserve, keep = RESERVE_TOKENS, KEEP_RECENT_TOKENS
+    if window := model.context_window:
+        reserve = min(reserve, window // 2)
+        keep = min(keep, (window - reserve) // 2)
+    return {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}
+
+
+def _starts_turn(messages: list[AgentMessage]) -> bool:
+    return any(message["role"] in ("user", "custom") for message in messages)
+
+
+def _calls(message: AgentMessage) -> list[ToolCall]:
+    if message["role"] != "assistant":
+        return []
+    return [block for block in message["content"] if block["type"] == "toolCall"]
+
+
+def _strings(value: object) -> set[str]:
+    items = value if isinstance(value, list) else []
+    return {item for item in items if isinstance(item, str)}
+
+
+async def _summarize(
+    session: "AgentSession",
+    request: "Request",
+    preparation: CompactionPreparation,
+    instructions: str | None,
+) -> CompactionResult:
+    focus = f"\n\nAdditional focus: {instructions}" if instructions else ""
+    spent: list[Usage] = []
+    previous = preparation.get("previousSummary")
+    summary = previous or "No prior history."
+    if history := preparation["messagesToSummarize"]:
+        text = f"<conversation>\n{_serialized(history)}\n</conversation>\n\n"
+        if previous:
+            text += f"<previous-summary>\n{previous}\n</previous-summary>\n\n"
+        text += (UPDATE_PROMPT if previous else FIRST_PROMPT) + focus
+        summary = await _complete(session, request, text, spent)
+    if prefix := preparation["turnPrefixMessages"]:
+        text = f"# Conversation\n{_serialized(prefix)}\n\n# Instructions\n{TURN_PROMPT}"
+        turn = await _complete(session, request, text + focus, spent)
+        summary += f"\n\n---\n\n**Turn Context (split turn):**\n\n{turn}"
+    files = preparation["fileOps"]
+    modified = sorted({*files["written"], *files["edited"]})
+    read = [path for path in files["read"] if path not in modified]
+    for name, paths in (("read-files", read), ("modified-files", modified)):
+        if paths:
+            summary += f"\n\n<{name}>\n{'\n'.join(paths)}\n</{name}>"
+    return {
+        "summary": summary,
+        "firstKeptEntryId": preparation["firstKeptEntryId"],
+        "tokensBefore": preparation["tokensBefore"],
+        "usage": total_usage(spent),
+        "details": {"readFiles": read, "modifiedFiles": modified},
+    }
+
+
+def _serialized(messages: list[AgentMessage]) -> str:
+    """The conversation as text, so that the model does not go on with it."""
+    parts: list[str] = []
+    for message in messages:
+        if message["role"] == "system":
+            continue
+        texts = [
+            block["text"] for block in message["content"] if block["type"] == "text"
+        ]
+        if message["role"] == "assistant":
+            if texts:
+                parts.append(f"[Assistant]: {'\n'.join(texts)}")
+            calls = [
+                f"{call['name']}({_arguments(call['arguments'])})"
+                for call in _calls(message)
+            ]
+            if calls:
+                parts.append(f"[Assistant tool calls]: {'; '.join(calls)}")
+        elif text := "".join(texts):
+            if message["role"] == "toolResult":
+                more = len(text) - MAX_RESULT_LENGTH
+                if more > 0:
+                    text = (
+                        f"{text[:MAX_RESULT_LENGTH]}\n\n"
+                        f"[... {more} more characters truncated]"
+                    )
+                parts.append(f"[Tool result]: {text}")
+            else:
+                parts.append(f"[User]: {text}")
+    return "\n\n".join(parts)
+
+
+def _arguments(arguments: Mapping[str, object]) -> str:
+    return ", ".join(
+        f"{name}={json.dumps(value, ensure_ascii=False, separators=(',', ':'))}"
+        for name, value in arguments.items()
+    )
+
+
+async def _complete(
+    session: "AgentSession", request: "Request", text: str, spent: list[Usage]
+) -> str:
+    """What the model answers. A brief failure is retried, as for any request."""
+    signal, now = session._signal, time.time_ns() // 1_000_000
+    messages: list[Message] = [
+        {
+            "role": "system",
+            "content": "",
+            "sections": {"": SYSTEM_PROMPT},
+            "timestamp": now,
+        },
+        {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now},
+    ]
+    delays = session._retry_delays()
+    while True:
+        if signal.cancelled:
+            raise _Cancelled
+        answer, transient = None, False
+        async with aclosing(request(messages)) as events:
+            async for event in events:
+                if event["type"] == "message_end":
+                    answer, transient = event["message"], event["transient"]
+        assert answer
+        assert answer["role"] == "assistant"
+        spent.append(answer["usage"])
+        if answer["stopReason"] == "aborted":
+            # The end of the event loop cancels us too.
+            signal._set()
+            raise _Cancelled
+        if not (transient and delays):
+            break
+        try:
+            await asyncio.sleep(delays.pop(0))
+        except asyncio.CancelledError:
+            signal._set()
+            raise _Cancelled from None
+    if answer["stopReason"] == "error":
+        raise CompactionError(
+            f"The conversation could not be summarized. {answer.get('errorMessage')}"
+        )
+    summary = "\n".join(
+        block["text"] for block in answer["content"] if block["type"] == "text"
+    )
+    if answer["stopReason"] == "length":
+        problem = "the summary was cut off at the output limit of the model"
+    elif _calls(answer):
+        problem = "the model called a tool instead"
+    elif not summary.strip():
+        problem = "the model answered with an empty summary"
+    else:
+        return summary
+    raise CompactionError(
+        f"The conversation could not be summarized: {problem}. Try again, or choose "
+        "another model."
+    )
+
+
+def _save(
+    session: "AgentSession", result: CompactionResult, *, is_from_extension: bool
+) -> None:
+    fields: dict[str, Any] = {
+        name: value for name, value in result.items() if name != "estimatedTokensAfter"
+    }
+    fields["fromHook"] = is_from_extension
+    if any(message["role"] == "system" for message in session._messages):
+        # What follows builds on it, because the earlier ones are left out.
+        fields["systemMessage"] = {
+            **current_system_message(session._messages),
+            "timestamp": time.time_ns() // 1_000_000,
+        }
+    session._file.append("compaction", **fields)
+    session._messages = conversation(session._file.branch)
+    if usage := result.get("usage"):
+        session._usage = total_usage([session._usage, usage])
