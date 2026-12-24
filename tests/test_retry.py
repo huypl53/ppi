@@ -507,7 +507,8 @@ async def test_model_can_be_changed_during_the_wait(
         await session.prompt("Hi")
         assert session.last_assistant_text == "Fine"
         assert outline(entries(session)) == [
-            *("error", "context_edit", "model_change", "stop")
+            *("error", "context_edit", "model_change"),
+            *("thinking_level_change", "stop"),
         ]
     assert server.requests[1].path == "/v1/chat/completions"
 

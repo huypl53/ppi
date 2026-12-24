@@ -36,6 +36,7 @@ from ppi._models import (
     Model,
     Models,
     for_model,
+    is_known,
     total_usage,
     usable_level,
     with_unique_ids,
@@ -256,7 +257,13 @@ class AgentSession:
                 modelId=model.id,
             )
         level = options.thinking_level
-        if not level and restored.thinking_level in get_args(ThinkingLevel):
+        # For an unknown model, "off" means that the server decided, and not the user.
+        is_choice = restored.thinking_level != "off" or is_known(restored.model or "")
+        if (
+            not level
+            and is_choice
+            and restored.thinking_level in get_args(ThinkingLevel)
+        ):
             level = cast(ThinkingLevel, restored.thinking_level)
             is_same = restored.model == f"{model.provider}/{model.id}"
             self._is_level_chosen = is_same
@@ -643,6 +650,11 @@ class AgentSession:
 
     def _fail(self, error: Exception) -> None:
         """End the run with an error that something else than the run came upon."""
+        if self._is_starting:
+            # Raised here, it would look like a failure of the extension.
+            self._supervisor.failures.append(error)
+            self._signal._set()
+            return
         if not self._is_running or asyncio.current_task() is self._run:
             raise error
         self._supervisor.failures.append(error)
@@ -1400,7 +1412,7 @@ class AgentSession:
                 "Re-issue the tool call with complete arguments."
             )
         if not (tool := self._tools.get(name)):
-            available = ", ".join(self._tools)
+            available = ", ".join(self._tools) or "(none)"
             raise ToolError(f"Tool {name} not found. Available tools: {available}")
         if "argumentsError" in call:
             raise ToolError(

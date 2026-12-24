@@ -154,6 +154,7 @@ def _events(
     prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
+    is_disabled = level == "off" and model.is_known
     request: dict[str, object] = {
         "model": model.id,
         "max_tokens": output_limit(
@@ -166,7 +167,7 @@ def _events(
             for section in message["sections"].values()
             if section
         ),
-        "messages": _to_anthropic(messages),
+        "messages": _to_anthropic(messages, with_thinking=not is_disabled),
     }
     if tools := [tool for message in system for tool in message.get("toolsAdded", [])]:
         request["tools"] = [
@@ -189,7 +190,7 @@ def _events(
             thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
             headers["anthropic-beta"] = "thinking-binding-controls-2026-08-01"
         request["thinking"] = thinking
-    elif model.is_known:
+    elif is_disabled:
         request["thinking"] = {"type": "disabled"}
     return events(
         client,
@@ -275,7 +276,10 @@ def _from_anthropic(
     return None
 
 
-def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
+def _to_anthropic(
+    messages: list[Message], *, with_thinking: bool
+) -> list[dict[str, object]]:
+    """Leave the thinking out if it is disabled: `block_binding` is not allowed then."""
     result: list[dict[str, object]] = []
     tool_results: list[dict[str, object]] = []
     for message in messages:
@@ -310,7 +314,7 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
                         "input": block["arguments"],
                     }
                 )
-            elif signature := block.get("thinkingSignature"):
+            elif with_thinking and (signature := block.get("thinkingSignature")):
                 content.append(
                     {"type": "redacted_thinking", "data": signature}
                     if block.get("redacted")

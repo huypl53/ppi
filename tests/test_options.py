@@ -3,6 +3,7 @@
 import json
 import os
 import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 
@@ -28,6 +29,7 @@ from test_cli import PPI, run
 from ppi import (
     AgentEvent,
     ExtensionAPI,
+    ExtensionError,
     PpiError,
     create_agent_session,
 )
@@ -178,10 +180,11 @@ def extension(pi):
 def test_json_mode_reports_failures_on_stderr(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    server.reply(MESSAGE_START, *anthropic_text(0, "Half"))
+    half = anthropic_text(0, "Half")
+    server.reply(MESSAGE_START, *half, *anthropic_stop("refusal"))
     result = run("--mode", "json", "Go")
     assert result.returncode == 1
-    assert result.stderr.startswith("The Anthropic stream ended before the reply did.")
+    assert result.stderr == "The model refused to complete the request.\n"
     answer = parsed(result.stdout)[-2]["messages"][-1]
     assert (answer["stopReason"], answer["content"][0]["text"]) == ("error", "Half")
 
@@ -237,6 +240,46 @@ def test_json_mode_ends_quietly_when_the_reader_leaves(server: FakeServer) -> No
     assert process.returncode == 1
 
 
+def test_json_mode_shows_a_retry(server: FakeServer) -> None:
+    server.reply(MESSAGE_START, *anthropic_text(0, "Half"))
+    server.reply(*anthropic_reply("Whole"))
+    result = run("--mode", "json", "Go")
+    assert result.returncode == 0, result.stderr
+    events = parsed(result.stdout)
+    shown = ("agent_end", "auto_retry_start", "auto_retry_end", "agent_settled")
+    failed, start, end, done, _ = [e for e in events if e["type"] in shown]
+    assert (failed["willRetry"], done["willRetry"]) == (True, False)
+    assert start["errorMessage"] == failed["messages"][-1]["errorMessage"]
+    assert (start["attempt"], start["maxAttempts"], start["delayMs"]) == (1, 3, 2000)
+    assert end == {"type": "auto_retry_end", "success": True, "attempt": 1}
+    # The session keeps the failed answer, and an edit that hides it from the model.
+    half, edit, whole = saved()[-3:]
+    assert half["message"] == failed["messages"][-1]
+    assert (edit["type"], edit["targetId"]) == ("context_edit", half["id"])
+    assert whole["message"] == done["messages"][-1]
+
+
+@pytest.mark.parametrize("option", [["-p"], ["--mode", "json", "--no-session"]])
+def test_failure_to_write_is_explained(server: FakeServer, option: list[str]) -> None:
+    server.reply(*anthropic_reply("Hel", "lo"))
+    with Path(os.devnull).open("rb") as read_only:
+        result = subprocess.run(
+            [PPI, *option, "Go"],
+            check=False,
+            stdout=read_only,
+            stderr=subprocess.PIPE,
+            text=True,
+            timeout=30,
+        )
+    assert result.stderr == "Could not write to stdout: Bad file descriptor.\n"
+    assert result.returncode == 1
+    if option == ["-p"]:
+        # As with a closed pipe, the prompt has ended there, and can be continued.
+        assert saved()[-1]["message"]["role"] == "user"
+        server.reply(*anthropic_reply("Two"))
+        assert run("-p", "-c", "More").stdout == "Two\n"
+
+
 @pytest.mark.parametrize(
     ("args", "reason"),
     [
@@ -266,9 +309,12 @@ def test_command_chooses_the_tools(server: FakeServer) -> None:
     assert "Tool bash not found. Available tools: read, edit" in str(refusal)
     assert not Path("made").exists()
 
+    server.reply(*anthropic_tools(("bash", {}), first_id=1))
     server.reply(*anthropic_reply("Two"))
     assert run("-p", "-c", "--no-tools", "Go").returncode == 0
     assert not server.requests[-1].body.get("tools")
+    refusal = server.requests[-1].body["messages"][-1]["content"][0]["content"]
+    assert refusal == "Tool bash not found. Available tools: (none)"
 
 
 async def test_extension_cannot_exceed_the_tools(server: FakeServer) -> None:
@@ -312,7 +358,8 @@ def test_text_is_added_to_the_system_prompt(server: FakeServer) -> None:
     ).replace("\\n", "\n")
     # Like the tools, it is that of the command and not of the session.
     server.reply(*anthropic_reply("Two"))
-    assert run("-p", "-c", "Go").returncode == 0
+    empty = ("--append-system-prompt", "") * 2
+    assert run("-p", "-c", *empty, "Go").returncode == 0
     assert "addendum" not in str(server.requests[1].body["system"])
 
 
@@ -330,6 +377,18 @@ def test_text_is_added_to_the_system_prompt(server: FakeServer) -> None:
             "off",
             {"thinking": {"type": "disabled"}, "output_config": None},
             "off",
+        ),
+        (
+            "anthropic/claude-fable-5-1",
+            None,
+            {
+                "thinking": {
+                    "type": "adaptive",
+                    "display": "summarized",
+                    "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+                }
+            },
+            "medium",
         ),
         ("anthropic/new", None, {"thinking": None, "output_config": None}, "off"),
         (
@@ -442,6 +501,22 @@ async def test_unknown_model_keeps_only_a_level_that_was_chosen(
     assert levels(path) == ["high", "off"]
 
 
+async def test_off_of_an_unknown_model_is_no_choice(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    server.reply(*openai_reply("One"))
+    async with await create_agent_session(settings=settings, model="local/m") as it:
+        await it.prompt("Go")
+        path = it.session_file
+    for model, level in ((HAIKU, "medium"), ("local/m", "off"), (OPUS, "medium")):
+        async with await create_agent_session(
+            settings=settings, session_file=path, model=model
+        ) as it:
+            assert it.thinking_level == level
+            it.set_name("Saved")
+    assert levels(path) == ["off", "medium", "off", "medium"]
+
+
 async def test_level_that_does_not_exist_is_explained() -> None:
     wrong: Any = "hard"
     with pytest.raises(ValueError, match="off, minimal, low.*not 'hard'"):
@@ -478,6 +553,41 @@ async def test_signed_thinking_survives_other_tools_and_another_prompt(
     assert binding == {"prefix_mismatch_behavior": "drop_block"}
     beta = request.headers["anthropic-beta"]
     assert beta == "thinking-binding-controls-2026-08-01"
+
+
+async def test_signed_thinking_stays_away_when_it_is_disabled(
+    server: FakeServer,
+) -> None:
+    server.reply(
+        MESSAGE_START,
+        *anthropic_block(
+            0,
+            {"type": "thinking", "thinking": "Hm", "signature": ""},
+            {"type": "signature_delta", "signature": "abc"},
+        ),
+        *anthropic_block(1, {"type": "redacted_thinking", "data": "xyz"}),
+        *anthropic_text(2, "One"),
+        *anthropic_stop(),
+    )
+    server.reply(*anthropic_reply("Two"))
+    server.reply(*anthropic_reply("Three"))
+    async with await create_agent_session(model=HAIKU, thinking_level="high") as it:
+        await it.prompt("Go")
+        path = it.session_file
+    async with await create_agent_session(
+        session_file=path, thinking_level="off", tools=["read"]
+    ) as it:
+        await it.prompt("More")
+    async with await create_agent_session(
+        session_file=path, thinking_level="low"
+    ) as it:
+        await it.prompt("More")
+    _, disabled, on = server.requests
+    assert disabled.body["thinking"] == {"type": "disabled"}
+    assert disabled.body["messages"][1]["content"] == [{"type": "text", "text": "One"}]
+    # It is still in the session, for when the model thinks again.
+    kinds = [block["type"] for block in on.body["messages"][1]["content"]]
+    assert kinds == ["thinking", "redacted_thinking", "text"]
 
 
 async def test_reasoning_details_go_back_as_they_were(
@@ -541,3 +651,24 @@ async def test_on_event_hears_what_happens_while_the_session_starts(
         extensions=[extension], on_event=events.append
     ):
         assert [event["type"] for event in events] == ["message_start", "message_end"]
+
+
+async def test_failure_of_on_event_is_not_that_of_the_extension(
+    server: FakeServer,
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: object, ctx: object) -> None:
+            pi.send_message({"customType": "x", "content": "Hi", "display": False})
+
+    def listener(event: AgentEvent) -> None:
+        raise RuntimeError("Broken")
+
+    errors: list[ExtensionError] = []
+    with pytest.raises(RuntimeError, match="Broken"):
+        await create_agent_session(
+            extensions=[extension],
+            on_event=listener,
+            on_extension_error=errors.append,
+        )
+    assert not errors

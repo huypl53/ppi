@@ -61,7 +61,7 @@ class Model:
     @property
     def is_known(self) -> bool:
         """Whether it is in the built-in table, so that its way of thinking is known."""
-        return self.id in _TABLE.get(self.provider, {})
+        return is_known(f"{self.provider}/{self.id}")
 
     @property
     def address_setting(self) -> str:
@@ -104,6 +104,7 @@ def _gpt(
 _TABLE: dict[str, dict[str, _Limits]] = {
     "anthropic": {
         "claude-fable-5-2": (1_000_000, 128_000, _rates(8, 40, 0.2, 10)),
+        "claude-fable-5-1": (1_000_000, 128_000, _rates(10, 50, 0.25, 12.5)),
         "claude-opus-5-6": (1_000_000, 128_000, _rates(4, 20, 0.2, 5)),
         "claude-opus-5-5": (1_000_000, 128_000, _rates(4, 20, 0.2, 5)),
         "claude-sonnet-5-6": (1_000_000, 128_000, _rates(2, 10, 0.1, 2.5)),
@@ -351,6 +352,11 @@ def cost(
         "cacheWrite": parts["cacheWrite"],
         "total": sum(parts.values()),
     }
+
+
+def is_known(name: str) -> bool:
+    provider, _, id_ = name.partition("/")
+    return id_ in _TABLE.get(provider, {})
 
 
 def usable_level(

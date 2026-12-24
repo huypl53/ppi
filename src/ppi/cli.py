@@ -161,16 +161,23 @@ def main() -> int:
                 as_json=args.mode == "json",
                 tools=args.tools,
                 thinking_level=args.thinking,
-                append_system_prompt="\n\n".join(args.append_system_prompt),
+                append_system_prompt="\n\n".join(
+                    filter(None, args.append_system_prompt)
+                ),
             )
         )
     except PpiError as error:
         _report(str(error))
     except BrokenPipeError:
-        # The reader has gone. Python would fail again when it flushes stdout at exit.
-        if answer:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
+        # The reader has gone.
+        _discard(answer)
     return 1
+
+
+def _discard(answer: TextIO | None) -> None:
+    """Python would fail again when it flushes stdout at exit."""
+    if answer:
+        os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
 
 
 def _reserve_stdout() -> TextIO | None:
@@ -499,13 +506,13 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     if event["type"] == "message_update":
         update = event["assistantMessageEvent"]
         if update["type"] == "text_delta":
-            print(update["delta"], end="", file=answer, flush=True)
+            _write(answer, update["delta"])
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
             block["type"] == "text" and block["text"] for block in message["content"]
         ):
-            print(file=answer, flush=True)
+            _write(answer, "\n")
             if message["stopReason"] == "error":
                 # It cannot be taken back, and that of a retry would seem to continue it.
                 _report("The text above is incomplete, because the request failed.")
@@ -530,7 +537,17 @@ def _json_event(event: AgentEvent) -> Mapping[str, object]:
 def _write_json(answer: TextIO | None, value: Mapping[str, object]) -> None:
     # Only ASCII, so that it is JSON in any encoding of the terminal, and also
     # with half a surrogate pair.
-    print(json.dumps(value, separators=(",", ":")), file=answer, flush=True)
+    _write(answer, json.dumps(value, separators=(",", ":")) + "\n")
+
+
+def _write(answer: TextIO | None, text: str) -> None:
+    try:
+        print(text, end="", file=answer, flush=True)
+    except BrokenPipeError:
+        raise
+    except OSError as error:
+        _discard(answer)
+        raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:
