@@ -1,0 +1,176 @@
+# Extensions in detail
+
+What the guide on [writing an extension](../extensions.md) leaves out. The docstrings of `register_tool` and `on` tell of a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and what each event may change.
+
+## Where they are found
+
+`ppi` loads extensions in this order:
+
+1. Those given with `-e`.
+2. Those of the project, in `.ppi/extensions/` of the current directory, if you [trust](project-trust.md) it.
+3. Your own, in `~/.ppi/extensions/`.
+4. Those of [packages](../packages.md).
+5. The [built-in](built-in-extensions.md) ones that are on.
+
+If two register a tool with the same name, the first one wins.
+
+In the directories, every `name.py` and `name/__init__.py` is an extension, in the order of their names. What begins with `.` or `_` is not. A file that is found twice loads once. If a directory cannot be read, or a link leads nowhere, `ppi` stops, because that may be your permission gate.
+
+An extension can import the modules next to its file, with `from . import helper` or `import helper`. They belong to it alone, so another one can have a `helper` too. If a library has the same name, a plain `import` gets the library.
+
+## Reload
+
+`/reload` loads the settings and all extensions again, with their modules, to pick up your edits, and names what it loaded. It also reads [instructions, skills and prompt templates](guidance.md) again. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
+
+- It waits for nothing: during an answer, a compaction or a command it is refused.
+- If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
+- A command of an extension can call `await ctx.reload()`, with a `ctx` of the type `CommandContext`. It should return right after that.
+
+## Acting on its own
+
+Besides the events of tools, there are those of the session, the user's input, the agent, its turns and messages, and each request to the model. An extension also acts on its own:
+
+```python
+from typing import Any
+
+from ppi import ExtensionAPI, ExtensionContext, SessionStartEvent
+
+
+def extension(pi: ExtensionAPI) -> None:
+    @pi.on("session_start")
+    async def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+        pi.set_active_tools(["read", "bash"])
+        branch = await pi.exec("git", ["branch", "--show-current"], timeout=5)
+        pi.append_entry("my-extension", {"branch": branch.stdout.strip()})
+        pi.send_message(
+            {
+                "customType": "my-extension",
+                "content": f"The branch is {branch.stdout}",
+                "display": False,
+            }
+        )
+
+    def stop(data: Any) -> None:
+        pi.send_user_message("Sum up what you have.", deliver_as="steer")
+
+    pi.events.on("budget:spent", stop)
+```
+
+- `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
+- After an interrupt, messages that still wait come with the next prompt. `clear_queue` takes back those of your extension, for example in `agent_settled`.
+- `append_entry` saves data that the model does not see, under any type but `ppi.audit`. It is part of the session file, also after you continue or fork the session.
+- `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
+- `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`. `get_all_tools` also has those that are not active, and tells which extension each one belongs to. The name of your own is `pi.name`.
+- `get_settings` returns the settings that the session uses: yours, those of a trusted project on top, or what an application has passed. An extension can have keys of its own there.
+- `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
+- `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first, so use it in `agent_settled` and not in `turn_end`. `on_complete` and `on_error` tell how it ended. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
+- `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
+- `read_front_matter(path, fields)` reads a Markdown file that begins with fields between `---`, and returns these fields and the text below. An error names the file and the cause. `truncate_output(text, note)` shortens a long text as `bash` does with its output. The note says where the rest is.
+- `ctx.is_project_trusted` tells whether the user has approved the project, also with `--approve`. Check it before you use files in `.ppi` of the project. It is also false if the project has nothing that `ppi` itself would load, because then nobody was asked.
+- `create_child_session` starts a [child session](child-sessions.md).
+- `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
+
+## Models in extensions
+
+An extension can add a provider, also for a protocol that `ppi` does not know, and ask models something itself:
+
+```python
+import json
+from collections.abc import AsyncGenerator
+
+import httpx
+
+from ppi import ExtensionAPI, StreamEvent, StreamRequest, ToolContext
+
+
+async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+    body = await request.on_payload(
+        {"model": request.model.id, "messages": request.messages}
+    )
+    headers = {"authorization": request.api_key}
+    async with (
+        httpx.AsyncClient(timeout=600) as client,
+        client.stream(
+            "POST", "https://acme.example.com/ask", json=body, headers=headers
+        ) as response,
+    ):
+        if response.is_error:
+            text = (await response.aread()).decode(errors="replace")
+            raise httpx.HTTPStatusError(
+                f"{response.status_code}: {text}",
+                request=response.request,
+                response=response,
+            )
+        async for line in response.aiter_lines():
+            yield {"type": "text_delta", "delta": json.loads(line)["text"]}
+    yield {"type": "usage", "usage": {"input": 1000, "output": 20}}
+    yield {"type": "done", "reason": "stop"}
+
+
+def extension(pi: ExtensionAPI) -> None:
+    pi.register_provider(
+        "acme",
+        {
+            "api": "acme-chat",
+            "apiKey": "$ACME_KEY",
+            "models": [
+                {
+                    "id": "one",
+                    "contextWindow": 128000,
+                    "cost": {"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0},
+                }
+            ],
+        },
+        stream_simple=stream,
+    )
+
+    @pi.register_tool
+    async def second_opinion(question: str, ctx: ToolContext) -> str:
+        """Ask another model."""
+        answer = await ctx.models.complete("anthropic/claude-haiku-5-5", question)
+        pi.append_usage(
+            {
+                "kind": "second-opinion",
+                "provider": answer["provider"],
+                "model": answer["model"],
+                "usage": answer["usage"],
+            }
+        )
+        if answer["stopReason"] in ("error", "aborted"):
+            raise RuntimeError(answer.get("errorMessage", ""))
+        return "".join(b["text"] for b in answer["content"] if b["type"] == "text")
+```
+
+- The config of `register_provider` has the fields of a provider in the settings. Leave `stream_simple` out if the service speaks a known protocol: then `api` can also be `anthropic-messages`. What you leave out of a provider that is built in or in the settings stays as it is, also the key: with only a `baseUrl`, the new address gets it. `models` replaces all its models. If two extensions register a name, the last one counts.
+- Register while the extension loads, so that `--model`, the default model and a continued session find the models. To continue a session without the extension, choose another model.
+- `stream_simple` yields the events of `StreamEvent`, and `done` last. Report `usage` as soon as you know it, because an answer that is interrupted keeps what was reported. To fail, raise an exception: its text, or the status of an `httpx.HTTPStatusError`, decides whether the request is sent again. The session keeps the text without the key, so let it hold what the server said. If nothing comes for ten minutes, the request fails. On Ctrl-C the function is cancelled, and has a tenth of a second to clean up.
+- `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
+- `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
+- `set_model` switches the model from the next request on.
+
+## Commands, flags and dialogs
+
+- `notify` and `set_status` do not wait for the user, and show nothing if there is none, as with `ppi -p`. A status stays in view until you set it to `None`.
+- `ctx.has_ui` tells whether a user is present, for example to give another reason.
+- Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting.
+- A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
+- `ppi -p "/push dev"` runs a command as well, and then waits for the agent if the command started it. The exit status is 1 if the command failed.
+- Flags are read once all extensions have loaded, so their values are there from `session_start` on. `ppi --help`, together with your `-e` options, lists them. A flag that no extension has is an error. Write a value that begins with a dash as `--remote=-x`: in `--remote -e.py`, `ppi` takes `-e.py` for its own option and runs that file, because it does not know the flag before the extensions have loaded. A session does not remember them.
+
+## What to know
+
+When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
+
+What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
+
+`ppi` stops before it asks the model if an extension does not load. [An application decides that itself](../sdk.md#give-the-model-your-own-functions). An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt.
+
+An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets, or by returning a `ToolResult` with `"isError": True`, which keeps its `details` and `usage`. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
+
+A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
+
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
+
+Only ppi creates `ExtensionContext`, `CommandContext` and `ToolContext`, and later versions may add fields to them. The actions of an extension work only on the event loop, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
+
+A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.

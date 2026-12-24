@@ -40,7 +40,7 @@ from ppi import (
 from ppi._session_file import SessionFile
 
 SECRET = "hunter2"
-README = Path(__file__).parent.parent / "README.md"
+AUDIT = Path(__file__).parent.parent / "docs" / "reference" / "audit.md"
 
 
 class User(UserInterface):
@@ -941,8 +941,8 @@ def tell_a_story(server: FakeServer) -> Path:
 def test_documented_commands_read_the_audit(server: FakeServer) -> None:
     if not shutil.which("jq"):
         pytest.skip("jq is not installed")
-    section = README.read_text(encoding="utf-8").partition("\n## Audit\n")[2]
-    (block,) = re.findall(r"```sh\n(.*?)```", section.partition("\n## ")[0], re.DOTALL)
+    text = AUDIT.read_text(encoding="utf-8")
+    (block,) = re.findall(r"```sh\n(.*?)```", text, re.DOTALL)
     commands = [line for line in block.splitlines() if line and line[0] != "#"]
     shutil.copy(tell_a_story(server), "session.jsonl")
     # As pi writes them, and as a crash leaves the file.

@@ -1,0 +1,48 @@
+# Built-in extensions
+
+`ppi` has two extensions of its own, `builtin:todo` and `builtin:subagent`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+
+They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
+
+They use only the public API, so yours can do the same. To change one, copy its file and load the copy with `-e`.
+
+## todo
+
+The model keeps a list for work with several steps. Each call of its tool `todo` replaces the whole list. An item is `pending`, `in_progress`, `blocked` or `done`. The status line shows the progress, and `/todos` the list. The session holds it, so it is the right one after you continue, fork or reload, and after a compaction the model is told what is unfinished.
+
+The agent is reminded, with a message that you see and that the session keeps under the name `builtin:todo`:
+
+- once for each prompt, after 12 successful calls of `bash`, `edit` or `write` without a list. One that was finished before the prompt does not count.
+- twice for each prompt at most, after 12 such calls without an update of a list that is not finished.
+- three times for each prompt at most, when it stops and an item is `pending` or `in_progress`. It then goes on, and `ppi -p` prints each answer. That does not happen after an interrupt, an error or an answer that ends in a question mark, and not again once such a reminder has led to no tool call.
+
+What you send while the agent works belongs to the same prompt, and so does what an extension sends. A reminder shows at most 20 items, and the beginning of a long one. `"todoReminders": false` in the settings turns the reminders off:
+
+```json
+{ "extensions": ["builtin:todo"], "todoReminders": false }
+```
+
+## Sub-agents
+
+The model can hand a task to a sub-agent, which works in a [session of its own](child-sessions.md) and returns only its final answer. So a search through many files does not fill the conversation. A sub-agent does not know the conversation: the model has to tell it everything in the task. Several can run at once, up to four, and the rest wait.
+
+There is one agent for all tasks, `general`. Describe others in Markdown files in `~/.ppi/agents/`, or in `.ppi/agents/` of a project that you [trust](project-trust.md):
+
+```markdown
+---
+name: scout
+description: Finds the code for a question, and changes nothing.
+tools: read, bash
+model: anthropic/claude-haiku-5-5
+thinking: low
+---
+Search widely first, then read only what matters. Answer with paths and line numbers.
+```
+
+- The model chooses by the `description`, which it gets with every request, so keep it short. The text below becomes part of the system prompt of the sub-agent. Without a `name`, that of the file counts.
+- Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo` and `subagent` are never there.
+- An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
+- **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, with the number of the sub-agent, which its line shows while it runs, and the start of its task.
+- Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
+
+You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
