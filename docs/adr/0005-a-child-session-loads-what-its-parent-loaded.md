@@ -1,6 +1,14 @@
-# A child session loads what its parent has loaded, or does not start
+# A child session runs the code that its parent runs, or does not start
 
-A sub-agent runs shell commands and changes files like its parent, so a permission gate of the parent must hold there too. But extensions keep state, and sharing instances would mix two conversations. So a child session calls the extension functions again, and gets the parent's last list of extensions and settings, its decision about the project and its values of flags. It does not look on disk for what is there by now: the model can delete or add files while the parent runs. If one extension on the list does not load, also one that the parent did without, there is no child session.
+A sub-agent runs shell commands and changes files like its parent, so a permission gate of the parent must hold there too. But extensions keep state, and sharing instances would mix two conversations. So a child session calls the extension functions again, and gets the parent's extensions and settings, its decision about the project and its values of flags.
+
+The model can change files while the parent runs, also those of a gate, and then delegate. So the code of an extension from a file is kept when it is loaded, with its helper modules, and with the ones that it looked for in vain. The child session runs the kept code. An edit neither weakens nor blocks it, as in the parent, which goes on with what it has loaded until a reload. A helper module that the parent has not imported so far is refused: nobody can tell whether it is still the same. The refusal is no `ImportError`, which a gate may take for "there are no rules", and a `tool_call` handler that hides it blocks the call all the same. The code of packages stays in the process anyway.
+
+The same code can still do less. So there is no child session if an extension did not load in the parent, or fails to load or to start in the child session. Then the two are compared, before the child session does anything:
+
+- **Handlers.** No extension may have fewer handlers than in the parent, for each event whose handlers can prevent or change something: `tool_call` is a gate, `tool_result`, `message_end`, `context` and `before_provider_request` can take out secrets, `input` and `before_agent_start` can refuse or add rules, and `session_before_compact` can prevent that a model gets the conversation. Events that are only for information are left out: a status line may depend on `ctx.has_ui`, and a child session often has no user.
+- **Tools.** A tool must belong to the same extension as the one of that name in the parent. Otherwise a sandboxed `bash` could become that of the core. A tool that is missing altogether only makes the child session less able.
+- **The provider of the model.** Its address, key, protocol and whether an extension streams the replies must be the same. Otherwise requests could go around a proxy that the parent uses.
 
 Its tools can only be a part of the tools that are active in the parent. A child cannot have children, and ends with its parent, because its dialogs and its gates rely on it.
 
@@ -8,10 +16,13 @@ Built-in extensions are left out. Sub-agents get neither the todo list nor sub-a
 
 ## Considered Options
 
-- **Finding extensions on disk again**, as a reload does: rejected because a deleted gate would be missing without an error.
+- **Reading the files again**: rejected because an edited gate would count at once.
+- **Refusing if a file has changed since**, by its hash: rejected because then each edit of an extension stops all sub-agents until a reload, and the code is there anyway.
 - **Going on without an extension that does not load**, as the SDK does for other sessions: rejected because a failure would then be a way around a gate.
 - **A user by default**: rejected because a dialog has to say which agent asks. The creator passes a user interface, and without one there is no answer.
 
 ## Consequences
 
-The code of an extension from a file is read again, so an edit since then counts in the child session. What an extension changed while it ran, such as a tool or a provider that it registered later, is not there. A built-in extension must not be a permission gate, or it would be missing in child sessions.
+An extension that registers handlers or replaces tools later, for example in a command, prevents child sessions until the next reload. The comparison counts handlers and does not look into them: one that has only remembered that a mode is on is not noticed, and has to pass that on itself. What an extension reads from other files, or imports by other means than `import` and `importlib.import_module`, is read again. The comparison is made when the child session starts and reloads, so what the parent registers after that does not count.
+
+A built-in extension must not be a permission gate, or it would be missing in child sessions.

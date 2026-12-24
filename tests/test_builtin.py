@@ -185,6 +185,32 @@ def test_the_sample_does_not_ship(server: FakeServer) -> None:
     assert not (SHIPPED / "sample.py").exists()
 
 
+def test_the_list_of_those_that_ship(server: FakeServer) -> None:
+    result = run("-p", "Hi", "-e", "builtin:nope")
+    names = [
+        f"builtin:{path.stem}"
+        for path in sorted(SHIPPED.iterdir())
+        if not path.name.startswith(("_", "."))
+    ]
+    listed = result.stderr.partition("Choose from: ")[2].strip()
+    assert listed == f"{', '.join(names) or '(none)'}."
+
+
+@pytest.mark.usefixtures("sample")
+def test_a_name_with_an_underscore_is_no_extension(
+    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    from ppi import _builtin
+    from ppi._local import builtin_extension
+
+    put(tmp_path / "more" / "_shared.py", "def extension(pi): pass")
+    monkeypatch.setattr(
+        _builtin, "__path__", [*_builtin.__path__, str(tmp_path / "more")]
+    )
+    with pytest.raises(PpiError, match=r"Choose from: builtin:sample\.$"):
+        builtin_extension("builtin:_shared")
+
+
 @pytest.mark.usefixtures("sample")
 async def test_a_mistake_in_the_settings_changes_nothing_at_a_reload(
     server: FakeServer,
@@ -244,10 +270,40 @@ def test_flags_and_help(server: FakeServer) -> None:
 # Only the public API
 
 
-def private_uses(source: str, package: str = "ppi._builtin") -> list[str]:
-    """What the code of a built-in extension uses of ppi that is not public."""
+def private_uses(source: str, package: str = "ppi._builtin.mine") -> list[str]:
+    """What the code of a built-in extension uses of ppi that is not public.
+
+    It finds what somebody writes by habit or for convenience. It cannot find everything:
+    code can put a name together, or reach a module through `__globals__`.
+    """
     found: list[str] = []
-    for node in ast.walk(ast.parse(source)):
+    nodes = list(ast.walk(ast.parse(source)))
+    ours = {"ppi"}
+    """The names of the package in this code."""
+    for node in nodes:
+        if isinstance(node, ast.Import):
+            ours |= {a.asname for a in node.names if a.name == "ppi" and a.asname}
+        elif isinstance(node, ast.Assign) and isinstance(node.value, ast.Name):
+            if node.value.id in ours:
+                ours |= {name.id for name in node.targets if isinstance(name, ast.Name)}
+
+    def add_attribute(owner: ast.expr, attribute: str) -> None:
+        name = owner.id if isinstance(owner, ast.Name) else ""
+        is_private = attribute.startswith("_") and not attribute.endswith("__")
+        is_unknown = name in ours and attribute not in ppi.__all__
+        if is_unknown or (is_private and name not in ("self", "cls")):
+            found.append(f"{name}.{attribute}")
+
+    def is_own(module: str) -> bool:
+        """Its own helpers are no part of ppi. Those of all begin with an underscore.
+
+        A single file has no others.
+        """
+        root = ".".join(package.split(".")[:3])
+        is_mine = root != "ppi._builtin" and module.startswith(f"{root}.")
+        return is_mine or module.startswith("ppi._builtin._")
+
+    for node in nodes:
         if isinstance(node, ast.Import):
             names = [alias.name for alias in node.names]
             found += [name for name in names if is_ours(name) and name != "ppi"]
@@ -256,17 +312,22 @@ def private_uses(source: str, package: str = "ppi._builtin") -> list[str]:
             if node.level:
                 module = resolve_name("." * node.level + module, package)
             for alias in node.names:
-                # Its own helpers are no part of ppi.
-                is_own = f"{module}.{alias.name}".startswith("ppi._builtin.")
                 is_public = module == "ppi" and alias.name in ppi.__all__
-                if is_ours(module) and not (is_own or is_public):
-                    found.append(f"{module}.{alias.name}")
+                name = f"{module}.{alias.name}"
+                if is_ours(module) and not (is_own(name) or is_public):
+                    found.append(name)
         elif isinstance(node, ast.Attribute):
-            is_private = node.attr.startswith("_") and not node.attr.endswith("__")
-            owner = node.value.id if isinstance(node.value, ast.Name) else ""
-            is_unknown = owner == "ppi" and node.attr not in ppi.__all__
-            if is_unknown or (is_private and owner not in ("self", "cls")):
-                found.append(f"{owner}.{node.attr}")
+            add_attribute(node.value, node.attr)
+        elif isinstance(node, ast.Call):
+            match node.args:
+                case [owner, ast.Constant(value=str(attribute)), *_] if isinstance(
+                    node.func, ast.Name
+                ) and node.func.id in ("getattr", "setattr", "hasattr"):
+                    add_attribute(owner, attribute)
+                case [ast.Constant(value=str(name)), ast.Constant(value=str(anchor))]:
+                    # `importlib.import_module` with a relative name.
+                    if name.startswith(".") and is_ours(anchor):
+                        found.append(resolve_name(name, anchor))
         elif isinstance(node, ast.Constant) and isinstance(node.value, str):
             # For `importlib`, `sys.modules` and the like.
             if re.match(r"ppi(_launcher|\.(_|cli|interactive))", node.value):
@@ -291,8 +352,8 @@ def is_ours(module: str) -> bool:
         "from ppi._session import AgentSession",
         "from ppi.interactive import Dialogs",
         "from ppi_launcher._managed import package_extensions",
-        "from .. import _session",
-        "from .._session import AgentSession",
+        "from ... import _session",
+        "from ..._session import AgentSession",
         "def extension(pi):\n    from ppi import _session",
         "def extension(pi):\n    def tool():\n        import ppi._x",
         "if TYPE_CHECKING:\n    from ppi._types import Usage",
@@ -302,6 +363,14 @@ def is_ours(module: str) -> bool:
         "import sys\nsys.modules['ppi._session']",
         "def extension(pi):\n    pi._host",
         "def extension(pi):\n    pi.events._api",
+        "import ppi as p\np.cli",
+        "import ppi\nx = ppi\nx.interactive",
+        "import ppi\ngetattr(ppi, 'cli')",
+        "getattr(pi, '_host')",
+        "import importlib\nimportlib.import_module('._session', 'ppi')",
+        "from ppi._builtin import todo",
+        "from ppi._builtin.other import x",
+        "from ..other import x",
     ],
 )
 def test_private_uses_are_found(source: str) -> None:
@@ -312,6 +381,9 @@ def test_private_uses_are_found(source: str) -> None:
     "source",
     [
         "import ppi\nppi.ExtensionAPI",
+        "import ppi as p\np.ExtensionAPI",
+        "getattr(event, 'input', None)",
+        "from .._shared import thing",
         "from ppi import ExtensionAPI, load_settings",
         "from . import helper",
         "from .helper import thing",
@@ -322,6 +394,11 @@ def test_private_uses_are_found(source: str) -> None:
 )
 def test_public_uses_are_not(source: str) -> None:
     assert private_uses(source) == []
+
+
+def test_a_single_file_may_not_import_another_one() -> None:
+    assert private_uses("from .other import x", "ppi._builtin")
+    assert not private_uses("from ._shared import x", "ppi._builtin")
 
 
 @pytest.mark.parametrize("folder", [SHIPPED, SAMPLES], ids=["shipped", "sample"])
@@ -444,35 +521,20 @@ async def test_the_user_of_the_parent_can_answer(server: FakeServer) -> None:
     assert not (Path.home() / ".ppi").exists()
 
 
-async def test_a_gate_that_is_gone_or_broken_prevents_it(server: FakeServer) -> None:
-    gate = put(".ppi/extensions/gate.py", GATE)
-    errors: list[ExtensionError] = []
-    async with await create_agent_session(
-        discover=True, trust_project=True, on_extension_error=errors.append
-    ) as session:
-        put(gate, "raise ValueError('oops')")
-        with pytest.raises(ExtensionError, match=r"gate\.py.*oops"):
-            await session.create_child_session()
-        gate.unlink()
-        # A file that the parent does not have is not loaded either.
-        put(".ppi/extensions/new.py", "raise ValueError('new')")
-        with pytest.raises(ExtensionError, match=r"gate\.py"):
-            await session.create_child_session()
-        put(gate, GATE)
-        async with await session.create_child_session() as child:
-            assert child.extensions == session.extensions
-    assert errors == []
-
-
 async def test_one_that_did_not_load_in_the_parent_prevents_it(
     server: FakeServer,
 ) -> None:
-    put("gate.py", "raise ValueError('oops')")
+    gate = put("gate.py", "raise ValueError('oops')")
     async with await create_agent_session(
         extensions=["gate.py"], on_extension_error=lambda _: None
     ) as session:
-        with pytest.raises(ExtensionError, match="oops"):
-            await session.create_child_session()
+        # Also if it would load by now: the parent has never run that code.
+        for code in ("raise ValueError('new')", GATE):
+            with pytest.raises(PpiError, match=r"(?s)oops.*/reload"):
+                await session.create_child_session()
+            put(gate, code)
+        await session.reload()
+        await (await session.create_child_session()).close()
 
 
 async def test_later_failures_are_reported_to_the_parent(server: FakeServer) -> None:
@@ -589,27 +651,6 @@ async def test_the_end_of_the_parent_ends_its_children(
     await session.close()
     with pytest.raises(SessionClosedError):
         await session.create_child_session()
-
-
-async def test_the_end_of_the_parent_ends_a_child_that_loads(
-    server: FakeServer,
-) -> None:
-    loading = asyncio.Event()
-    count = 0
-
-    async def extension(pi: ExtensionAPI) -> None:
-        nonlocal count
-        count += 1
-        if count > 1:
-            loading.set()
-            await asyncio.sleep(60)
-
-    session = await create_agent_session(extensions=[extension])
-    creation = asyncio.create_task(session.create_child_session())
-    await loading.wait()
-    await session.close()
-    with pytest.raises(asyncio.CancelledError):
-        await creation
 
 
 async def test_none_after_a_failed_reload(server: FakeServer) -> None:

@@ -61,22 +61,24 @@ class ExtensionUI(UserInterface):
         user: UserInterface | None,
         signal: CancelSignal,
         turn: asyncio.Lock,
-        statuses: set[str],
+        statuses: set[str] | None,
         is_replaced: Callable[[], bool],
         record: Callable[..., bool],
         can_redact_results: Callable[[], bool],
     ) -> None:
         """`turn` is held while a dialog is open. All contexts of a session share it.
 
-        They also share `statuses`, the keys of those in view. Nothing is shown any more
-        once a reload has replaced the extension.
+        They also share `statuses`, the keys of those in view. It is None in a child
+        session, whose user interface can be that of its parent: its texts would replace
+        those of the parent, which has the same extensions. Nothing is shown any more once
+        a reload has replaced the extension.
 
         `record` gets the kind and the fields of an entry for the audit, and returns
         whether it was recorded. `can_redact_results` tells whether an extension may take
         something out of what a tool returns.
         """
         self._user = user or UserInterface()
-        self._has_user = user is not None
+        self.has_user = user is not None
         self._signal = signal
         self._turn = turn
         self._statuses = statuses
@@ -100,6 +102,8 @@ class ExtensionUI(UserInterface):
         self._tell(self._keep_status, _text(key, "The key"), text)
 
     def _keep_status(self, key: str, text: str | None) -> None:
+        if self._statuses is None:
+            return
         (self._statuses.discard if text is None else self._statuses.add)(key)
         self._user.set_status(key, text)
 
@@ -188,10 +192,10 @@ class ExtensionUI(UserInterface):
                 "dialog", dialog=dialog, **texts, outcome=outcome, **more
             )
 
-        if not self._has_user or self._signal._ended.is_set():
+        if not self.has_user or self._signal._ended.is_set():
             if (unseen := (_audit.actor(), dialog, asked)) not in self._unasked:
                 self._unasked.append(unseen)
-                note("ended" if self._has_user else "no_user")
+                note("ended" if self.has_user else "no_user")
             # An extension that asks until it gets an answer must not block the event loop.
             await asyncio.sleep(0)
             return None

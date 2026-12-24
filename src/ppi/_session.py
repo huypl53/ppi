@@ -301,7 +301,8 @@ class _Options:
     append_system_prompt: str
     on_event: Listener | None
     ui: UserInterface | None
-    is_child: bool = False
+    check_child: "Callable[[AgentSession], None] | None" = None
+    """For a child session. It raises if the extensions of that do less than its parent's."""
 
     def __post_init__(self) -> None:
         check_level(self.thinking_level)
@@ -361,9 +362,14 @@ class AgentSession:
         self._flag_values = extensions.flag_values
         """What the user chose, also for a flag that is gone since a reload."""
         self._resources = resources
-        self._is_child = options.is_child
+        self._check_child = options.check_child
+        self._is_child = options.check_child is not None
         self._children: list[AgentSession] = []
         """The child sessions that may still be open."""
+        self._creations: set[asyncio.Task[AgentSession]] = set()
+        """Those that are only being created."""
+        self._dropping: set[asyncio.Task[None]] = set()
+        """The ends of those that nobody waited for."""
         self._reloading: asyncio.Task[None] | None = None
         self._is_broken = False
         """Whether the last reload failed, so that there may be no permission gate."""
@@ -409,7 +415,10 @@ class AgentSession:
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         self._closed = False
-        self._ui = options.ui
+        ui = options.ui
+        # What an extension passes to a child session, although there is no user.
+        is_nobody = isinstance(ui, ExtensionUI) and not ui.has_user
+        self._ui = None if is_nobody else ui
         self._dialog = asyncio.Lock()
         """Held while a dialog is open."""
         self._commands: dict[asyncio.Task[None], CancelSignal] = {}
@@ -924,13 +933,17 @@ class AgentSession:
                 self._end_compactions()
             )
         await self._notify({"type": "session_shutdown", "reason": reason})
-        # This also ends the child sessions that are only being created.
         await self._extensions.close(HURRY_SECONDS)
-        if self._children:
-            # Nobody else would stop their tools.
+        if self._children or self._creations:
+            # Nobody else would stop their tools, and what their extensions have started.
             closing = _Supervisor(self._signal, lambda: self._hurry)
+            for creation in self._creations:
+                creation.cancel()
             with _audit.acting(_audit.PARENT):
-                await closing.finish(*(child.close() for child in self._children))
+                await closing.finish(
+                    *(child.close() for child in self._children),
+                    *map(_ended, self._creations),
+                )
             self._children.clear()
             supervisor.failures += closing.failures
         if reason == "reload":
@@ -957,24 +970,34 @@ class AgentSession:
 
         It gets the directory, the settings, the approval of the project, the values of
         flags, and new instances of the extensions, all as this session loaded them last.
-        What is new on disk since does not count. If one of the extensions does not load
-        now, this raises its ExtensionError, because it may be a permission gate. Built-in
-        extensions are left out, and a child session cannot have children.
+        The code of extensions from files is the one that this session runs, whatever is
+        on disk by now. Built-in extensions are left out, and a child session cannot have
+        children.
 
-        `session_dir` is the directory to save it in, under a new name. The header then
-        names the file of this session. Without it, the child session is not saved.
+        One of the extensions may be a permission gate. So this raises an ExtensionError if
+        one does not load or fails in `session_start`, and a PpiError if one did not load
+        here, or does less in the child session than here at this moment: if it has fewer
+        handlers of an event that can prevent or change something, or if a tool or the
+        provider of the model is another one there. What an extension has only remembered,
+        such as a mode that a command switched on, is not compared and not passed on.
+
+        `session_dir` is the directory to save it in, under a new name. It can begin with
+        `~`, and a relative one is in the directory of this session. The header then names
+        the file of this session. Without it, the child session is not saved.
 
         `model` and `thinking_level` are by default those of this session. `tools` can
         only name tools that are active in it, which are also the default. One that was
         registered since the extensions started can be missing in the child session.
 
         `ui` answers the dialogs. An extension can pass its `ctx.ui`, or an interface that
-        calls it, if `ctx.has_ui`. By default nobody answers. `append_system_prompt` of
+        calls it, if `ctx.has_ui`. By default nobody answers. A status text is not shown,
+        because it would replace the one of this session. `append_system_prompt` of
         this session is not passed on. Later failures of the extensions are reported as
         those of this session.
 
         Close it after use, for example with `async with`. This session closes it when it
-        closes or reloads, but `abort()` here does not stop it.
+        closes or reloads, but `abort()` here does not stop it. If that happens while it is
+        being created, this raises a SessionClosedError.
         """
         if self._closed:
             raise SessionClosedError(
@@ -999,8 +1022,13 @@ class AgentSession:
             append_system_prompt,
             None,
             ui,
-            is_child=True,
+            self._check,
         )
+        if failed := self._extensions.failed:
+            raise PpiError(
+                "A child session needs all extensions of its parent, because each can be "
+                f"a permission gate. {failed}\nRepair or remove it, and then /reload."
+            ) from failed
         if unknown := sorted(set(tools or ()) - set(active)):
             raise PpiError(
                 "A child session can only have tools that are active in its parent, and "
@@ -1017,14 +1045,15 @@ class AgentSession:
         host, values = self._extensions, self._flag_values
 
         def report(error: ExtensionError) -> None:
-            if error.event is None:
+            # One that did not start may not have registered its permission gate.
+            if error.event in (None, "session_start"):
                 raise error
             host._report(error)
 
         async def create() -> AgentSession:
             child = await _opened(
                 file,
-                self._resources.for_child(),
+                self._resources.for_child(host.for_child()),
                 report,
                 options,
                 lambda flags: {
@@ -1038,8 +1067,43 @@ class AgentSession:
             self._children.append(child)
             return child
 
-        # A task of the extensions, so that the end of this session stops it.
-        return await host.start(None, create())
+        # Its own task, so that the end of this session can stop it and wait for it.
+        creation = asyncio.create_task(create())
+        self._creations.add(creation)
+        creation.add_done_callback(self._creations.discard)
+        try:
+            await asyncio.wait([creation])
+        except asyncio.CancelledError:
+            creation.cancel()
+            # It can have been created just now.
+            creation.add_done_callback(self._drop)
+            raise
+        if creation.cancelled():
+            raise SessionClosedError(
+                "The parent session was closed or reloaded before its child session was "
+                "ready."
+            )
+        return creation.result()
+
+    def _drop(self, creation: "asyncio.Task[AgentSession]") -> None:
+        """Close a child session that nobody has got."""
+        if not creation.cancelled() and not creation.exception():
+            closing = asyncio.create_task(creation.result().close())
+            self._dropping.add(closing)
+            closing.add_done_callback(self._dropping.discard)
+
+    def _check(self, child: "AgentSession") -> None:
+        """Raise if a permission gate may be missing in the child session."""
+        self._extensions.check_child(child._extensions, child._all_tools())
+        name = f"{child._model.provider}/{child._model.id}"
+        ours, theirs = self._models.find(name), child._models.find(name)
+        if _way(ours) != _way(theirs):
+            raise PpiError(
+                f"The provider {ours.provider!r} is not the same in the child session as "
+                "in its parent, so messages and the API key could go to another address. "
+                "An extension must register a provider each time its function is called, "
+                "and not later. Repair it, and then /reload."
+            )
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -1107,6 +1171,8 @@ class AgentSession:
         if self._signal.cancelled:
             # The supervisor took note of it and went on.
             raise asyncio.CancelledError
+        if self._check_child:
+            self._check_child(self)
         # Only now, because extensions may register tools when they start.
         available = {**_tools.TOOLS, **self._extensions.tools()}
         unknown = sorted((self._allowed or set()) - available.keys())
@@ -1273,7 +1339,7 @@ class AgentSession:
             self._ui,
             signal,
             self._dialog,
-            self._statuses,
+            None if self._is_child else self._statuses,
             # The command that asked for the reload still tells how it went.
             lambda: (
                 host is not self._extensions
@@ -2299,6 +2365,17 @@ def _is_cut_off(answer: AgentMessage, model: Model) -> bool:
         and answer["stopReason"] == "length"
         and answer["usage"]["output"] < (model.max_tokens or 0)
     )
+
+
+async def _ended(task: asyncio.Task[AgentSession]) -> None:
+    await asyncio.wait([task])
+
+
+def _way(model: Model) -> tuple[object, ...]:
+    """How requests get to the model."""
+    # Each instance of an extension has its own function.
+    is_streamed = model._stream_simple is not None
+    return model.base_url, model.key_variable, model.api, is_streamed
 
 
 class _Supervisor:

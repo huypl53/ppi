@@ -13,6 +13,7 @@ from typing import TYPE_CHECKING
 from ppi._contract import call
 from ppi._local import (
     BUILTIN,
+    ExtensionFile,
     builtin_extension,
     enabled_extensions,
     find_extensions,
@@ -23,7 +24,7 @@ from ppi._types import PpiError, SettingsError
 if TYPE_CHECKING:
     from ppi._extensions import Extension
 
-type Source = Extension | str | os.PathLike[str] | EntryPoint
+type Source = Extension | EntryPoint | ExtensionFile
 
 
 @dataclass(frozen=True)
@@ -51,7 +52,7 @@ class Resources:
         self,
         cwd: str,
         settings: Mapping[str, object] | None,
-        extensions: Sequence[Source],
+        extensions: Sequence[Source | str | os.PathLike[str]],
         packages: Sequence[EntryPoint],
         discover: bool,
         trust: bool | TrustChooser,
@@ -63,6 +64,9 @@ class Resources:
         for item in extensions:
             if isinstance(item, str) and item.startswith(BUILTIN):
                 self._builtin.append(builtin_extension(item))
+            elif isinstance(item, str | os.PathLike):
+                path = Path(item).expanduser().absolute()
+                self._given.append(ExtensionFile(os.fspath(item), path))
             else:
                 self._given.append(item)
         self._packages = list(packages)
@@ -70,8 +74,8 @@ class Resources:
         self._trust = trust
         self.is_trusted = trust is True
         """Whether the user has approved the project, as of the last start or reload."""
-        self._found: tuple[Mapping[str, object], list[Source]] = {}, []
-        """The settings and the extensions of then, without the built-in ones."""
+        self._found: Mapping[str, object] = {}
+        """The settings of then."""
 
     async def find(self) -> tuple[Models, list[Source]]:
         """The providers of the settings, and the extensions in the order to load them.
@@ -108,31 +112,27 @@ class Resources:
         models = Models(settings)
         builtin = dict.fromkeys([*self._builtin, *enabled_extensions(settings)])
         self.is_trusted = is_trusted
-        self._found = settings, found
+        self._found = settings
         # Last, so that any other extension can replace their tools.
         return models, [*found, *builtin]
 
-    def for_child(self) -> "Resources":
-        """The same for a child session, and not what is on disk by now.
+    def for_child(self, extensions: Sequence[Source]) -> "Resources":
+        """The same for a child session, with these extensions and no built-in ones."""
+        found = self._found
+        settings = {key: found[key] for key in found if key != "extensions"}
+        return Resources(self._cwd, settings, extensions, (), False, self.is_trusted)
 
-        If the file of a permission gate is gone, loading it must fail. The built-in
-        extensions are left out, because a sub-agent gets no others and no todo list.
-        """
-        settings, found = self._found
-        settings = {key: settings[key] for key in settings if key != "extensions"}
-        return Resources(self._cwd, settings, found, (), False, self.is_trusted)
-
-    def _local(self, project: list[Path]) -> Iterator[Path]:
+    def _local(self, project: list[Path]) -> Iterator[ExtensionFile]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
         seen = {
-            _identity(_file(item))
+            _identity(_file(item.path))
             for item in self._given
-            if isinstance(item, str | os.PathLike)
+            if isinstance(item, ExtensionFile)
         }
         for path in (*project, *find_extensions(_global_folder() / "extensions")):
             if (identity := _identity(path)) not in seen:
                 seen.add(identity)
-                yield path
+                yield ExtensionFile(str(path), path)
 
 
 def _global_folder() -> Path:
@@ -183,8 +183,7 @@ def _look_into(cwd: str, *, with_settings: bool) -> tuple[ProjectInfo, PpiError 
     return ProjectInfo(path, resources), problem
 
 
-def _file(given: str | os.PathLike[str]) -> Path:
-    path = Path(given).expanduser()
+def _file(path: Path) -> Path:
     return path / "__init__.py" if path.is_dir() else path
 
 

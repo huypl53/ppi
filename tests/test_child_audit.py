@@ -372,6 +372,7 @@ async def test_loaded_extensions_of_both(server: FakeServer) -> None:
         extensions=["builtin:sample", "gate.py"]
     ) as session:
         await session.prompt("Hi")
+        loaded_code = gate.read_bytes()
         gate.write_text("def extension(pi): 'edited'", encoding="utf-8")
         async with await session.create_child_session(session_dir="children") as child:
             await child.prompt("Hi")
@@ -395,12 +396,12 @@ async def test_loaded_extensions_of_both(server: FakeServer) -> None:
         "version": version("ppi-agent"),
         "sha256": hashlib.sha256(builtin.read_bytes()).hexdigest(),
     }
-    # The code that the child really runs.
+    # The code that the child really runs, and not the edited file.
     assert loaded(child) == [
         {
             "name": "gate.py",
             "source": str(gate),
             "version": None,
-            "sha256": hashlib.sha256(gate.read_bytes()).hexdigest(),
+            "sha256": hashlib.sha256(loaded_code).hexdigest(),
         }
     ]
