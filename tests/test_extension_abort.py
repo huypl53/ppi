@@ -590,3 +590,22 @@ def test_forced_exit_keeps_the_answer_already_printed(
         output, _ = process.communicate(timeout=5)
     assert (process.returncode, output) == (-signal.SIGINT, b"Let me look\n")
     assert not ran()
+
+
+def test_event_loop_ends_in_silence(
+    server: FakeServer, caplog: pytest.LogCaptureFixture
+) -> None:
+    server.reply(*anthropic_tools(("bash", {"command": "touch ran; sleep 5"})))
+
+    async def ask() -> None:
+        async with await create_agent_session() as session:
+            await session.prompt("Go")
+
+    async def main() -> asyncio.Task[None]:
+        task = asyncio.create_task(ask())
+        while not os.path.exists("ran"):  # noqa: ASYNC110, ASYNC240
+            await asyncio.sleep(0.01)
+        return task
+
+    assert asyncio.run(main()).cancelled()
+    assert [record.getMessage() for record in caplog.records] == []

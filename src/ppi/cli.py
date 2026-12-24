@@ -133,12 +133,16 @@ def _reserve_stdout() -> TextIO | None:
 
     So does the output of other programs that an extension runs, unlike in pi.
     """
-    if not sys.stderr:
-        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
-        # Otherwise the next file that is opened would get what programs print there.
-        os.dup2(sys.stderr.fileno(), 2)
-        # It may already be 2, and then dup2 does not make programs inherit it.
-        os.set_inheritable(2, True)
+    for number, name in ((1, "stdout"), (2, "stderr")):
+        if not getattr(sys, name):
+            null = os.open(os.devnull, os.O_WRONLY)
+            # Stays open when sys.stdout is replaced below.
+            stream = open(null, "w", encoding="utf-8", closefd=False)
+            setattr(sys, name, stream)
+            # Otherwise the next file that is opened would get what programs print there.
+            os.dup2(null, number)
+            # It may be the same one, and then dup2 does not make programs inherit it.
+            os.set_inheritable(number, True)
     answer = sys.stdout
     if isinstance(answer, io.TextIOWrapper):
         number = answer.fileno()

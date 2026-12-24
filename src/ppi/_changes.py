@@ -21,8 +21,8 @@ def _start_queue() -> None:
     # One thread makes all changes in the order they were requested, whatever path, link
     # or spelling leads to a file.
     # shortcut: changes to different files wait for each other too, and one that hangs
-    # blocks those of every session in this process. Give each file its own queue if a
-    # slow disk makes that noticeable.
+    # blocks those of every session in this process, and the exit of a program that uses
+    # the SDK. Give each file its own queue if a slow disk makes that noticeable.
     global _queue
     _queue = ThreadPoolExecutor(1, "ppi-changes")
 
