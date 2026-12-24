@@ -16,18 +16,33 @@ build-backend = "uv_build"
 [tool.uv.build-backend]
 module-name = "ppi"
 
+[tool.ruff.lint]
+# Preview is on only so that PLW1514 can be selected.
+preview = true
+explicit-preview-rules = true
+select = ["E", "W", "F", "I", "B", "C4", "UP", "ASYNC", "BLE", "PLW1514"]
+ignore = ["E501"]  # the formatter handles line length
+
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+addopts = ["--strict-config", "--strict-markers"]
+filterwarnings = ["error"]
+strict_xfail = true
+timeout = 60
 asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ty.src]
 include = ["src", "tests"]
 
+[tool.ty.terminal]
+error-on-warning = true
+
 [dependency-groups]
 dev = [
     "pytest>=9.2.0",
     "pytest-asyncio>=1.5.0",
+    "pytest-timeout>=2.4.0",
     "ruff>=0.17.8",
     "ty>=1.5.0",
 ]
