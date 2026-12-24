@@ -317,8 +317,8 @@ class Conversation:
         self._session = session
         self._prompting: asyncio.Task[None] | None = None
         """Runs the agent for a message of the user."""
-        self._is_working = False
-        """Whether the agent works, also if an extension made it."""
+        self._waiting: asyncio.Task[None] | None = None
+        """Waits for the end of a run that an extension started."""
         self._aborting: asyncio.Task[None] | None = None
         self._is_stopping = False
         self._stopped = float("-inf")
@@ -389,6 +389,8 @@ class Conversation:
         self._terminal.show(f"ppi {version('ppi-agent')}. /help lists the commands.")
         self._show_earlier_messages()
         self._terminal.app, self._terminal.loop = self._app, loop
+        if not self._session.is_idle:
+            self._wait_for_extension()
         try:
             await self._app.run_async(handle_sigint=False, set_exception_handler=False)
         except EOFError:
@@ -464,9 +466,8 @@ class Conversation:
             await self._session.prompt(text, streaming_behavior=behavior)
         except asyncio.CancelledError:
             # The answer says that it was interrupted.
-            self._is_working = False
+            pass
         except Exception as error:  # noqa: BLE001, the conversation goes on
-            self._is_working = False
             self._finish_line()
             kind = "" if isinstance(error, PpiError) else f"{type(error).__name__}: "
             self._show_error(f"{kind}{error}")
@@ -476,24 +477,28 @@ class Conversation:
             self._prompting = None
             self._end_run()
 
-    async def _abort(self) -> None:
-        """Stop a run that an extension started."""
-        # shortcut: such a run says nothing if it fails to save a message, so it seems to
-        # go on until Ctrl-C. Ask the session once it can tell whether it is idle.
-        await self._session.abort()
-        self._aborting = None
-        self._is_working = False
-        if not self._prompting:
+    def _wait_for_extension(self) -> None:
+        """See to the end of a run that an extension started."""
+
+        async def wait() -> None:
+            await self._session.wait_for_idle()
+            self._waiting = None
             self._end_run()
 
-    def _end_run(self, *, give_back: bool = True) -> None:
+        if not self._prompting and not self._waiting:
+            self._waiting = asyncio.create_task(wait())
+
+    def _end_run(self) -> None:
+        self._is_stopping = False
+        if not self._session.is_idle:
+            # An extension, or the user, has already started another one.
+            self._wait_for_extension()
+            return
         self._finish_line()
         self._tools.clear()
         self._progress.clear()
-        self._is_stopping = False
         self._stopped = time.monotonic()
-        if give_back:
-            self._give_back()
+        self._give_back()
         self._app.invalidate()
 
     def _give_back(self) -> None:
@@ -509,11 +514,12 @@ class Conversation:
 
     def _interrupt(self) -> None:
         now = time.monotonic()
-        if self._prompting or self._is_working:
+        if self._prompting or not self._session.is_idle:
             self._is_stopping = True
             self._give_back()
             if not self._prompting:
-                self._aborting = self._aborting or asyncio.create_task(self._abort())
+                self._wait_for_extension()
+                self._aborting = asyncio.create_task(self._session.abort())
             elif self._prompting.cancelling():
                 # Not at once, because two cancels at the same time count as one.
                 asyncio.get_running_loop().call_soon(self._prompting.cancel)
@@ -572,12 +578,7 @@ class Conversation:
                 "ansired",
             )
         elif event["type"] == "agent_start":
-            self._is_working = True
-        elif event["type"] == "agent_settled":
-            self._is_working = False
-            if not self._prompting:
-                # Otherwise the session goes on with what is queued.
-                self._end_run(give_back=event["aborted"])
+            self._wait_for_extension()
         elif event["type"] == "tool_execution_start":
             what = _describe_call(event["toolName"], event["args"])
             self._tools[event["toolCallId"]] = what
@@ -688,7 +689,7 @@ class Conversation:
             state = "Stopping, Ctrl-C to not wait for tools · "
             # The session offers that only to whoever sent the prompt.
             state = state if self._prompting else "Stopping · "
-        elif self._prompting or self._is_working:
+        elif self._prompting or not self._session.is_idle:
             state = "Working, Ctrl-C to stop · "
         else:
             state = ""

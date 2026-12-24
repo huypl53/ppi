@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
+from importlib.metadata import EntryPoint
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, overload
@@ -125,32 +126,37 @@ _modules = itertools.count(1)
 class EventBus:
     """Lets the extensions of a session talk to each other, on channels they agree on."""
 
-    def __init__(self, host: "ExtensionHost", name: str) -> None:
-        self._host = host
-        self._name = name
+    def __init__(self, api: "ExtensionAPI") -> None:
+        self._api = api
 
     def emit(self, channel: str, data: object = None) -> None:
         """Call the handlers of the channel. They get the same object, not a copy.
 
         Those that are not async have run when this returns. It does not wait for others.
         """
-        self._host.check()
-        self._host.publish(channel, data)
+        self._api._check()
+        self._api._host.publish(channel, data)
 
-    def on[H: Callable[[Any], object]](self, channel: str, /) -> Callable[[H], H]:
-        """Decorate a function to be called with all data sent on the channel.
+    def on(
+        self, channel: str, handler: Callable[[Any], object], /
+    ) -> Callable[[], None]:
+        """Call a function with all data sent on the channel.
 
-        It may be async. What still runs when the session closes is cancelled.
+        As in pi, this returns a function that ends that, so it is not a decorator. The
+        handler may be async. What still runs when the session closes is cancelled.
         """
+        if not callable(handler):
+            raise TypeError(f'events.on("{channel}") needs a function')
+        self._api._check()
+        handlers = self._api._host.channels.setdefault(channel, [])
+        registered = self._api, handler
+        handlers.append(registered)
 
-        def register(handler: H) -> H:
-            if not callable(handler):
-                raise TypeError(f'events.on("{channel}") needs a function')
-            self._host.check()
-            self._host.channels.setdefault(channel, []).append((self._name, handler))
-            return handler
+        def unsubscribe() -> None:
+            if registered in handlers:
+                handlers.remove(registered)
 
-        return register
+        return unsubscribe
 
 
 class ExtensionAPI:
@@ -169,9 +175,11 @@ class ExtensionAPI:
     """Shared by all extensions of the session."""
 
     def __init__(self, host: "ExtensionHost", name: str) -> None:
-        self.events = EventBus(host, name)
+        self.events = EventBus(self)
         self._host = host
         self._name = name
+        self._has_failed = False
+        """Whether it could not be loaded, and so must not do anything."""
         self._tools: dict[str, RegisteredTool] = {}
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
 
@@ -394,13 +402,16 @@ class ExtensionAPI:
         - `agent_start`, `agent_end`: only for information. They come again if queued
           messages go on after `agent_end`, or if the request is sent again because the
           provider failed for now. `input` and `before_agent_start` do not come again
-          then. `agent_settled` comes once, at the very end.
+          then. `agent_settled` comes once, at the very end. After an abort all handlers
+          share two seconds. If those of `turn_end` and `agent_end` use them up, no
+          extension gets `agent_settled`.
         - `turn_start`, `turn_end`: only for information. A turn is one answer and its
           tools.
         - `message_start`, `message_update`: only for information. `message_end`: return
           `{"message": {...}}` to replace the message before it is saved. It must keep
           its role, and the result of a tool its `toolCallId`. If the handler fails or is
-          interrupted, the message is saved as it was.
+          interrupted, the message is saved as it was. If you change a system message,
+          ppi, like pi, adds one with its own text again before the next turn.
         - `context`: before each request. Change `event["messages"]`, or return
           `{"messages": [...]}`, to send something else. The session stays as it is.
           System messages are not included.
@@ -441,7 +452,8 @@ class ExtensionAPI:
 
         While the agent works, `deliver_as` says when the model gets it: with `steer`
         before its next answer, with `followUp` once it would otherwise stop, and with
-        `nextTurn` together with the next prompt. With `trigger_turn=False` it is only
+        `nextTurn` together with the next prompt. As in pi, that one is lost if the
+        session closes before. With `trigger_turn=False` it is only
         added at the end of the turn, and does not make the agent go on.
 
         If the agent does not work, the message is added at once. The model answers it
@@ -465,6 +477,7 @@ class ExtensionAPI:
     def append_entry(self, custom_type: str, data: object = None) -> None:
         """Save data in the session. It must fit in JSON. The model does not see it.
 
+        `ctx.session.get_branch()` has it, also when the session is continued later.
         As with all entries, the file is only created with the first prompt.
         """
         if not isinstance(custom_type, str):
@@ -498,20 +511,29 @@ class ExtensionAPI:
 
         It does not raise if the program fails, takes too long or cannot be started. Pass
         `ctx.signal` so that it stops when the user interrupts. After that, and after
-        `timeout` seconds, it and all it started get one second to clean up.
+        `timeout` seconds, it and all it started get one second to clean up. The end of
+        the session stops it at once.
         """
-        self._host.check()
+        self._check()
         if isinstance(args, str):
             raise TypeError("exec needs a list of arguments, not one string")
         if timeout is not None and not timeout > 0:
             raise ValueError("The timeout must be more than 0 seconds")
-        return await _tools.execute(
-            [command, *args], cwd or self._host.cwd, signal, timeout
-        )
+        work = _tools.execute([command, *args], cwd or self._host.cwd, signal, timeout)
+        return await self._host.start(self, work)
+
+    def _check(self) -> None:
+        """Raise if the extension cannot use its API here and now."""
+        if self._has_failed:
+            raise PpiError(
+                "This extension could not be loaded, so it cannot do anything. Fix the "
+                "error that was reported for it."
+            )
+        self._host.check()
 
     @property
     def _session(self) -> "AgentSession":
-        self._host.check()
+        self._check()
         if not self._host.session:
             raise PpiError(
                 "The session does not exist while its extensions load. Do this in a "
@@ -565,12 +587,14 @@ class ExtensionHost:
         self._loop = asyncio.get_running_loop()
         self.cwd = cwd
         self.session: AgentSession | None = None
-        self.channels: dict[str, list[tuple[str, Callable[[Any], object]]]] = {}
-        self._tasks: set[asyncio.Task[None]] = set()
+        self.channels: dict[
+            str, list[tuple[ExtensionAPI, Callable[[Any], object]]]
+        ] = {}
+        self._tasks: dict[asyncio.Task[Any], ExtensionAPI] = {}
         self._closed = False
 
     def check(self) -> None:
-        """Raise if an extension cannot use its API here and now."""
+        """Raise if no extension can use its API here and now."""
         try:
             loop = asyncio.get_running_loop()
         except RuntimeError:
@@ -588,35 +612,37 @@ class ExtensionHost:
             )
 
     def publish(self, channel: str, data: object) -> None:
-        for name, handler in list(self.channels.get(channel, ())):
+        for api, handler in list(self.channels.get(channel, ())):
             try:
                 with contained():
                     result = handler(data)
             except Exception as error:  # noqa: BLE001
-                self.report(name, channel, error)
+                self.report(api._name, channel, error)
             else:
                 if isinstance(result, Awaitable):
-                    self.spawn(name, channel, call(lambda result=result: result))
+                    self._spawn(api, channel, call(lambda result=result: result))
 
-    def spawn(
-        self, name: str, doing: str, work: Coroutine[Any, Any, object]
-    ) -> asyncio.Task[None]:
-        """Run work of an extension until the session closes, and report its failure."""
+    def _spawn(
+        self, api: ExtensionAPI, doing: str, work: Coroutine[Any, Any, object]
+    ) -> None:
+        """Run work of an extension that nobody waits for, and report its failure."""
 
         async def run() -> None:
             try:
                 await work
             except Exception as error:  # noqa: BLE001
-                self.report(name, doing, error)
+                self.report(api._name, doing, error)
 
-        def finish(task: asyncio.Task[None]) -> None:
-            self._tasks.discard(task)
-            # If it did not start before it was cancelled.
-            work.close()
+        # If it did not start before it was cancelled.
+        self.start(api, run()).add_done_callback(lambda _: work.close())
 
-        task = asyncio.create_task(run())
-        self._tasks.add(task)
-        task.add_done_callback(finish)
+    def start[T](
+        self, api: ExtensionAPI, work: Coroutine[Any, Any, T]
+    ) -> asyncio.Task[T]:
+        """Run work of an extension. It is cancelled when the session closes."""
+        task = asyncio.create_task(work)
+        self._tasks[task] = api
+        task.add_done_callback(self._tasks.pop)
         return task
 
     def report(self, name: str, doing: str, error: Exception) -> None:
@@ -635,10 +661,15 @@ class ExtensionHost:
         if self._tasks:
             await asyncio.wait(self._tasks, timeout=seconds)
 
-    async def load(self, source: str | os.PathLike[str] | Extension) -> None:
+    async def load(
+        self, source: str | os.PathLike[str] | EntryPoint | Extension
+    ) -> None:
         """Add one extension, or report why that is not possible and add nothing."""
         if isinstance(source, str | os.PathLike):
             name = os.fspath(source)
+        elif isinstance(source, EntryPoint):
+            package = f"{source.dist.name}:" if source.dist else ""
+            name = f"{package}{source.name}"
         else:
             module = getattr(source, "__module__", "")
             name = f"{module}.{getattr(source, '__qualname__', repr(source))}"
@@ -646,8 +677,16 @@ class ExtensionHost:
         try:
             if isinstance(source, str | os.PathLike):
                 source = await _call(_from_file, name)
+            elif isinstance(source, EntryPoint):
+                source = await _call(source.load)
             await _call(source, api)
         except Exception as error:  # noqa: BLE001, one extension must not stop the agent
+            api._has_failed = True
+            for handlers in self.channels.values():
+                handlers[:] = [item for item in handlers if item[0] is not api]
+            for task, owner in self._tasks.items():
+                if owner is api:
+                    task.cancel()
             self._report(ExtensionError(name, None, error))
         else:
             self._loaded.append(api)
@@ -686,9 +725,7 @@ class ExtensionHost:
         """Returns whether a handler took care of the input, so nothing is sent."""
         for api, handler in self._handlers("input"):
             try:
-                decision = _INPUT.validate_python(
-                    await _call(handler, json_copy(event), ctx)
-                )
+                decision = _checked(_INPUT, await _call(handler, json_copy(event), ctx))
                 if decision and decision["action"] == "handled":
                     return True
                 if decision and decision["action"] == "transform":
@@ -711,9 +748,7 @@ class ExtensionHost:
                 # An earlier handler may have changed the active tools.
                 event["systemPrompt"] = current_prompt()
             try:
-                result = _START.validate_python(
-                    await _call(handler, json_copy(event), ctx)
-                )
+                result = _checked(_START, await _call(handler, json_copy(event), ctx))
                 if result and "message" in result:
                     changes.messages.append(new_message(result["message"]))
                 if result and "systemPrompt" in result:
@@ -777,7 +812,7 @@ class ExtensionHost:
                 "input": arguments,
             }
             try:
-                decision = _DECISION.validate_python(await _call(handler, event, ctx))
+                decision = _checked(_DECISION, await _call(handler, event, ctx))
                 blocked = bool(decision and decision["block"])
                 if not blocked:
                     # Checked after each handler, so that the next one, which may be a
@@ -807,11 +842,9 @@ class ExtensionHost:
             if not is_wanted():
                 break
             try:
-                patch = _PATCH.validate_python(
-                    await _call(handler, json_copy(event), ctx)
-                )
+                patch = _checked(_PATCH, await _call(handler, json_copy(event), ctx))
                 if patch:
-                    event = {**event, **json_copy(patch)}
+                    event = {**event, **patch}
             except Exception as error:  # noqa: BLE001
                 self._report(ExtensionError(api._name, "tool_result", error))
         return event

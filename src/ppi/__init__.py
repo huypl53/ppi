@@ -5,6 +5,7 @@ from ppi._extensions import EventBus, Extension, ExtensionAPI
 from ppi._models import Model, ModelCost, load_settings
 from ppi._session import AgentSession, create_agent_session
 from ppi._session_file import (
+    ReadonlySession,
     SessionInfo,
     fork_session,
     import_session,
@@ -101,6 +102,7 @@ __all__ = [
     "NewCustomMessage",
     "PpiError",
     "QueuedMessages",
+    "ReadonlySession",
     "SessionBusyError",
     "SessionClosedError",
     "SessionFileError",

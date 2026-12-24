@@ -10,7 +10,7 @@ from datetime import datetime
 from typing import cast
 
 from ppi._models import total_usage, unique_ids
-from ppi._session_file import Entry, content_text, session_name
+from ppi._session_file import Entry, content_text
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
@@ -37,7 +37,6 @@ class Restored:
     model: str | None = None
     """As provider/id."""
     thinking_level: str | None = None
-    name: str | None = None
 
 
 def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
@@ -63,7 +62,6 @@ def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
         usage=total_usage(spent),
         model=model,
         thinking_level=level,
-        name=session_name(entries),
     )
 
 

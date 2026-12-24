@@ -586,7 +586,6 @@ async def test_actions_refuse_what_they_cannot_do(server: FakeServer) -> None:
         def threaded(ctx: ToolContext) -> str:
             """Runs in a thread."""
             for action in (
-                ctx.abort,
                 lambda: pi.append_entry("x"),
                 lambda: pi.events.emit("x"),
                 pi.get_active_tools,
@@ -615,7 +614,7 @@ async def test_actions_refuse_what_they_cannot_do(server: FakeServer) -> None:
         ):
             with pytest.raises(ValueError, match=r'nothing"|"nextTurn"'):
                 action()
-    assert len(raised) == 4
+    assert len(raised) == 3
     assert all("another thread" in str(error) for error in raised)
     assert [role for role, _ in it.said][-1] == "assistant"
     for action in (
@@ -687,18 +686,16 @@ async def test_no_active_tools_at_all(server: FakeServer) -> None:
 async def test_extensions_talk_over_the_event_bus(server: FakeServer) -> None:
     heard: list[Any] = []
     apis: list[ExtensionAPI] = []
+    stops: list[Callable[[], None]] = []
 
     def one(pi: ExtensionAPI) -> None:
-        @pi.events.on("news")
-        def listen(data: Any) -> None:
-            heard.append(data)
-
-        pi.events.on("news")(lambda data: 1 / 0)
-
-        @pi.events.on("news")
         async def later(data: Any) -> None:
             await asyncio.sleep(0)
             heard.append("later")
+
+        stops.append(pi.events.on("news", heard.append))
+        pi.events.on("news", lambda data: 1 / 0)
+        pi.events.on("news", later)
 
     async with talk(one, apis.append) as it:
         data = object()
@@ -708,6 +705,11 @@ async def test_extensions_talk_over_the_event_bus(server: FakeServer) -> None:
         await until(lambda: len(heard) == 2)
         (error,) = it.errors
         assert "ZeroDivisionError" in str(error)
+        stops[0]()
+        stops[0]()
+        apis[0].events.emit("news", "more")
+        await until(lambda: len(heard) == 3)
+        assert heard == [data, "later", "later"]
 
 
 async def test_exec_runs_a_program(server: FakeServer, tmp_path: Path) -> None:
@@ -1106,11 +1108,12 @@ async def test_abort_prevents_or_ends_a_retry(
             if name == "wait" and not server.requests:
                 pi.events.emit("stop", ctx.abort)
 
-        @pi.events.on("stop")
         async def stop(abort: Callable[[], None]) -> None:
             await waits.wait()
             pi.send_user_message("queued", deliver_as="steer")
             abort()
+
+        pi.events.on("stop", stop)
 
         if name != "wait":
 
@@ -1216,3 +1219,448 @@ async def test_message_for_the_next_prompt_waits_until_it_is_saved(
         unsubscribe()
         await it.session.prompt("Go")
     assert asked(server, 0) == ["Go", "next"]
+
+
+@pytest.mark.parametrize("name", ["context", "message_end"])
+async def test_replaced_messages_keep_fields_that_ppi_does_not_know(
+    server: FakeServer, name: str
+) -> None:
+    source = Path(__file__).parent / "fixtures" / "pi-1.11.0" / "tool.jsonl"
+    before = source.read_text("utf-8")
+    assert "Milk" in before and "rawStopReason" in before
+    server.reply(*anthropic_reply("Milk again"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("context")
+        def hide(event: ContextEvent, ctx: ExtensionContext) -> ContextReplacement:
+            text = json.dumps(event["messages"]).replace("Milk", "***")
+            return {"messages": json.loads(text)}
+
+        @pi.on("message_end")
+        def replace(event: Any, ctx: ExtensionContext) -> MessageReplacement | None:
+            if name == "context" or event["message"]["role"] != "assistant":
+                return None
+            changed = json.loads(json.dumps(event).replace("Milk", "***"))["message"]
+            changed["content"][0]["mark"] = changed["mark"] = {"by": "me"}
+            return {"message": changed}
+
+    async with talk(extension, file=fork_session(source)) as it:
+        await it.session.prompt("More")
+    assert not it.errors
+    body = json.dumps(server.requests[0].body)
+    assert "***" in body and "Milk" not in body
+    assert "rawStopReason" not in body
+    if name == "message_end":
+        saved = it.entries[-1]["message"]
+        assert saved["mark"] == saved["content"][0]["mark"] == {"by": "me"}
+        assert it.said[-1] == ("assistant", "*** again")
+
+
+@pytest.mark.parametrize(
+    ("name", "result"),
+    [
+        ("input", {"action": "secret"}),
+        ("before_agent_start", {"message": message(cast(Any, {"a": "secret"}))}),
+        ("tool_call", {"block": "secret"}),
+        ("tool_result", {"content": "secret"}),
+        ("message_end", {"message": "secret"}),
+        ("context", {"messages": "secret"}),
+    ],
+)
+async def test_an_error_does_not_quote_what_a_handler_returned(
+    server: FakeServer, name: str, result: object
+) -> None:
+    server.reply(*anthropic_tools(("bash", {"command": "true"})))
+    server.reply(*anthropic_reply("Done"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        pi.on(cast(Any, name))(lambda event, ctx: result)
+
+    async with talk(extension) as it:
+        await it.session.prompt("Go")
+    assert it.errors
+    for error in it.errors:
+        assert "it did not return what it should" in str(error)
+        assert "secret" not in str(error)
+
+
+async def test_what_an_input_handler_sends_for_a_follow_up_is_answered(
+    server: FakeServer,
+) -> None:
+    waits = asyncio.Event()
+    server.reply(*anthropic_reply("One"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        async def expand(event: InputEvent, ctx: ExtensionContext) -> Any:
+            if event["text"] == "/wait":
+                await waits.wait()
+            if event["text"] == "/command":
+                pi.send_user_message("Expanded")
+            return {"action": "handled"} if event["text"][0] == "/" else None
+
+    async with talk(extension) as it:
+        prompt = asyncio.create_task(it.session.prompt("/wait"))
+        await asyncio.sleep(0)
+        await it.session.follow_up("/command")
+        waits.set()
+        await prompt
+        assert it.said == [("user", "Expanded"), ("assistant", "One")]
+
+
+@pytest.mark.parametrize("swallows", [True, False])
+async def test_after_an_abort_no_queued_message_is_taken(
+    server: FakeServer, swallows: bool
+) -> None:
+    """Whether the handler that looks at one just then goes on to the end or not."""
+    asked_about: list[str] = []
+    waits = asyncio.Event()
+    for _ in range(4):
+        server.reply(*anthropic_reply("Fine"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        async def look(event: InputEvent, ctx: ExtensionContext) -> Any:
+            asked_about.append(event["text"])
+            if event["text"] == "A" and not waits.is_set():
+                waits.set()
+                if swallows:
+                    await ctx.signal.wait()
+                else:
+                    await asyncio.sleep(60)
+            return {"action": "transform", "text": event["text"] + "!"}
+
+    async with talk(extension) as it:
+        prompt = asyncio.create_task(it.session.prompt("Go"))
+        await it.session.steer("A")
+        await it.session.steer("B")
+        await it.session.follow_up("C")
+        await waits.wait()
+        await it.session.abort()
+        await prompt
+        assert asked_about == ["Go", "A"]
+        first = "A!" if swallows else "A"
+        assert it.session.get_steering_messages() == [first, "B"]
+        assert it.session.get_follow_up_messages() == ["C"]
+        assert [text for role, text in it.said if role == "user"] == ["Go!"]
+        await it.session.prompt("On")
+        assert [text for role, text in it.said if role == "user"] == [
+            *("Go!", "On!", "A!", "B!", "C!")
+        ]
+
+
+async def test_an_abort_ends_a_chain_of_handled_messages(server: FakeServer) -> None:
+    count = 0
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        async def again(event: InputEvent, ctx: ExtensionContext) -> InputDecision:
+            nonlocal count
+            count += 1
+            await asyncio.sleep(0.001)
+            pi.send_user_message("again")
+            return {"action": "handled"}
+
+    async with talk(extension) as it:
+        prompt = asyncio.create_task(it.session.prompt("Go"))
+        await until(lambda: count > 5)
+        before = count
+        await it.session.abort()
+        await prompt
+        assert count <= before + 1
+        assert not it.session.messages
+
+
+async def test_an_extension_that_failed_to_load_can_do_nothing(
+    server: FakeServer,
+) -> None:
+    heard: list[Any] = []
+    apis: list[ExtensionAPI] = []
+    ended = asyncio.Event()
+
+    def bad(pi: ExtensionAPI) -> None:
+        async def slow(data: Any) -> None:
+            try:
+                await asyncio.sleep(60)
+            finally:
+                ended.set()
+
+        apis.append(pi)
+        pi.events.on("news", heard.append)
+        pi.events.on("early", slow)
+        pi.events.emit("early")
+
+        async def fail() -> None:
+            await asyncio.sleep(0)
+            raise ValueError("no")
+
+        return cast(None, fail())
+
+    def good(pi: ExtensionAPI) -> None:
+        pi.events.on("news", lambda data: heard.append("good"))
+
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            pi.events.emit("news", "bad")
+
+    async with talk(bad, good) as it:
+        assert heard == ["good"]
+        await asyncio.wait_for(ended.wait(), 5)
+        (pi,) = apis
+        for action in (
+            lambda: pi.send_user_message("x"),
+            lambda: pi.append_entry("x"),
+            lambda: pi.events.emit("news"),
+            lambda: pi.events.on("news", heard.append),
+        ):
+            with pytest.raises(PpiError, match="could not be loaded"):
+                action()
+        with pytest.raises(PpiError, match="could not be loaded"):
+            await pi.exec("true")
+        assert it.session.is_idle
+        (error,) = it.errors
+        assert error.event is None
+
+
+@pytest.mark.parametrize("persist", [True, False])
+async def test_a_program_waits_for_the_run_of_an_extension(
+    server: FakeServer, persist: bool
+) -> None:
+    barrier = Barrier()
+    server.reply(MESSAGE_START, barrier, *anthropic_reply("One")[1:])
+    server.reply(*anthropic_reply("Two"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            pi.send_user_message("Mine")
+
+    async with await create_agent_session(
+        extensions=[extension], persist=persist
+    ) as session:
+        assert not session.is_idle
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.05):
+                await session.wait_for_idle()
+        assert not session.is_idle
+        barrier.release()
+        await session.wait_for_idle()
+        assert session.is_idle
+        await session.wait_for_idle()
+        await session.prompt("Yours")
+        assert session.is_idle
+        texts = [
+            block["text"]
+            for message in session.messages
+            if message["role"] in ("user", "assistant")
+            for block in cast(Any, message["content"])
+        ]
+        assert texts == ["Mine", "One", "Yours", "Two"]
+
+
+@pytest.mark.parametrize("how", ["new", "memory", "continued", "forked"])
+async def test_an_extension_reads_its_session(server: FakeServer, how: str) -> None:
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    seen: list[Any] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        def data(ctx: ExtensionContext) -> list[Any]:
+            return [
+                entry["data"]
+                for entry in ctx.session.get_branch()
+                if entry["type"] == "custom" and entry["customType"] == "count"
+            ]
+
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            found = data(ctx)
+            pi.append_entry("count", len(found))
+            # Its own, and at once.
+            assert data(ctx) == [*found, len(found)]
+            # A change to the copy changes nothing else.
+            ctx.session.get_branch()[-1]["data"] = "changed"
+            assert data(ctx) == [*found, len(found)]
+            seen.append((found, ctx))
+
+        @pi.on("agent_settled")
+        def settled(event: Any, ctx: ExtensionContext) -> None:
+            pi.append_entry("count", "settled")
+            seen.append((data(ctx), ctx))
+
+    async with await create_agent_session(
+        extensions=[extension], persist=how != "memory", on_extension_error=fail_with
+    ) as first:
+        first.set_name("Shopping")
+        await first.prompt("Go")
+        file = first.session_file
+    assert [found for found, _ in seen] == [[], [0, "settled"]]
+    ctx: ExtensionContext = seen[-1][1]
+    assert ctx.model == first.model
+    assert (ctx.session.name, ctx.session.file) == ("Shopping", file)
+    branch = ctx.session.get_branch()
+    assert branch[-2]["message"]["content"][0]["text"] == "One"
+    if not file:
+        assert how == "memory" and ctx.session.id
+        return
+    header, *saved = entries(file)
+    assert (ctx.session.id, branch) == (header["id"], saved)
+    if how == "new":
+        return
+    if how == "forked":
+        file = fork_session(file)
+    seen.clear()
+    async with await create_agent_session(
+        extensions=[extension], session_file=file, on_extension_error=fail_with
+    ) as second:
+        found, ctx = seen[0]
+        assert found == [0, "settled"]
+        assert (ctx.session.name, ctx.session.file) == ("Shopping", second.session_file)
+        await second.prompt("More")
+    assert seen[1][0] == [0, "settled", 2, "settled"]
+    header, *saved = entries(file)
+    assert (ctx.session.id, ctx.session.get_branch()) == (header["id"], saved)
+
+
+def fail_with(error: ExtensionError) -> None:
+    raise error
+
+
+async def test_abort_of_a_context_ends_only_its_own_run(server: FakeServer) -> None:
+    contexts: list[ExtensionContext] = []
+    barrier = Barrier()
+    server.reply(*anthropic_reply("One"))
+    server.reply(MESSAGE_START, barrier, *anthropic_reply("Two")[1:])
+
+    def extension(pi: ExtensionAPI) -> None:
+        pi.on("agent_start")(lambda event, ctx: contexts.append(ctx))
+
+    async with talk(extension) as it:
+        await it.session.prompt("Go")
+        prompt = asyncio.create_task(it.session.prompt("On"))
+        await asyncio.to_thread(barrier.reached.wait, 5)
+        contexts[0].abort()
+        barrier.release()
+        await prompt
+        assert it.said[-1] == ("assistant", "Two")
+        assert it.entries[-1]["message"]["stopReason"] == "stop"
+    contexts[1].abort()
+
+
+async def test_a_tool_in_a_thread_can_abort(server: FakeServer) -> None:
+    server.reply(*anthropic_tools(("stop", {})))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        def stop(ctx: ToolContext) -> str:
+            """Stops the run."""
+            ctx.abort()
+            for _ in range(500):
+                if ctx.signal.cancelled:
+                    return "stopped"
+                time.sleep(0.01)
+            return "still going"
+
+    async with talk(extension) as it:
+        await it.session.prompt("Go")
+    assert ("toolResult", "stopped") in it.said
+    assert it.entries[-1]["message"]["stopReason"] == "aborted"
+    assert len(server.requests) == 1
+
+
+async def test_closing_ends_a_program_in_a_task_of_the_extension(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    tasks: list[asyncio.Task[Any]] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            work = pi.exec("sh", ["-c", f"echo $$ > {tmp_path}/pid; exec sleep 77"])
+            tasks.append(asyncio.create_task(work))
+
+    async with talk(extension):
+        await until(lambda: (tmp_path / "pid").exists())
+        await until((tmp_path / "pid").read_text)
+    pid = int((tmp_path / "pid").read_text())
+    with pytest.raises(ProcessLookupError):
+        os.kill(pid, 0)
+    await asyncio.wait(tasks, timeout=5)
+    assert tasks[0].cancelled()
+
+
+SWALLOWS = """
+import asyncio, time
+kept = []
+def extension(pi):
+    async def hang():
+        while True:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                pass
+
+    @pi.on("%s")
+    async def begin(event, ctx):
+        print("noted")
+        if "%s" == "thread":
+            await asyncio.to_thread(time.sleep, 60)
+        elif "%s" == "task":
+            kept.append(asyncio.create_task(hang()))
+        else:
+            await hang()
+"""
+
+
+@pytest.mark.parametrize("fails", [False, True])
+@pytest.mark.parametrize(
+    ("event", "what"),
+    [
+        ("session_start", "task"),
+        ("session_shutdown", "thread"),
+        ("session_shutdown", "handler"),
+    ],
+)
+def test_print_mode_ends_whatever_extensions_leave_behind(
+    server: FakeServer, event: str, what: str, fails: bool
+) -> None:
+    if fails:
+        error = {"type": "error", "error": {"type": "authentication_error"}}
+        server.reply(json.dumps(error), status=401)
+    else:
+        server.reply(*anthropic_reply("Hello"))
+    write("swallows.py", SWALLOWS % (event, what, what))
+    begin = time.monotonic()
+    result = run("-p", "Hi", "-e", "swallows.py")
+    assert time.monotonic() - begin < 15
+    assert result.returncode == int(fails)
+    assert result.stdout == ("" if fails else "Hello\n")
+    # What an extension prints is not lost, although Python does not end as usual.
+    assert "noted" in result.stderr
+
+
+@pytest.mark.parametrize("is_custom", [False, True])
+def test_print_mode_answers_the_prompt_after_that_of_an_extension(
+    server: FakeServer, is_custom: bool
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    send = (
+        'pi.send_message({"customType": "n", "content": "Mine", "display": True}, '
+        "trigger_turn=True)"
+        if is_custom
+        else 'pi.send_user_message("Mine")'
+    )
+    write(
+        "starts.py",
+        "def extension(pi):\n    @pi.on('session_start')\n"
+        f"    def start(event, ctx):\n        {send}\n",
+    )
+    result = run("-p", "Yours", "-e", "starts.py")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "One\nTwo\n", "")
+    (path,) = Path.home().rglob("*.jsonl")
+    role = "custom_message" if is_custom else "user"
+    assert said(entries(path)) == [
+        *((role, "Mine"), ("assistant", "One")),
+        *(("user", "Yours"), ("assistant", "Two")),
+    ]

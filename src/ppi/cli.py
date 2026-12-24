@@ -5,11 +5,11 @@ import os
 import re
 import signal
 import sys
-import threading
-from collections.abc import Callable
+import traceback
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from functools import partial
-from importlib.metadata import version
+from importlib.metadata import EntryPoint, version
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TextIO
 
@@ -28,6 +28,7 @@ from ppi import (
     load_settings,
     session_info,
 )
+from ppi_launcher._managed import package_extensions
 
 if TYPE_CHECKING:
     from ppi.interactive import Terminal
@@ -46,7 +47,9 @@ def main() -> int:
         # Until there is something to save, Ctrl-C ends us without a traceback.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     parser = argparse.ArgumentParser(
-        description="A small coding agent for the terminal."
+        prog="ppi",
+        description="A small coding agent for the terminal.",
+        epilog="`ppi install PATH` installs a package. See `ppi install --help`.",
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('ppi-agent')}"
@@ -120,6 +123,7 @@ def main() -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
+    extensions = [*args.extensions, *package_extensions()]
     terminal = None
     try:
         source = _session(args)
@@ -128,7 +132,14 @@ def main() -> int:
             from ppi.interactive import Terminal
 
             terminal = Terminal(answer)
-        return asyncio.run(
+    except PpiError as error:
+        _report(str(error))
+        return 1
+    except BrokenPipeError:
+        # Nobody can read what there is to choose from.
+        return 1
+    asyncio.run(
+        _answer_and_exit(
             _print_answer(
                 args.prompt or "",
                 answer,
@@ -138,16 +149,33 @@ def main() -> int:
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
-                extensions=args.extensions,
+                extensions=extensions,
             )
         )
+    )
+
+
+async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
+    """Exit at once when the work is done, and not when its extensions let go of us.
+
+    `asyncio.run` and Python would wait for their threads, and for tasks that swallow
+    being cancelled.
+    """
+    status = 1
+    try:
+        status = await work
     except PpiError as error:
         _report(str(error))
     except BrokenPipeError:
-        # The reader has gone. Python would fail again when it flushes stdout at exit.
-        if answer:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
-    return 1
+        # The reader has gone.
+        pass
+    except Exception:  # noqa: BLE001, a bug, which Python would show like this
+        traceback.print_exc()
+    # The answer is flushed as it is printed.
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(OSError, ValueError):
+            stream.flush()
+    os._exit(status)
 
 
 def _has_terminal() -> bool:
@@ -285,7 +313,7 @@ async def _print_answer(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str],
+    extensions: list[str | EntryPoint],
 ) -> int:
     # Dying at once would leave the shell commands of the agent running, and the end of
     # the conversation unsaved.
@@ -340,7 +368,7 @@ async def _print_answer(
         loop.add_signal_handler(number, stop)
         signal.signal(number, receive)
     try:
-        status = await _run_prompt(
+        return await _run_prompt(
             prompt,
             answer,
             terminal,
@@ -352,12 +380,6 @@ async def _print_answer(
             show_usage=show_usage,
             extensions=extensions,
         )
-        if terminal:
-            # Python would wait for the thread of a tool that hangs and was given up.
-            end = threading.Timer(STUCK_SECONDS, os._exit, [status])
-            end.daemon = True
-            end.start()
-        return status
     except asyncio.CancelledError:
         if not received:
             raise
@@ -369,7 +391,6 @@ async def _print_answer(
         for number in numbers:
             loop.remove_signal_handler(number)
             signal.signal(number, signal.SIG_DFL)
-    # Returning would first wait for the threads of tools that hang.
     _die(received[0])
 
 
@@ -392,7 +413,7 @@ async def _run_prompt(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str],
+    extensions: list[str | EntryPoint],
 ) -> int:
     unloaded: list[ExtensionError] = []
     answers: list[AssistantMessage] = []
@@ -447,6 +468,8 @@ async def _run_prompt(
             status = await Conversation(terminal, session).run()
         else:
             session.subscribe(partial(_print_event, answer))
+            # An extension may have started one of its own.
+            await session.wait_for_idle()
             await session.prompt(prompt)
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
@@ -503,3 +526,7 @@ def _describe(usage: Usage, prices_known: bool) -> str:
         f"Tokens: {read:,} input ({usage['cacheRead']:,} cached), "
         f"{usage['output']:,} output. Cost: {cost}"
     )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

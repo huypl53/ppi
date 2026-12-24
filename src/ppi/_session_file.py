@@ -13,7 +13,7 @@ from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import takewhile
 from pathlib import Path
-from typing import NoReturn
+from typing import Any, NoReturn
 
 from ppi._types import PpiError, SessionFileError
 
@@ -141,7 +141,7 @@ def fork_session(source: str | os.PathLike[str], entry_id: str | None = None) ->
                 "session_info() lists them."
             )
         kept = b"".join(line + b"\n" for line, _ in stored.branch(entry_id)[:-1])
-    path, header = _new_session(current_directory(), parentSession=str(source))
+    _, path, header = _new_session(current_directory(), parentSession=str(source))
     return _create(path, header + kept)
 
 
@@ -162,12 +162,20 @@ def import_session(source: str | os.PathLike[str]) -> Path:
 class SessionFile:
     """Appends entries to one file, which is created by the first saved entry.
 
-    From then on it is locked until `close()`.
+    From then on it is locked until `close()`. Without `persist` there is never a file,
+    and the entries are only kept here.
     """
 
-    def __init__(self, path: Path, cwd: str) -> None:
+    def __init__(
+        self, session_id: str, path: Path, cwd: str, *, persist: bool = True
+    ) -> None:
+        self.id = session_id
         self.path = path
         self.cwd = cwd
+        self.persist = persist
+        self.name: str | None = None
+        self.branch: list[Entry] = []
+        """The entries that lead to the last one, also those that are not saved yet."""
         self.lost_lines = 0
         self._descriptor: int | None = None
         self._size = 0
@@ -176,19 +184,17 @@ class SessionFile:
         self._unsaved = b""
 
     @classmethod
-    def new(cls, cwd: str) -> "SessionFile":
-        path, header = _new_session(cwd)
-        file = cls(path, cwd)
+    def new(cls, cwd: str, *, persist: bool = True) -> "SessionFile":
+        session_id, path, header = _new_session(cwd)
+        file = cls(session_id, path, cwd, persist=persist)
         file._unsaved = header
         return file
 
     @classmethod
-    def open(
-        cls, path: str | os.PathLike[str]
-    ) -> tuple["SessionFile", list[Entry], list[Entry]]:
+    def open(cls, path: str | os.PathLike[str]) -> tuple["SessionFile", list[Entry]]:
         """Continue a session. Nothing is written until an entry is appended.
 
-        Also returns all its entries, and those of them that lead to the last one.
+        Also returns all its entries, with those of other branches.
         """
         try:
             path = Path(path).resolve(strict=True)
@@ -214,10 +220,12 @@ class SessionFile:
                     f"{path} has version {stored.version} of the format, and ppi never "
                     "rewrites a session. Import it, and continue the copy."
                 )
-            file = cls(path, _directory(stored))
+            file = cls(str(stored.header["id"]), path, _directory(stored))
             file._ids = set(stored.by_id())
             file._leaf = stored.leaf()
-            branch = [entry for _, entry in stored.branch(file._leaf)]
+            file.branch = [entry for _, entry in stored.branch(file._leaf)]
+            entries = stored.entries()
+            file.name = session_name(entries)
         except BaseException:
             os.close(descriptor)
             raise
@@ -227,7 +235,7 @@ class SessionFile:
         if not stored.ends_with_newline:
             # A crash can leave half a line. It stays, and the next entry gets its own.
             file._unsaved = b"\n"
-        return file, stored.entries(), branch
+        return file, entries
 
     def close(self) -> None:
         """Let other processes have the file. Safe to repeat."""
@@ -249,26 +257,27 @@ class SessionFile:
         """
         while (entry_id := uuid.uuid4().hex[:8]) in self._ids:
             pass
-        data = self._unsaved + _line(
-            {
-                "type": kind,
-                "id": entry_id,
-                "parentId": self._leaf,
-                "timestamp": _now(),
-                **fields,
-            }
-        )
-        if save:
-            try:
-                self._write(data)
-            except OSError as error:
-                raise SessionFileError(
-                    f"Could not save the session to {self.path}: "
-                    f"{error.strerror or error}. Fix that, or do not save the session: "
-                    "use --no-session, or persist=False in the SDK."
-                ) from error
-            data = b""
-        self._unsaved = data
+        entry: Entry = {
+            "type": kind,
+            "id": entry_id,
+            "parentId": self._leaf,
+            "timestamp": _now(),
+            **fields,
+        }
+        if self.persist:
+            data = self._unsaved + _line(entry)
+            if save:
+                try:
+                    self._write(data)
+                except OSError as error:
+                    raise SessionFileError(
+                        f"Could not save the session to {self.path}: "
+                        f"{error.strerror or error}. Fix that, or do not save the "
+                        "session: use --no-session, or persist=False in the SDK."
+                    ) from error
+                data = b""
+            self._unsaved = data
+        self.branch.append(entry)
         self._ids.add(entry_id)
         self._leaf = entry_id
         return entry_id
@@ -305,6 +314,38 @@ class SessionFile:
             raise
         self._descriptor = descriptor
         self._size += len(data)
+
+
+class ReadonlySession:
+    """What an extension can read of its session. It always shows the present state."""
+
+    def __init__(self, file: SessionFile) -> None:
+        self._file = file
+
+    @property
+    def id(self) -> str:
+        return self._file.id
+
+    @property
+    def file(self) -> Path | None:
+        """None if the session is not saved. It exists once a prompt has been sent."""
+        return self._file.path if self._file.persist else None
+
+    @property
+    def name(self) -> str | None:
+        """What the user calls the session."""
+        return self._file.name
+
+    def get_branch(self) -> list[dict[str, Any]]:
+        """Copies of the entries that lead to the present, oldest first.
+
+        They are as in the session file, also those that are not saved yet. Those of
+        `append_entry` have the `type` "custom", a `customType`, and the `data`, unless it
+        was None.
+        """
+        # shortcut: copies the whole branch on each call, add a filter by type when long
+        # sessions make that slow.
+        return json.loads(json.dumps(self._file.branch))
 
 
 @dataclass
@@ -502,8 +543,8 @@ def _folder(cwd: str) -> Path:
     return _sessions() / f"--{name}--"
 
 
-def _new_session(cwd: str, **fields: object) -> tuple[Path, bytes]:
-    """The path and the header of a session that starts now."""
+def _new_session(cwd: str, **fields: object) -> tuple[str, Path, bytes]:
+    """The ID, the path and the header of a session that starts now."""
     session_id, timestamp = str(uuid.uuid4()), _now()
     header = {
         "type": "session",
@@ -514,7 +555,7 @@ def _new_session(cwd: str, **fields: object) -> tuple[Path, bytes]:
         **fields,
     }
     name = f"{re.sub('[:.]', '-', timestamp)}_{session_id}.jsonl"
-    return _folder(cwd) / name, _line(header)
+    return session_id, _folder(cwd) / name, _line(header)
 
 
 def _make_folder(path: Path) -> None:

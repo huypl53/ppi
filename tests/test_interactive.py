@@ -266,8 +266,7 @@ def test_tools_are_shown_with_their_outcome(server: FakeServer) -> None:
     with opened() as window:
         window.send("Go")
         window.wait("✗ read gone limit=5")
-        shown = window.wait("No such file")
-        assert "… read" not in shown
+        shown = window.wait(lambda text: "No such" in text and "… read" not in text)
         assert f"… bash {command}\n\n>\nWorking" in shown
         Path("go").touch()
         shown = window.wait("Done")
@@ -522,6 +521,60 @@ def test_run_that_an_extension_starts_is_shown_and_can_be_stopped(
         window.wait("Fine")
         window.wait_until_idle()
     assert asked(server) == ["By itself", "Queued"]
+
+
+def test_run_that_starts_with_the_session_is_shown(server: FakeServer) -> None:
+    code = """
+def extension(pi):
+    @pi.on("session_start")
+    def start(event, ctx):
+        pi.send_user_message("By itself")
+"""
+    Path("starts.py").write_text(code, encoding="utf-8")
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    server.reply(*anthropic_reply("Fine"))
+    with opened("-e", "starts.py") as window:
+        shown = window.wait("Hel")
+        assert shown.count("> By itself") == 1
+        window.send("Queued")
+        window.wait("Steering: Queued")
+        window.type(CTRL_C)
+        window.wait("Interrupted.")
+        assert "\n> Queued\nanthropic" in window.wait_until_idle()
+        window.type("\r")
+        window.wait("Fine")
+    assert asked(server) == ["By itself", "Queued"]
+
+
+CLINGS = """
+import asyncio, threading, time
+
+def extension(pi):
+    threading.Thread(target=time.sleep, args=(60,)).start()
+
+    @pi.on("session_shutdown")
+    async def cling(event, ctx):
+        while True:
+            try:
+                await asyncio.sleep(60)
+            except asyncio.CancelledError:
+                pass
+"""
+
+
+@pytest.mark.parametrize("how", ["/quit", "SIGTERM"])
+def test_extensions_cannot_keep_us_from_leaving(server: FakeServer, how: str) -> None:
+    Path("clings.py").write_text(CLINGS, encoding="utf-8")
+    with opened("-e", "clings.py") as window:
+        began = time.monotonic()
+        if how == "/quit":
+            window.send("/quit")
+            assert window.leave() == 0
+        else:
+            os.kill(window.pid, signal.SIGTERM)
+            assert window.leave() == 143
+        assert time.monotonic() - began < 5
+        assert window.is_as_before()
 
 
 @pytest.mark.parametrize("how", ["SIGTERM", "SIGHUP", "terminal", "/quit"])
