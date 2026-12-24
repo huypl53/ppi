@@ -61,22 +61,24 @@ class ExtensionUI(UserInterface):
         user: UserInterface | None,
         signal: CancelSignal,
         turn: asyncio.Lock,
-        statuses: set[str],
+        statuses: set[str] | None,
         is_replaced: Callable[[], bool],
         record: Callable[..., bool],
         can_redact_results: Callable[[], bool],
     ) -> None:
         """`turn` is held while a dialog is open. All contexts of a session share it.
 
-        They also share `statuses`, the keys of those in view. Nothing is shown any more
-        once a reload has replaced the extension.
+        They also share `statuses`, the keys of those in view. It is None in a child
+        session, whose user interface can be that of its parent: its texts would replace
+        those of the parent, which has the same extensions. Nothing is shown any more once
+        a reload has replaced the extension.
 
         `record` gets the kind and the fields of an entry for the audit, and returns
         whether it was recorded. `can_redact_results` tells whether an extension may take
         something out of what a tool returns.
         """
         self._user = user or UserInterface()
-        self._has_user = user is not None
+        self.has_user = user is not None
         self._signal = signal
         self._turn = turn
         self._statuses = statuses
@@ -100,6 +102,8 @@ class ExtensionUI(UserInterface):
         self._tell(self._keep_status, _text(key, "The key"), text)
 
     def _keep_status(self, key: str, text: str | None) -> None:
+        if self._statuses is None:
+            return
         (self._statuses.discard if text is None else self._statuses.add)(key)
         self._user.set_status(key, text)
 
@@ -149,7 +153,9 @@ class ExtensionUI(UserInterface):
 
         def tell() -> None:
             if not self._is_replaced():
-                function(*args)
+                # As with a dialog. It can also be the interface of a parent session.
+                with _audit.acting({}):
+                    function(*args)
 
         if is_here:
             tell()
@@ -172,21 +178,30 @@ class ExtensionUI(UserInterface):
         def may_quote() -> bool:
             return _audit.may_quote(can_redact_results=self._can_redact_results())
 
+        shown_for = None if _audit.actor() else _audit.outcomes.get()
+        """If a child session asks through us. It records the dialog itself, and it alone
+        knows what must not be quoted."""
+        seen: list[str] = []
+
         def note(outcome: str, **more: object) -> bool:
+            if shown_for is not None:
+                shown_for.append(outcome)
+                return True
             texts = asked if may_quote() else {"isTextOmitted": True}
             return self._record(
                 "dialog", dialog=dialog, **texts, outcome=outcome, **more
             )
 
-        if not self._has_user or self._signal._ended.is_set():
+        if not self.has_user or self._signal._ended.is_set():
             if (unseen := (_audit.actor(), dialog, asked)) not in self._unasked:
                 self._unasked.append(unseen)
-                note("ended" if self._has_user else "no_user")
+                note("ended" if self.has_user else "no_user")
             # An extension that asks until it gets an answer must not block the event loop.
             await asyncio.sleep(0)
             return None
 
         async def ask() -> T | None:
+            _audit.outcomes.set(seen)
             async with self._turn:
                 # It can have ended while this waited.
                 return None if self._signal._ended.is_set() else await question()
@@ -208,7 +223,8 @@ class ExtensionUI(UserInterface):
             asking.cancel()
             ended.cancel()
         if answer is None:
-            note("ended" if self._signal._ended.is_set() else "dismissed")
+            is_over = self._signal._ended.is_set()
+            note("ended" if is_over else seen[-1] if seen else "dismissed")
             return None
         given: dict[str, object] = {}
         if isinstance(answer, bool) or may_quote():

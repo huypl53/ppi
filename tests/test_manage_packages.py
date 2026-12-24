@@ -10,7 +10,7 @@ import sys
 from pathlib import Path
 
 import pytest
-from fake_server import Barrier, FakeServer, anthropic_reply
+from fake_server import Barrier, FakeServer, anthropic_reply, anthropic_tools
 from test_cli import PPI, run
 from test_packages import (
     ENTRY,
@@ -25,6 +25,7 @@ from test_packages import (
     settings,
     snapshot,
     use,
+    wait_for,
     wheels,
 )
 from wheels import agent_wheel, simple_wheel
@@ -319,6 +320,60 @@ def test_a_running_session_keeps_its_environment(
     done("update")
     assert old not in environments(ppi_home)
     assert len(environments(ppi_home)) == 1
+
+
+def test_a_child_session_after_its_packages_are_gone(
+    server: FakeServer, tmp_path: Path, ppi_home: Path
+) -> None:
+    """The model delegates after another process has updated and removed the package."""
+    code = """
+def extension(pi):
+    @pi.on("tool_call")
+    def gate(event, ctx):
+        if event["toolName"] == "bash":
+            return {"block": True, "reason": "The gate"}
+
+    @pi.register_tool
+    async def delegate() -> str:
+        "Hand over."
+        async with await pi.create_child_session() as child:
+            await child.prompt("/hello Ann")
+            return "Handed over"
+"""
+    repository = make_guide(tmp_path / "guide")
+    entry = f'{ENTRY}gate = "guide:extension"\n' + GUIDANCE.format(name="guide")
+    make_package(repository, "guide", code=code, entry=entry)
+    commit(repository)
+    done("install", f"git:file://{repository}")
+    [old] = environments(ppi_home)
+    barrier = Barrier()
+    server.reply(barrier, *anthropic_tools(("delegate", {})))
+    with subprocess.Popen(
+        [PPI, "-p", "Go"], stdout=subprocess.PIPE, stderr=subprocess.PIPE, text=True
+    ) as process:
+        wait_for(lambda: bool(server.requests))
+        make_package(repository, "guide", code="def extension(pi): ...", entry=entry)
+        commit(repository)
+        done("update")
+        done("remove", f"git:file://{repository}")
+        assert environments(ppi_home) == [old]
+        system = json.dumps(server.requests[0].body["system"])
+        skill = system.partition("<location>")[2].partition("</location>")[0]
+        assert old in skill
+        calls = ("bash", {"command": "touch made"}), ("read", {"path": skill})
+        server.reply(*anthropic_tools(*calls))
+        server.reply(*anthropic_reply("Child is done"))
+        server.reply(*anthropic_reply("Done"))
+        barrier.release()
+        output, errors = process.communicate(timeout=60)
+    assert (process.returncode, output) == (0, "Done\n"), errors
+    child = server.requests[1].body
+    assert "How to greet" in json.dumps(child["system"])
+    assert "Say hello to Ann." in json.dumps(child["messages"])
+    results = json.dumps(server.requests[2].body["messages"][-1])
+    assert "The gate" in results
+    assert "Be kind." in results
+    assert not (tmp_path / "project" / "made").exists()
 
 
 def test_killed_between_the_environment_and_the_settings(

@@ -14,6 +14,7 @@ from fake_server import FakeServer, anthropic_reply, openai_reply
 from test_cli import run
 from test_interactive import CTRL_C, PPI, opened, started
 from test_resume import user, write
+from wheels import put_package
 
 from ppi import (
     PpiError,
@@ -81,12 +82,10 @@ async def test_sdk_loads_in_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make(tmp_path / "installed" / "ppi_test_package.py", leaves("package"))
-    info = tmp_path / "installed" / "ppi_test-1.0.dist-info"
-    make(info / "METADATA", "Metadata-Version: 2.1\nName: ppi-test\nVersion: 1.0\n")
+    files = {"ppi_test_package.py": leaves("package")}
     entry = "[ppi.extensions]\none = ppi_test_package:extension\n"
-    make(info / "entry_points.txt", entry)
-    monkeypatch.syspath_prepend(tmp_path / "installed")
+    folder = put_package(tmp_path / "installed", "ppi-test", files, entry)
+    monkeypatch.syspath_prepend(folder)
     async with await create_agent_session(
         extensions=[one_of_each],
         discover=True,

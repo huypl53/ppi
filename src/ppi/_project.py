@@ -27,7 +27,13 @@ from ppi._guidance import (
     find_templates,
     is_same,
 )
-from ppi._local import find_extensions
+from ppi._local import (
+    BUILTIN,
+    ExtensionFile,
+    builtin_extension,
+    enabled_extensions,
+    find_extensions,
+)
 from ppi._models import Models, load_settings, project_settings
 from ppi._types import PpiError, SettingsError
 from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder_of
@@ -35,7 +41,7 @@ from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder
 if TYPE_CHECKING:
     from ppi._extensions import Extension
 
-type Source = Extension | str | os.PathLike[str] | EntryPoint
+type Source = Extension | EntryPoint | ExtensionFile
 
 
 @dataclass(frozen=True)
@@ -66,19 +72,30 @@ class Resources:
         self,
         cwd: str,
         settings: Mapping[str, object] | None,
-        extensions: Sequence[Source],
+        extensions: Sequence[Source | str | os.PathLike[str]],
         packages: Sequence[str],
         discover: bool,
         trust: bool | TrustChooser,
     ) -> None:
         self._cwd = cwd
         self._settings = settings
-        self._given = list(extensions)
+        self._given: list[Source] = []
+        self._builtin: list[EntryPoint] = []
+        for item in extensions:
+            if isinstance(item, str) and item.startswith(BUILTIN):
+                self._builtin.append(builtin_extension(item))
+            elif isinstance(item, str | os.PathLike):
+                path = Path(item).expanduser().absolute()
+                self._given.append(ExtensionFile(os.fspath(item), path))
+            else:
+                self._given.append(item)
         self._packages = [entry for name in packages for entry in _contents(name)]
         self._discover = discover
         self._trust = trust
         self.is_trusted = trust is True
         """Whether the user has approved the project, as of the last start or reload."""
+        self._found: Mapping[str, object] = {}
+        """The settings of then."""
         self.guidance = Guidance()
         """Without `discover` it stays as it is, for a session that got it from another."""
 
@@ -89,24 +106,27 @@ class Resources:
         """
         found = list(self._given)
         settings = self._settings
+        is_trusted = self.is_trusted
         guidance = self.guidance
         if self._discover:
+            if settings is None:
+                # First, because if they are damaged the question would be in vain.
+                settings = load_settings()
             guidance = Guidance()
             project, problem = _look_into(
-                self._cwd, guidance, with_settings=settings is None
+                self._cwd, guidance, with_settings=self._settings is None
             )
             if callable(self._trust):
                 # Each time, because the decision can have changed.
-                self.is_trusted = (
+                is_trusted = (
                     bool(project.resources) and await call(self._trust, project) is True
                 )
-            if self.is_trusted and problem:
+            if is_trusted and problem:
                 raise problem
-            resources = project.resources if self.is_trusted else ()
-            if settings is None:
-                settings = load_settings()
-                for path in _of_kind(resources, "settings"):
-                    settings = project_settings(settings, path)
+            resources = project.resources if is_trusted else ()
+            # None if the settings were given.
+            for path in _of_kind(resources, "settings"):
+                settings = project_settings(settings, path)
             found += self._local(_of_kind(resources, "extension"))
             self._load(guidance, project.path, resources)
         elif self._packages:
@@ -114,10 +134,15 @@ class Resources:
             guidance.load_skills(self._of_packages(SKILLS, guidance.warnings))
             guidance.load_templates(self._of_packages(PROMPTS, guidance.warnings))
         found += [entry for entry in self._packages if entry.group == EXTENSIONS]
-        models = Models(settings or {})
+        settings = settings or {}
+        models = Models(settings)
+        builtin = dict.fromkeys([*self._builtin, *enabled_extensions(settings)])
         # The last step, because after a failure the session goes on as it was.
+        self.is_trusted = is_trusted
+        self._found = settings
         self.guidance = guidance
-        return models, found
+        # Last, so that any other extension can replace their tools.
+        return models, [*found, *builtin]
 
     def _of_packages(self, group: str, warnings: list[str]) -> list[Path]:
         find = find_skills if group == SKILLS else find_templates
@@ -159,17 +184,25 @@ class Resources:
         if _of_kind(approved, "instructions"):
             guidance.load_instructions(user, Path(project), is_approved=True)
 
-    def _local(self, project: list[Path]) -> Iterator[Path]:
+    def for_child(self, extensions: Sequence[Source]) -> "Resources":
+        """The same for a child session, with these extensions and no built-in ones."""
+        found = self._found
+        settings = {key: found[key] for key in found if key != "extensions"}
+        child = Resources(self._cwd, settings, extensions, (), False, self.is_trusted)
+        child.guidance = self.guidance
+        return child
+
+    def _local(self, project: list[Path]) -> Iterator[ExtensionFile]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
         seen = {
-            _identity(_file(item))
+            _identity(_file(item.path))
             for item in self._given
-            if isinstance(item, str | os.PathLike)
+            if isinstance(item, ExtensionFile)
         }
         for path in (*project, *find_extensions(_global_folder() / "extensions")):
             if (identity := _identity(path)) not in seen:
                 seen.add(identity)
-                yield path
+                yield ExtensionFile(str(path), path)
 
 
 def _contents(package: str) -> list[EntryPoint]:
@@ -252,8 +285,7 @@ def _look_into(
     return ProjectInfo(str(path), tuple(resources)), problem
 
 
-def _file(given: str | os.PathLike[str]) -> Path:
-    path = Path(given).expanduser()
+def _file(path: Path) -> Path:
     return path / "__init__.py" if path.is_dir() else path
 
 

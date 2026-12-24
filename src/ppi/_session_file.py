@@ -184,11 +184,26 @@ class SessionFile:
         self._ids: set[str] = set()
         self._leaf: str | None = None
         self._unsaved = b""
+        self._has_own_folder = False
 
     @classmethod
-    def new(cls, cwd: str, *, persist: bool = True) -> "SessionFile":
-        path, header = _new_session(cwd)
+    def new(
+        cls,
+        cwd: str,
+        *,
+        persist: bool = True,
+        folder: Path | None = None,
+        **fields: object,
+    ) -> "SessionFile":
+        """`folder` is another place than the usual one, and is created with its parents.
+
+        The header gets the fields.
+        """
+        path, header = _new_session(cwd, **fields)
+        if folder:
+            path = Path(cwd, folder.expanduser(), path.name)
         file = cls(json.loads(header), path, cwd, persist=persist)
+        file._has_own_folder = bool(folder)
         file._unsaved = header
         return file
 
@@ -306,7 +321,7 @@ class SessionFile:
     def _write(self, data: bytes) -> None:
         descriptor = self._descriptor
         if descriptor is None:
-            _make_folder(self.path)
+            _make_folder(self.path, with_parents=self._has_own_folder)
             flags = os.O_WRONLY | os.O_APPEND | os.O_CREAT | os.O_EXCL
             descriptor = os.open(self.path, flags, 0o600)
         else:
@@ -579,9 +594,10 @@ def _new_session(cwd: str, **fields: object) -> tuple[Path, bytes]:
     return _folder(cwd) / name, _line(header)
 
 
-def _make_folder(path: Path) -> None:
-    # Sessions can hold secrets, so only the owner may read them.
-    for folder in reversed(path.parents[:3]):
+def _make_folder(path: Path, *, with_parents: bool = False) -> None:
+    # Sessions can hold secrets, so only the owner may read them. Without a home directory
+    # something is wrong, so that is not created.
+    for folder in reversed(path.parents if with_parents else path.parents[:3]):
         folder.mkdir(mode=0o700, exist_ok=True)
 
 

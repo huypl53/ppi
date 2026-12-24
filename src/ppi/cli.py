@@ -25,6 +25,7 @@ from ppi import (
     ProjectInfo,
     ResourceKind,
     SessionInfo,
+    SettingsError,
     ThinkingLevel,
     Usage,
     create_agent_session,
@@ -138,7 +139,8 @@ def main() -> int:
         default=[],
         dest="extensions",
         metavar="FILE",
-        help="load an extension from a Python file (can be repeated)",
+        help="load an extension from a Python file, or turn on a built-in one with "
+        "builtin:NAME (can be repeated)",
     )
     parser.add_argument(
         *("-a", "--approve"),
@@ -239,7 +241,12 @@ def _may_have_flags(args: argparse.Namespace) -> bool:
     if args.extensions or args.session or args.source or installed_packages():
         return True
     folders = (Path.home(), Path.cwd())
-    return any(os.path.lexists(folder / ".ppi" / "extensions") for folder in folders)
+    # The settings can turn on built-in extensions.
+    return any(
+        os.path.lexists(folder / ".ppi" / name)
+        for folder in folders
+        for name in ("extensions", "settings.json")
+    )
 
 
 def _checked_prompt(
@@ -287,21 +294,25 @@ async def _help(
         _write(answer, parser.format_help())
         raise SystemExit(0)
 
-    try:
-        # Never created, because it is only for the flags.
-        await create_agent_session(
-            # The help must work with settings that are damaged.
-            settings={},
-            persist=False,
-            extensions=extensions,
-            on_extension_error=lambda error: _report(str(error)),
-            flags=show,
-            discover=True,
-            trust_project=approve or partial(_choose_trust, None, set()),
-            packages=installed_packages(),
-        )
-    except PpiError as error:
-        _report(str(error))
+    # The help must also work with settings that are damaged.
+    for settings in (None, {}):
+        try:
+            # Never created, because it is only for the flags.
+            await create_agent_session(
+                settings=settings,
+                persist=False,
+                extensions=extensions,
+                on_extension_error=lambda error: _report(str(error)),
+                flags=show,
+                discover=True,
+                trust_project=approve or partial(_choose_trust, None, set()),
+                packages=installed_packages(),
+            )
+        except SettingsError as error:
+            _report(str(error))
+        except PpiError as error:
+            _report(str(error))
+            break
     _write(answer, parser.format_help())
     return 0
 

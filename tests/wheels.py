@@ -42,6 +42,20 @@ def simple_wheel(
     return write_wheel(folder, f"{name}-{version}", "py3-none-any", data)
 
 
+def put_package(
+    folder: Path, name: str, files: Mapping[str, str], entries: str
+) -> Path:
+    """Put it into a directory for `sys.path`, as an installation does."""
+    info = f"{name.replace('-', '_')}-1.0.dist-info"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+    declared = {f"{info}/METADATA": metadata, f"{info}/entry_points.txt": entries}
+    for file, text in {**files, **declared}.items():
+        path = folder / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return folder
+
+
 def dependency_wheels(folder: Path) -> None:
     """The dependencies of ppi, for the Python that runs the tests."""
     for dist in _dependencies("ppi-agent", set()):
