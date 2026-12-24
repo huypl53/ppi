@@ -7,6 +7,7 @@ import re
 import signal
 import sys
 import traceback
+from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import partial
@@ -45,9 +46,30 @@ STUCK_SECONDS = 1.0
 LISTED_FILES = 10
 """How many files of a project are named, so that the question fits in a small window."""
 
+_KINDS: dict[str, str] = {
+    "settings": "settings",
+    "extension": "extensions",
+    "skill": "skills",
+    "prompt": "prompt templates",
+    "instructions": "instructions",
+}
+_RISKS: dict[str, str] = {
+    "extension": "Extensions run with all the rights of your user account, and can "
+    "import more files.",
+    "settings": "Settings can choose where your messages and API keys go.",
+    "skill": "Skills tell the model what to do and which programs to run.",
+    "prompt": "Prompt templates are sent when you use their command.",
+    "instructions": "Instructions that are a link send another file to the model.",
+}
+"""What the user should know about each kind before a yes."""
+
 _FLAG = "flag "
 """What the names of extension flags begin with among the arguments."""
 
+_SKILL = re.compile(
+    r'<skill name="([^"\n]+)" location="[^"\n]+">\n.*?\n</skill>(?:\n\n(.+))?',
+    re.DOTALL,
+)
 _CONTROL = re.compile(
     r"\x1b\[[0-9;:]*m|"
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
@@ -135,7 +157,8 @@ def main() -> int:
     parser.add_argument(
         *("-a", "--approve"),
         action="store_true",
-        help="load the extensions and settings of this project, for this run only",
+        help="load the extensions, settings, skills and prompt templates of this "
+        "project, for this run only",
     )
     parser.add_argument(
         "--mode",
@@ -309,6 +332,7 @@ async def _choose_trust(
         dialogs.notify(text, "warning") if dialogs else _report(text)
 
     path, files = _quoted(project.path, 400), _list_files(project)
+    kinds = {resource.kind for resource in project.resources}
     decision = None
     try:
         decision = load_project_trust(project.path)
@@ -323,8 +347,7 @@ async def _choose_trust(
         decision = await dialogs.confirm(
             "This project wants to load these files:",
             f"{files}\n"
-            "Extensions run with all the rights of your user account, and can import "
-            "more files. Settings can choose where your messages and API keys go. "
+            f"{' '.join(_RISKS[kind] for kind in _RISKS if kind in kinds)} "
             "Read them first. The answer is remembered, also for later changes to the "
             "project and for the directories inside of it.\n"
             # Last, because this is what surely stays in view.
@@ -352,14 +375,16 @@ async def _choose_trust(
 def _list_files(project: ProjectInfo) -> str:
     """The files, each on a line of its own, whatever a hostile project calls them."""
     lines = []
-    for path in project.resources[:LISTED_FILES]:
+    for resource in project.resources[:LISTED_FILES]:
+        path = resource.path
         name, target = os.path.relpath(path, project.path), os.path.realpath(path)
         if target == str(path):
             lines.append(f"  {_quoted(name, 76)}")
         else:
             lines.append(f"  {_quoted(name, 36)} -> {_quoted(target, 36)}")
-    if hidden := len(project.resources) - len(lines):
-        lines.append(f"  and {hidden} more in {Path('.ppi', 'extensions')}")
+    if hidden := Counter(item.kind for item in project.resources[LISTED_FILES:]):
+        counts = ", ".join(f"{_KINDS[kind]}: {hidden[kind]}" for kind in hidden)
+        lines.append(f"  and {hidden.total()} more ({counts})")
     return "\n".join(lines)
 
 
@@ -491,7 +516,14 @@ def _quoted(text: str, length: int) -> str:
 
 def _one_line(text: str) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    return printable(" ".join(text[:500].split())[:80])
+    return printable(" ".join(as_typed(text)[:500].split())[:80])
+
+
+def as_typed(text: str) -> str:
+    """A message of the user, with the command of a skill instead of the whole skill."""
+    if match := _SKILL.fullmatch(text):
+        return " ".join(filter(None, (f"/skill:{match[1]}", match[2])))
+    return text
 
 
 def printable(text: str) -> str:
@@ -749,6 +781,8 @@ async def _run_prompt(
             session.set_name(name)
             for copy, size in before.items():
                 unused[copy] += copy.stat().st_size - size
+        for warning in session.warnings:
+            _report(f"Warning: {warning}")
         warned: set[str] = set()
         _warn_about_prices(session.model, warned)
         if session.lost_lines:

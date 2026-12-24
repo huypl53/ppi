@@ -48,6 +48,7 @@ from ppi._extensions import (
     Flags,
     Notice,
 )
+from ppi._guidance import Guidance
 from ppi._http import ReplyEnd
 from ppi._models import (
     Model,
@@ -85,6 +86,7 @@ from ppi._types import (
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    TextContent,
     ThinkingLevel,
     ToolCall,
     ToolExecutionEnd,
@@ -193,10 +195,15 @@ async def create_agent_session(
     have loaded, and returns the values.
 
     With `discover`, the extensions in `~/.ppi/extensions` load after those in
-    `extensions`, and without `settings` the user's settings file is read. A project can
-    have both too, in its own `.ppi`, but these files can run any code and send your keys
-    anywhere. So they are only used with `trust_project`: its extensions load before those
-    of the user, and its settings win. `trust_project` can be a function, which may be
+    `extensions`, and without `settings` the user's settings file is read. The model is
+    told of the skills in `~/.ppi/skills` and `~/.agents/skills`, and gets the
+    instructions in the `AGENTS.md` or `CLAUDE.md` of `~/.ppi`, the directory of the
+    session and all above it. The prompt templates in `~/.ppi/prompts` become commands.
+    `warnings` of the session tells which of these files cannot be used.
+    A project can have all of them too, in its own `.ppi` and `.agents`, but these files
+    can run any code, send your keys anywhere and mislead the model. So, except for
+    instructions, they are only used with `trust_project`: its extensions load before
+    those of the user, and its settings, skills and templates win. `trust_project` can be a function, which may be
     async. If the project has something to load, it gets a `ProjectInfo` and returns
     whether the user approves. Only True is a yes. A reload calls it again.
     `load_project_trust` and `save_project_trust` remember what the user decided.
@@ -277,6 +284,8 @@ class _Queued:
     """The one that sent it, if it was not the user."""
     is_seen: bool = False
     """Whether the `input` handlers are done with it."""
+    typed: list[TextContent] | None = None
+    """What called the skill or prompt template that is in the message now."""
 
 
 @dataclass
@@ -519,8 +528,11 @@ class AgentSession:
         As in pi, a text such as "/name and arguments" runs that command of an extension
         instead, also while the agent works, and returns once the command has. A command
         can start the agent: `wait_for_idle()` then waits for it. What goes wrong in it is
-        reported to `on_extension_error`. If no extension has such a command, the text
-        is a message like any other.
+        reported to `on_extension_error`.
+
+        If no extension has such a command, "/skill:name" sends the text of that skill,
+        and "/name" that of a prompt template, with the arguments filled in. This also
+        works for messages that are queued. Any other text is a message as it is.
         """
         if self._closed:
             raise SessionClosedError(
@@ -626,8 +638,24 @@ class AgentSession:
 
     @property
     def commands(self) -> list[CommandInfo]:
-        """The slash commands of the extensions. `prompt` runs them."""
-        return [info for info, _ in self._extensions.commands().values()]
+        """The slash commands of extensions, skills and prompt templates.
+
+        `prompt` runs them. Those of extensions win over others of the same name.
+        """
+        commands = {
+            name: info for name, (info, _) in self._extensions.commands().items()
+        }
+        for name, description, resource in self._resources.guidance.commands():
+            commands.setdefault(name, CommandInfo(name, description, "", resource))
+        return list(commands.values())
+
+    @property
+    def warnings(self) -> list[str]:
+        """Which instructions, skills and prompt templates were left out, and why.
+
+        This is as of the last start or reload, so warn your users after both.
+        """
+        return list(self._resources.guidance.warnings)
 
     def _command(self, text: str) -> str | None:
         """The name of the command that the text runs."""
@@ -765,6 +793,9 @@ class AgentSession:
 
     async def reload(self) -> None:
         """Load the settings and the extensions again, to pick up what was edited.
+
+        So are the instructions, skills and prompt templates of a session that discovers
+        them. With its next message, the model is told what has changed.
 
         The extensions get `session_shutdown` and all that they registered is gone. Then
         they load as new instances, also those that are functions, and get
@@ -1195,7 +1226,10 @@ class AgentSession:
             content = queued.message["content"]
             if message := await self._input(queued):
                 if not self._signal.cancelled:
-                    return [message]
+                    if self._expand(queued):
+                        return [message]
+                    self._taken.remove(queued)
+                    continue
                 if not queued.is_seen:
                     # The handlers will be asked again, so they get the same text.
                     message["content"] = content
@@ -1208,6 +1242,9 @@ class AgentSession:
         if taken := self._taken:
             self._taken = []
             for queued in reversed(taken):
+                if queued.typed:
+                    queued.message["content"] = queued.typed
+                    queued.typed = None
                 is_last = queued.behavior == "followUp"
                 (self._follow_up if is_last else self._steering).insert(0, queued)
             self._emit_queue()
@@ -1239,6 +1276,27 @@ class AgentSession:
         self._supervisor.check()
         message["content"] = [{"type": "text", "text": event["text"]}]
         return None if is_handled else message
+
+    def _expand(self, queued: _Queued) -> bool:
+        """Put in the skill or prompt template that the user calls.
+
+        Returns False if that fails. As with other commands, nothing is sent then.
+        """
+        message = queued.message
+        # As in pi, not what an extension sends.
+        if message["role"] == "custom" or queued.extension:
+            return True
+        text = _text(message)
+        try:
+            expanded = self._resources.guidance.expand(text)
+        except ExtensionError as error:
+            assert error.event and isinstance(error.__cause__, Exception)
+            self._extensions.report(error.extension, error.event, error.__cause__)
+            return False
+        if expanded != text:
+            queued.typed = message["content"]
+            message["content"] = [{"type": "text", "text": expanded}]
+        return True
 
     # The next methods are for ExtensionAPI, which describes them.
 
@@ -1379,6 +1437,8 @@ class AgentSession:
         try:
             try:
                 message = await self._input(first)
+                if message and not self._expand(first):
+                    message = None
             finally:
                 self._is_active = False
             while True:
@@ -1753,7 +1813,9 @@ class AgentSession:
         wanted: SystemMessage = {
             "role": "system",
             "content": "",
-            "sections": _prompt_sections(self._cwd, tools, self._append_system_prompt),
+            "sections": _prompt_sections(
+                self._cwd, tools, self._append_system_prompt, self._resources.guidance
+            ),
             "toolsAdded": [tool.declaration for tool in tools.values()],
             "timestamp": _now(),
         }
@@ -2148,7 +2210,7 @@ def _now() -> int:
 
 
 def _prompt_sections(
-    cwd: str, tools: dict[str, RegisteredTool], addendum: str
+    cwd: str, tools: dict[str, RegisteredTool], addendum: str, guidance: Guidance
 ) -> dict[str, str | None]:
     snippets = [
         f"- {name}: {tool.snippet}" for name, tool in tools.items() if tool.snippet
@@ -2174,5 +2236,6 @@ def _prompt_sections(
         "available.\n</tools>",
         "rules": f"<rules>\n{listed}\n</rules>",
         **({"addendum": f"<addendum>\n{addendum}\n</addendum>"} if addendum else {}),
+        **guidance.sections(tools),
         "cwd": f"<cwd>\n{cwd}\n</cwd>",
     }

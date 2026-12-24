@@ -27,6 +27,7 @@ from ppi._contract import (
     json_copy,
     problems,
 )
+from ppi._guidance import Resource
 from ppi._local import forget, import_file
 from ppi._models import Model, Models
 from ppi._signal import CancelSignal
@@ -140,13 +141,18 @@ _PAYLOAD = TypeAdapter(dict[str, Any] | None)
 
 @dataclass(frozen=True)
 class CommandInfo:
-    """A slash command of an extension. `AgentSession.prompt` runs it."""
+    """What `AgentSession.prompt` does for a slash and a name.
+
+    It runs a command of an extension, or sends the text of a skill or prompt template.
+    """
 
     name: str
     """What to type after the slash. It ends in ":1", ":2" and so on if extensions share it."""
     description: str
     extension: str
-    """As in `ExtensionError`."""
+    """As in `ExtensionError`. Empty for a skill or a prompt template."""
+    resource: Resource | None = None
+    """The file of the skill or the prompt template, if it is one."""
 
 
 @dataclass(frozen=True)

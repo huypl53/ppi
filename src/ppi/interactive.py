@@ -57,7 +57,7 @@ from ppi import (
     TextContent,
     UserInterface,
 )
-from ppi.cli import printable
+from ppi.cli import as_typed, printable
 
 DOUBLE_PRESS_SECONDS = 0.5
 """How soon a second Ctrl-C has to follow to leave, as in pi."""
@@ -598,7 +598,7 @@ class Conversation:
             "/help": Command("Show the commands and keys", lambda _: self._help()),
             "/quit": Command("Leave", lambda _: self._quit()),
             "/reload": Command(
-                "Load the settings and extensions again, after you have edited them",
+                "Load settings, extensions, skills, templates and instructions again",
                 lambda _: self._start(self._reload()),
             ),
         }
@@ -718,8 +718,13 @@ class Conversation:
     def _warn_about_commands(self) -> None:
         for command in self._session.commands:
             if f"/{command.name}" in self.commands:
+                owner = (
+                    f"in {command.resource.path}"
+                    if command.resource
+                    else f'of the extension "{command.extension}"'
+                )
                 self._terminal.show(
-                    f'The command /{command.name} of the extension "{command.extension}" '
+                    f"The command /{command.name} {owner} "
                     "cannot be used here, because ppi has one with that name.",
                     "ansiyellow",
                 )
@@ -738,6 +743,15 @@ class Conversation:
             f"\nLoaded the settings again, and these extensions:\n{names or '  (none)'}",
             "dim",
         )
+        if texts := [
+            f"  /{info.name}" for info in self._session.commands if info.resource
+        ]:
+            names = "\n".join(texts)
+            self._terminal.show(
+                f"And these skills and prompt templates:\n{names}", "dim"
+            )
+        for warning in self._session.warnings:
+            self._terminal.show(f"Warning: {warning}", "ansiyellow")
         self._warn_about_commands()
 
     def _keys(self) -> KeyBindings:
@@ -790,9 +804,15 @@ class Conversation:
         return next((name for name in names if name.startswith(text)), None)
 
     def _descriptions(self) -> dict[str, str]:
-        """All commands. As in pi, our own ones win over those of extensions."""
+        """All commands. As in pi, our own ones win over all others."""
         ours = {name: command.description for name, command in self.commands.items()}
-        found = {f"/{info.name}": info.description for info in self._session.commands}
+        found = {
+            # That of a skill can be a whole paragraph.
+            f"/{info.name}": _shorten(_flat(info.description), 100)
+            if info.resource
+            else info.description
+            for info in self._session.commands
+        }
         return ours | {name: found[name] for name in found if name not in ours}
 
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
@@ -810,7 +830,9 @@ class Conversation:
                 return
             text = name + rest
         is_command = text.partition(" ")[0] in {
-            f"/{command.name}" for command in self._session.commands
+            f"/{command.name}"
+            for command in self._session.commands
+            if not command.resource
         }
         self._start(self._session.prompt(text, streaming_behavior=behavior), is_command)
 
@@ -932,7 +954,7 @@ class Conversation:
         elif event["type"] == "message_end":
             message = event["message"]
             if message["role"] == "user":
-                text = "".join(block["text"] for block in message["content"])
+                text = as_typed("".join(block["text"] for block in message["content"]))
                 self._terminal.show("\n> " + text.replace("\n", "\n  "), "bold")
             elif message["role"] == "custom" and message["display"]:
                 text = "".join(block["text"] for block in message["content"])
@@ -996,7 +1018,7 @@ class Conversation:
         """Those of a session that is continued, as they looked when they were new."""
         for message in self._session.messages:
             if message["role"] == "user":
-                text = "".join(block["text"] for block in message["content"])
+                text = as_typed("".join(block["text"] for block in message["content"]))
                 self._editor.buffer.history.append_string(text)
             elif message["role"] == "assistant":
                 for index, block in enumerate(message["content"]):
