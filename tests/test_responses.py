@@ -9,6 +9,8 @@ import pytest
 from fake_server import (
     Barrier,
     FakeServer,
+    Reply,
+    ResponsesHistory,
     anthropic_reply,
     anthropic_tools,
     openai_call,
@@ -99,7 +101,7 @@ async def test_text_reasoning_and_calls_stream_and_go_back(
     system, *conversation = last.body.pop("input")
     assert system["role"] == "system"
     assert "<cwd>" in system["content"]
-    read, bash = last.body.pop("tools")
+    read, bash, *_ = last.body.pop("tools")
     assert bash["name"] == "bash"
     assert read.keys() == {"type", "name", "description", "parameters", "strict"}
     # Without it, the API would make optional arguments required.
@@ -298,6 +300,147 @@ async def test_call_in_a_reply_that_did_not_complete_does_not_run(
     assert not await asyncio.to_thread(Path("ran").exists)
     if ending and "incomplete" in ending[0]:
         assert answer["usage"]["totalTokens"] == 1200
+
+
+@pytest.mark.parametrize(
+    ("event", "response", "stop_reason"),
+    [
+        ("completed", {"status": "failed"}, "error"),
+        ("completed", {"status": "cancelled"}, "error"),
+        ("completed", {"status": "in_progress"}, "error"),
+        ("completed", {"status": "incomplete"}, "error"),
+        ("completed", {"status": "incomplete", "reason": "content_filter"}, "error"),
+        (
+            "completed",
+            {"status": "incomplete", "reason": "max_output_tokens"},
+            "length",
+        ),
+        ("incomplete", {"status": "completed"}, "error"),
+        ("incomplete", {}, "error"),
+        ("failed", {"status": "failed", "reason": "max_output_tokens"}, "error"),
+        ("completed", {"status": "completed"}, "toolUse"),
+        ("completed", {}, "toolUse"),
+    ],
+)
+async def test_only_a_reply_that_really_completed_runs_its_calls(
+    server: FakeServer,
+    settings: dict[str, Any],
+    event: str,
+    response: dict[str, str],
+    stop_reason: str,
+) -> None:
+    body: dict[str, Any] = {"id": "r"} | response
+    if reason := body.pop("reason", None):
+        body["incomplete_details"] = {"reason": reason}
+    end = sse({"type": f"response.{event}", "response": body})
+    server.reply(responses_start(), *responses_item(0, TOUCH), end)
+    server.reply(*responses_reply(responses_message("msg_1", "Fine")))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+    answer = session.messages[2]
+    assert answer["role"] == "assistant"
+    assert answer["stopReason"] == stop_reason
+    has_run = await asyncio.to_thread(Path("ran").exists)
+    assert has_run is (stop_reason == "toolUse")
+
+
+async def test_encrypted_reasoning_may_come_in_the_last_event(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """Azure sends it there."""
+    thought = responses_reasoning("rs_1", "Hm")
+    bare = {k: v for k, v in thought.items() if k != "encrypted_content"}
+    call = responses_call("fc_1", "call_a", "bash", '{"command": "echo hi"}')
+    server.reply(
+        responses_start(),
+        *responses_item(0, bare),
+        *responses_item(1, call),
+        responses_end(output=[thought, call]),
+    )
+    server.reply(*responses_reply(responses_message("msg_1", "Done")))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+    assert server.requests[1].body["input"][2] == thought
+
+
+async def test_message_without_an_id_is_accepted(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    item = responses_message("msg_1", "Hello", phase="final_answer")
+    del item["id"]
+    server.reply(*responses_reply(item))
+    server.reply(*responses_reply(responses_message("msg_2", "Bye")))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Hello"
+        await session.prompt("Leave")
+        assert session.last_assistant_text == "Bye"
+    assert server.requests[1].body["input"][2] == {
+        **{"role": "assistant", "content": "Hello"}
+    }
+
+
+@pytest.mark.parametrize(
+    ("model", "tier", "factor"),
+    [
+        *(("gpt-5.5", "priority", 2.5), ("gpt-5.5", "fast", 2.5)),
+        *(("gpt-5.5", "flex", 0.5), ("gpt-5.5", "default", 1)),
+        ("gpt-6-luna", "fast", 2),
+    ],
+)
+async def test_service_tier_has_its_price(
+    server: FakeServer, settings: dict[str, Any], model: str, tier: str, factor: float
+) -> None:
+    prices = {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}
+    settings["providers"]["openai"]["models"] = [{"id": model, "cost": prices}]
+    settings["defaultModel"] = f"openai/{model}"
+    server.reply(
+        responses_start(),
+        *responses_item(0, responses_message("msg_1", "Hello")),
+        responses_end(service_tier=tier),
+    )
+    # 1,200 tokens at 1 USD per million.
+    total = (await ask(settings))["usage"]["cost"]["total"]
+    assert total == pytest.approx(0.0012 * factor)
+
+
+def test_fake_server_refuses_what_the_real_one_would() -> None:
+    history = ResponsesHistory()
+    thought, message = responses_reasoning("rs_1"), responses_message("msg_1", "Hi")
+    bare = {**responses_reasoning("rs_2"), "encrypted_content": None}
+    call = responses_call("fc_1", "call_a", "bash", "{}")
+    output = {"type": "function_call_output", "call_id": "call_a", "output": "ok"}
+    user = {"role": "user", "content": "Go"}
+    # Several events may share a chunk.
+    events = [
+        *responses_item(0, thought),
+        *(responses_item(1, message) + responses_item(2, bare)),
+    ]
+    history.learn("m", Reply(("".join(map(str, events)),), 200, ""))
+
+    def refusal(*items: dict[str, Any]) -> str:
+        return history.refuse({"model": "m", "input": list(items)}) or ""
+
+    assert refusal(user, thought, message, call, output, user) == ""
+    assert "required 'reasoning'" in refusal(message)
+    assert "required following" in refusal(thought)
+    assert "required following" in refusal(thought, user)
+    assert "encrypted" in refusal(bare, call, output)
+    assert "encrypted" in refusal({**thought, "encrypted_content": "other"}, message)
+    assert "No tool output" in refusal(call)
+    assert "No tool output" in refusal(call, user, output)
+    assert "No tool call" in refusal(output, call)
+    assert "Duplicate" in refusal(call, output, call)
+    assert "'type'" in refusal({"text": "Hi"})
+    assert "'type'" in refusal({"type": "typo"})
+    assert "'call_id'" in refusal(
+        {"type": "function_call", "name": "x", "arguments": ""}
+    )
+    assert "'id'" in refusal({"type": "reasoning"})
+    longest = {**message, "id": "msg_" + "x" * 60}
+    assert refusal(longest) == ""
+    assert "Invalid 'id'" in refusal({**longest, "id": "msg_" + "x" * 61})
 
 
 async def test_call_without_an_end_in_a_complete_reply_is_an_error(

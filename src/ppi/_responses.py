@@ -24,6 +24,8 @@ from ppi._types import (
 
 TIER_PRICES = {"flex": 0.5, "priority": 2, "fast": 2}
 """What the service tiers cost, compared with the normal price. Copied from pi."""
+FAST_PRICES = {"gpt-5.5": 2.5}
+"""The models whose faster tiers have another price than that."""
 
 type _Block = TextContent | ThinkingContent | ToolCall
 
@@ -81,7 +83,8 @@ async def stream(
                             )
                             block["thinkingSignature"] = _compact(item)
                         elif block["type"] == "text":
-                            block["textSignature"] = _text_signature(item)
+                            if item.get("id"):
+                                block["textSignature"] = _text_signature(item)
                     message = _with_block(message, position, block)
                 elif index in positions:
                     position = positions[index]
@@ -128,6 +131,7 @@ async def stream(
                         response.get("usage") or {}, model, response.get("service_tier")
                     )
                     message = {**message, "usage": usage}
+                    message = _with_encrypted(message, response.get("output") or [])
                     message = {
                         **message,
                         "stopReason": _stop_reason(kind, response, message, model),
@@ -226,6 +230,26 @@ def _with_block(
     return {**message, "content": content}
 
 
+def _with_encrypted(
+    message: AssistantMessage, output: list[dict[str, Any]]
+) -> AssistantMessage:
+    """Azure gives the encrypted reasoning only in the last event."""
+    encrypted = {
+        item.get("id"): item["encrypted_content"]
+        for item in output
+        if item.get("encrypted_content")
+    }
+    for position, block in enumerate(message["content"]):
+        if block["type"] == "thinking" and "thinkingSignature" in block:
+            item = json.loads(block["thinkingSignature"])
+            if not item.get("encrypted_content") and item.get("id") in encrypted:
+                item["encrypted_content"] = encrypted[item["id"]]
+                block = block.copy()
+                block["thinkingSignature"] = _compact(item)
+                message = _with_block(message, position, block)
+    return message
+
+
 def _thinking(message: AssistantMessage, position: int) -> str:
     blocks = message["content"][position : position + 1]
     return "".join(b["thinking"] for b in blocks if b["type"] == "thinking")
@@ -255,11 +279,16 @@ def _stop_reason(
     if error := response.get("error"):
         raise _failure(model, error)
     reason = (response.get("incomplete_details") or {}).get("reason")
-    if reason == "max_output_tokens":
+    status = kind.removeprefix("response.")
+    if status == "completed":
+        # The event does not always mean it.
+        status = response.get("status") or status
+    if status == "incomplete" and reason == "max_output_tokens":
         return "length"
-    if kind != "response.completed":
-        status = reason or kind.removeprefix("response.")
-        raise ProviderError(f"{model.provider} ended the reply with: ", status)
+    if status != "completed":
+        raise ProviderError(
+            f"{model.provider} ended the reply with: ", reason or status
+        )
     has_calls = any(block["type"] == "toolCall" for block in message["content"])
     return "toolUse" if has_calls else "stop"
 
@@ -324,7 +353,10 @@ def _to_item(block: _Block) -> dict[str, Any] | None:
 
 
 def _is_item_id(id_: object, prefix: str) -> bool:
-    """Whether the API takes it. Compatible servers have IDs of their own."""
+    """Whether the API takes it. Compatible servers have IDs of their own.
+
+    OpenAI documents the length only for the ID of a call. As in pi, it holds for all.
+    """
     return isinstance(id_, str) and id_.startswith(prefix) and len(id_) <= 64
 
 
@@ -337,6 +369,8 @@ def _usage(raw: dict[str, Any], model: Model, tier: str | None = None) -> Usage:
     output = raw.get("output_tokens") or 0
     prices = cost(model, input_, output, cache_read, cache_write)
     factor = TIER_PRICES.get(tier or "", 1)
+    if factor > 1:
+        factor = FAST_PRICES.get(model.id, factor)
     return {
         "input": input_,
         "output": output,
