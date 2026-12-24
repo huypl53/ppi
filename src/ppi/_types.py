@@ -656,8 +656,8 @@ class ExtensionError(PpiError):
     def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
         self.extension = extension
         """The path of its file, the full name of its function, or, for an entry point,
-        `package:name`, or `builtin:name`. Empty for a message of the user that waited for a reload, and
-        could not be sent then."""
+        `package:name`, or `builtin:name`. Empty for a skill that could not be read, and
+        for a message of the user that waited for a reload and could not be sent then."""
         self.event = event
         """The event it was handling, or None if it failed to load."""
         doing = f"failed in {event}" if event else "could not be loaded"
@@ -668,12 +668,15 @@ class ExtensionError(PpiError):
             if own := [frame for frame in frames if frame.filename == extension]:
                 where = f" ({own[-1].filename}, line {own[-1].lineno})"
                 break
-        what = (
-            f'Extension "{extension}" {doing}'
-            if extension
-            else "The message that waited for the reload could not be sent"
-        )
-        super().__init__(f"{what}: {describe(cause, with_type=True)}{where}")
+        if extension:
+            what = f'Extension "{extension}" {doing}'
+        elif event and event.startswith("command /"):
+            what = f"The {event} failed"
+        else:
+            what = "The message that waited for the reload could not be sent"
+        # Our own errors say enough without their type.
+        with_type = bool(extension) or not isinstance(cause, PpiError)
+        super().__init__(f"{what}: {describe(cause, with_type=with_type)}{where}")
         self.__cause__ = cause
 
 

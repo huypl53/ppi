@@ -25,7 +25,7 @@ A **Session** that an **Extension** or an application starts from another one fo
 _Avoid_: Fork, subsession, nested session
 
 **Package**:
-The unit of installation and sharing. It bundles **Extensions**, skills and prompt templates.
+The unit of installation and sharing. It bundles **Extensions**, **Skills** and **Prompt Templates**.
 _Avoid_: Plugin, bundle
 
 **Managed Environment**:
@@ -69,11 +69,27 @@ Copying a session file of **Pi** into the agent's own directory, to continue the
 _Avoid_: Open, convert
 
 **Project Trust**:
-The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
+The user's approval for the agent to load **Extensions**, settings, **Skills** and **Prompt Templates** supplied by a project directory. **Instructions** need none, except as a link to a file outside of their repository.
 _Avoid_: Permission, sandbox
 
+**Instructions**:
+Text that the model gets with every request, from the `AGENTS.md` or `CLAUDE.md` files of the user, the current directory and those above it.
+_Avoid_: Context file, rules, memory
+
+**Skill**:
+Directions for one kind of task, in a directory with a `SKILL.md`. The model knows its name and description, and reads the rest when a task calls for it.
+_Avoid_: Instructions, tool, recipe
+
+**Prompt Template**:
+A Markdown file that becomes a **Command**, which sends its text with the user's arguments filled in.
+_Avoid_: Prompt, macro, snippet
+
+**Resource**:
+A file that `ppi` finds in one of its directories: the settings, an **Extension**, a **Skill**, a **Prompt Template** or **Instructions**.
+_Avoid_: Asset, config file
+
 **Reload**:
-Loading the settings and **Extensions** again in a running **Session**, to pick up edits. The conversation goes on with new instances of the **Extensions**.
+Loading the settings, **Extensions**, **Instructions**, **Skills** and **Prompt Templates** again in a running **Session**, to pick up edits. The conversation goes on with new instances of the **Extensions**.
 _Avoid_: Restart, refresh
 
 **Thinking Level**:
@@ -89,7 +105,7 @@ A message from an **Extension**, which the model reads as if the user had sent i
 _Avoid_: Extension message, system message, note
 
 **Command**:
-What the user starts by typing its name after a slash. One belongs to `ppi` itself or to an **Extension**, and it runs at once, without the model.
+What the user starts by typing its name after a slash. One that belongs to `ppi` itself or to an **Extension** runs at once, without the model. That of a **Skill** or a **Prompt Template** sends its text as a message.
 _Avoid_: Slash text, action, shortcut
 
 **Flag**:

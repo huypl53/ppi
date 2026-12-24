@@ -1,6 +1,6 @@
 # A child session runs the code that its parent runs, or does not start
 
-A sub-agent runs shell commands and changes files like its parent, so a permission gate of the parent must hold there too. But extensions keep state, and sharing instances would mix two conversations. So a child session calls the extension functions again, and gets the parent's extensions and settings, its decision about the project and its values of flags.
+A sub-agent runs shell commands and changes files like its parent, so a permission gate of the parent must hold there too. But extensions keep state, and sharing instances would mix two conversations. So a child session calls the extension functions again, and gets the parent's extensions and settings, its decision about the project, its values of flags, and its instructions, skills and prompt templates as it loaded them.
 
 The model can change files while the parent runs, also those of a gate, and then delegate. So the code of an extension from a file is kept when it is loaded, with its helper modules, and with the ones that it looked for in vain. The child session runs the kept code. An edit neither weakens nor blocks it, as in the parent, which goes on with what it has loaded until a reload. A helper module that the parent has not imported so far is refused: nobody can tell whether it is still the same. The refusal is no `ImportError`, which a gate may take for "there are no rules", and a `tool_call` handler that hides it blocks the call all the same. The code of packages stays in the process anyway.
 

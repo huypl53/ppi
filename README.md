@@ -9,7 +9,7 @@ uv run ppi
 uv run ppi -p "Which tests does this project have?"
 ```
 
-`ppi` alone opens a conversation in the terminal, and `ppi -p` answers one prompt and exits. In a conversation, `/help` lists the commands and keys, also the commands of extensions, and `/compact` summarizes its older part, with what you write after it as instructions. While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done. Ctrl-C stops the agent and gives you back what it has not been sent yet. Of tool output you see the last five lines: the session holds all that the model got.
+`ppi` alone opens a conversation in the terminal, and `ppi -p` answers one prompt and exits. In a conversation, `/help` lists the commands and keys, also those of extensions, skills and prompt templates, and `/compact` summarizes its older part, with what you write after it as instructions. While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done. Ctrl-C stops the agent and gives you back what it has not been sent yet. Of tool output you see the last five lines: the session holds all that the model got.
 
 The default model is Claude Opus 5.6. Choose another one with `--model provider/model`, or in `~/.ppi/settings.json`, where you can also add any endpoint that speaks OpenAI's chat completions API:
 
@@ -74,6 +74,42 @@ The session does not remember these two: give them again when you continue it. `
 
 It is published as `ppi-agent`, because an unrelated project owns the name `ppi` on PyPI. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
 
+## Instructions, skills and prompt templates
+
+What you have written for pi works without changes. Copy your own files from `~/.pi/agent/` to `~/.ppi/`, and those of a project from `.pi/` to `.ppi/`. `AGENTS.md`, `CLAUDE.md` and `.agents/skills/` stay where they are.
+
+| What | Yours | Of a project, once you [trust](#project-trust) it |
+|---|---|---|
+| Instructions | `~/.ppi/AGENTS.md` | `AGENTS.md` in the current directory and all above it, **also without trust** |
+| Skills | `~/.ppi/skills/`, `~/.agents/skills/` | `.ppi/skills/`, and `.agents/skills/` from the current directory up to the root of the repository |
+| Prompt templates | `~/.ppi/prompts/` | `.ppi/prompts/` |
+
+- **Instructions** are part of every request. One file of each directory counts: the first of `AGENTS.override.md`, `AGENTS.md` and `CLAUDE.md`. Yours come first, and those of the current directory last.
+- **A skill** is a directory with a `SKILL.md`, which begins with its `name` and a `description` of when to use it. The model is told only these two and the path, and reads the file when a task calls for it. `/skill:name` sends the whole text at once, followed by what you write after it. With `disable-model-invocation: true` that is the only way to use it.
+- **A prompt template** is a Markdown file. `review.md` becomes the command `/review`, which sends its text with your arguments in it. An argument with spaces goes in quotes.
+
+```markdown
+---
+description: Review a file
+argument-hint: "<file> [focus]"
+---
+Review $1. Focus on ${2:-correctness}.
+```
+
+`$1` is the first argument, `$@` or `$ARGUMENTS` all of them, `${@:2}` those from the second on, and `${1:-text}` has a default.
+
+Both kinds of commands also work with `ppi -p "/review main.py"`, and in messages that you send during an answer. If names are equal, the project wins over you, and `.ppi` over `.agents`. The commands of `ppi` win over those of extensions, and these over prompt templates.
+
+The files are read when `ppi` starts. `/reload` reads them again, and the model gets what has changed with your next message. A file that cannot be used, or is larger than 1 MB, is left out, and `ppi` says why. The lines between the `---` are YAML of at most 64 KB. `ppi` reads `name`, `description`, `disable-model-invocation` and `argument-hint`, and skips all other fields. A text that contains a colon and a space needs quotes.
+
+What is not as in pi:
+
+- `.gitignore`, `.ignore` and `.fdignore` in a directory of skills are not read.
+- On macOS, a file named `skill.md` counts as a `SKILL.md`.
+- After `/skill:name`, a line break or a tab can also come before your text, and not only a space.
+- `ppi` does not warn about a name that breaks the rules for skills, unless it has white space and so no command, or about a very long description.
+- A mistake in a field that `ppi` does not read does no harm.
+
 ## Extensions
 
 An extension is a Python file, or a directory with an `__init__.py`, that has a function named `extension`. This one adds a tool, and blocks a command:
@@ -125,7 +161,7 @@ In the directories, every `name.py` and `name/__init__.py` is an extension, in t
 
 An extension can import the modules next to its file, with `from . import helper` or `import helper`. They belong to it alone, so another one can have a `helper` too. If a library has the same name, a plain `import` gets the library.
 
-`/reload` loads the settings and all extensions again, with their modules, to pick up your edits, and names the extensions that it loaded. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
+`/reload` loads the settings and all extensions again, with their modules, to pick up your edits, and names what it loaded. It also reads [instructions, skills and prompt templates](#instructions-skills-and-prompt-templates) again. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
 
 - It waits for nothing: during an answer, a compaction or a command it is refused.
 - If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
@@ -145,7 +181,7 @@ They use only the public API, so yours can do the same.
 
 ### Project Trust
 
-The extensions and settings in the `.ppi` directory of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, and `.ppi/settings.json` can send your messages and API keys to another address. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
+The extensions, settings, skills and prompt templates in the `.ppi` and `.agents` directories of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, `.ppi/settings.json` can send your messages and API keys to another address, and a skill can tell the model to run a program. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
 
 - Your answer is remembered in `~/.ppi/trust.json`, by the path of the directory without symbolic links. Another spelling of the path, as macOS allows, is the same directory. To change the answer, edit or remove the entry there. `/reload` reads it again: a no then counts at once, and without an entry the yes that you gave since the start still does. Without an answer, `ppi` starts without these files and asks again next time.
 - With `ppi -p` and `--mode json` nobody is asked. A project without a decision is not trusted, and stderr names what was skipped.
@@ -155,14 +191,16 @@ The extensions and settings in the `.ppi` directory of a project can come from a
 Know what a yes covers:
 
 - It also counts for the directories inside of the project, unless they have a decision of their own, and so for a repository that is cloned into it.
-- It also counts for later changes, so look at `.ppi` after a `git pull`, and for whatever else is put at the same path.
-- An extension can import and run any other file.
+- It also counts for later changes, so look at `.ppi` and `.agents` after a `git pull`, and for whatever else is put at the same path.
+- An extension can import and run any other file, and a skill can name other files for the model.
+
+**Instructions need no yes**, as in pi: the model gets the `AGENTS.md` of any project that you start `ppi` in, so look at it first. Unlike in pi, there is one exception: if it is a link that leads out of the repository, or into its `.git`, `ppi` asks, because it could be any file of yours. This holds for each directory above, too, with the repository that it belongs to. If it belongs to none, or to one that holds your home directory, the link must not lead out of the directory itself. Links in `~/.ppi` and directly in your home directory are your own. **`ppi` does not notice a link to another file in the repository, such as an `.env` that Git ignores.** Its content is sent, so look at links in a repository that you do not trust.
 
 Trust is no sandbox, and a no is no protection from the rest of the project: the model can still read its files and be misled by them, and run its programs. `ppi` does not import modules from the current directory, unless you tell Python to, for example with an empty entry in `PYTHONPATH`. What you name with `-e` runs without a question, wherever it is.
 
 The settings of a project are merged with yours, and win. Lists are replaced as a whole. Its `packages` are ignored. In your home directory, `.ppi` is your own, and needs no approval.
 
-An application chooses this itself. Without `discover`, a session loads only what it is given:
+An application chooses this itself. Without `discover`, a session loads only what it is given, and no instructions either. Each of the `resources` has a `kind`, such as "extension" or "skill", and a `path`. Show your users the `warnings` of the session, which name the files that were left out:
 
 ```python
 from ppi import (
@@ -341,6 +379,7 @@ What the child session gets from its parent:
 | | |
 | --- | --- |
 | Directory, settings, Project Trust, values of flags | The same. |
+| Instructions, skills, prompt templates | Those that the parent has loaded, also if a file was edited since. As always, the model is told of skills only if it has `read` or `bash`, and reads the file of a skill when it needs it. |
 | Extensions | New instances of those that the parent has loaded, also of packages, but not the built-in ones. They run the code that the parent runs, also if a file was edited or deleted since. |
 | Tools | Those that are active in the parent, or fewer with `tools`. |
 | Model and thinking level | The same, unless you pass others. |
@@ -361,7 +400,7 @@ What an extension only remembers is not compared, and a new instance does not kn
 
 - It is saved in `session_dir`, under a new name. That can begin with `~`, and a relative one is in the directory of the session. Its header names the file of the parent. Without `session_dir` it is not saved. It has its own [audit entries](#audit). `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
 - Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.
-- `prompt` runs commands of extensions, as always. So do not pass on a text of the model that begins with a slash.
+- `prompt` runs commands of extensions, skills and prompt templates, as always. So do not pass on a text of the model that begins with a slash.
 - Close it after use. The parent does so at the latest when it closes or reloads, and `create_child_session` raises a `SessionClosedError` if that happens before the child session is ready. Ctrl-C stops only the parent, so watch `ctx.signal` as above.
 - A child session cannot have child sessions.
 
@@ -423,6 +462,7 @@ session = await create_agent_session(
     extensions=["push.py"], ui=Desk(), flags={"branch": "dev"}
 )
 for command in session.commands:
+    # The `resource` of a skill or prompt template is its file.
     print(f"/{command.name}: {command.description}")
 await session.prompt("/push origin")
 ```

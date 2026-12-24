@@ -100,7 +100,7 @@ class CommandContext(ExtensionContext):
     """
 
     reload: Callable[[], Awaitable[None]]
-    """Load the settings and extensions again, like `AgentSession.reload()`.
+    """Load the settings, extensions and texts for the model again, like `AgentSession.reload()`.
 
     Return right after it: this instance of the extension has then been replaced, and its
     API no longer works. As in pi, only commands have this, because a handler or a tool

@@ -19,6 +19,7 @@ from test_resume import user, write
 from ppi import (
     PpiError,
     ProjectInfo,
+    Resource,
     SettingsError,
     create_agent_session,
     import_session,
@@ -292,7 +293,8 @@ async def test_only_true_is_a_yes(server: FakeServer, answer: Any) -> None:
         assert notes() == []
     (project,) = seen
     assert os.path.samefile(project.path, ".")  # noqa: ASYNC240
-    assert project.resources == (Path(project.path, ".ppi/extensions/a.py"),)
+    path = Path(project.path, ".ppi/extensions/a.py")
+    assert project.resources == (Resource("extension", path),)
     assert not store().exists()
 
 
@@ -489,7 +491,7 @@ def test_the_question_shows_hostile_names(server: FakeServer, tmp_path: Path) ->
         shown = window.wait("yes or no:")
         assert lines in shown
         assert "outside.py'\n" in shown
-        assert "  and 23 more in .ppi/extensions\n" in shown
+        assert "  and 23 more (extensions: 23)\n" in shown
     server.reply(*anthropic_reply("Hello"))
     assert lines in run("-p", "Hi").stderr
 
@@ -505,7 +507,7 @@ def test_long_names_leave_the_question_in_view(server: FakeServer) -> None:
         shown = window.wait("Enter to answer")
         assert "This project wants to load these files:" in shown
         assert "/00aaa" in shown
-        assert "  and 13 more in .ppi/extensions\n" in shown
+        assert "  and 13 more (extensions: 13)\n" in shown
         question, _, _ = shown.partition("yes or no:")
         assert "Do you trust the project" in question
         assert repr(os.path.realpath("."))[1:-1] in question.replace("\n", "")

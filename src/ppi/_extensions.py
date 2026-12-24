@@ -35,6 +35,7 @@ from ppi._contract import (
     json_copy,
     problems,
 )
+from ppi._guidance import Resource
 from ppi._local import ExtensionFile, Imported, forget, import_file, is_builtin
 from ppi._models import Model, Models
 from ppi._signal import CancelSignal
@@ -150,13 +151,18 @@ _PAYLOAD = TypeAdapter(dict[str, Any] | None)
 
 @dataclass(frozen=True)
 class CommandInfo:
-    """A slash command of an extension. `AgentSession.prompt` runs it."""
+    """What `AgentSession.prompt` does for a slash and a name.
+
+    It runs a command of an extension, or sends the text of a skill or prompt template.
+    """
 
     name: str
     """What to type after the slash. It ends in ":1", ":2" and so on if extensions share it."""
     description: str
-    extension: str
-    """As in `ExtensionError`."""
+    extension: str | None
+    """As in `ExtensionError`. None for a skill or a prompt template."""
+    resource: Resource | None = None
+    """The file of the skill or the prompt template, if it is one."""
 
 
 @dataclass(frozen=True)
@@ -1173,11 +1179,12 @@ class ExtensionHost:
 
     async def run_command(self, name: str, arguments: str, ctx: CommandContext) -> None:
         info, handler = self.commands()[name]
-        with _audit.acting({"extension": info.extension, "command": name}):
+        extension = info.extension or ""
+        with _audit.acting({"extension": extension, "command": name}):
             try:
                 await _call(handler, arguments, ctx)
             except Exception as error:  # noqa: BLE001
-                self.report(info.extension, f"command /{name}", error, is_handler=True)
+                self.report(extension, f"command /{name}", error, is_handler=True)
 
     def handles(self, event: str) -> bool:
         return bool(self._handlers(event))
