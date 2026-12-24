@@ -504,7 +504,7 @@ def test_a_package_cannot_bring_another_agent(
     make_package(tmp_path / "agent", "ppi_agent")
     source = "\n[tool.uv.sources]\nppi-agent = { path = '../agent' }"
     entry = f'{ENTRY}words = "words:extension"{source}'
-    installed(make_package(tmp_path / "words", needs='"ppi-agent"', entry=entry))
+    installed(make_package(tmp_path / "words", needs='"ppi-agent>=0.1"', entry=entry))
     assert use(server, "words") == "from words"
 
 

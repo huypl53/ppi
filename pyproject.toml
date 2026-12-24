@@ -16,7 +16,7 @@ dependencies = [
 ppi = "ppi_launcher:main"
 
 [build-system]
-requires = ["uv_build>=0.9.26,<0.10.0"]
+requires = ["uv_build>=0.9.26,<1"]
 build-backend = "uv_build"
 
 [tool.uv.build-backend]
@@ -39,7 +39,7 @@ asyncio_mode = "auto"
 asyncio_default_fixture_loop_scope = "function"
 
 [tool.ty.src]
-include = ["src", "tests"]
+include = ["src", "tests", "examples"]
 
 [tool.ty.terminal]
 error-on-warning = true

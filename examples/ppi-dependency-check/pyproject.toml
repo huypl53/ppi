@@ -1,0 +1,19 @@
+[project]
+name = "ppi-dependency-check"
+version = "0.1.0"
+description = "A package for ppi: does the environment of a project fit its pyproject.toml?"
+requires-python = ">=3.12"
+dependencies = ["packaging>=24"]
+
+[project.entry-points."ppi.extensions"]
+dependency-check = "ppi_dependency_check:extension"
+
+[project.entry-points."ppi.skills"]
+dependency-check = "ppi_dependency_check.skills"
+
+[project.entry-points."ppi.prompts"]
+dependency-check = "ppi_dependency_check.prompts"
+
+[build-system]
+requires = ["uv_build>=0.9.26,<1"]
+build-backend = "uv_build"

@@ -1,0 +1,53 @@
+# How ppi runs
+
+What the guide on [first use](../first-use.md) leaves out.
+
+## Models
+
+The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choose-a-model):
+
+- `openai` uses OpenAI's Responses API, and every other provider chat completions. `"api": "openai-responses"` or `"api": "openai-completions"` in a provider chooses the other one. OpenAI is asked to store nothing.
+- `ANTHROPIC_BASE_URL` in the environment sends the requests and the key for `anthropic` to another address, such as a proxy. It wins over the settings, but not over an address that an extension gives.
+- `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
+- An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero.
+
+`--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
+
+## Commands and files
+
+A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
+
+## Sessions
+
+A session is a file in the format of the coding agent pi, so pi can open a copy of it. It also tells what extensions changed: see [Audit](audit.md).
+
+- `--session` continues a session by its path or the start of its ID.
+- `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
+- `--import` copies a session of pi, and continues the copy. `ppi` never writes to pi's own files.
+
+A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
+
+## When a request fails
+
+If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
+
+## Long conversations
+
+A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
+
+## Ctrl-C
+
+Ctrl-C stops the agent, also while it waits to try again, and in a conversation you can go on typing. For a second after the agent has stopped, Ctrl-C does nothing there, so that one press too many neither clears your text nor ends `ppi`. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. A process that a command started in a session of its own, for example with `setsid`, is not stopped.
+
+## JSON mode
+
+```sh
+ppi --mode json --tools read,bash --append-system-prompt "Only report, change nothing." "Find the bug"
+```
+
+`--mode json` answers one prompt, like `-p`. The first line of stdout is the header of the session, with its `id`, and every other line one event, in pi's format: `message_end` has a whole message, and `message_update` the next piece of the text. An event can come on a line of many megabytes. Warnings and errors go to stderr. As with `-p`, the exit status is 1 if there is no complete answer. When a failed request is sent again, `agent_end` has `willRetry`, and `auto_retry_start` and `auto_retry_end` tell of it.
+
+- `--tools` allows only the tools that it names, those of extensions as well, and `--no-tools` none. Extensions cannot turn on others. It is no sandbox: `bash` can also write files, and an extension can do anything.
+- `--append-system-prompt` adds text to the system prompt, and can be repeated. It does not read files, so use `"$(cat rules.md)"` for one.
+
+The session does not remember these two: give them again when you continue it.

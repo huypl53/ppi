@@ -68,22 +68,27 @@ def put_package(
 def dependency_wheels(folder: Path) -> None:
     """The dependencies of ppi, for the Python that runs the tests."""
     for dist in _dependencies("ppi-agent", set()):
-        info = _info(dist)
-        name = info.removesuffix(".dist-info")
-        generated = {script.name for script in dist.entry_points}
-        files = {}
-        for file in dist.files or ():
-            if ".." not in file.parts:
-                target = str(file)
-            elif file.name not in generated:
-                target = f"{name}.data/scripts/{file.name}"
-            else:
-                continue
-            if _is_part(target):
-                files[target] = Path(str(file.locate())).read_bytes()
-        tag = re.search(r"^Tag: (.+)$", files[f"{info}/WHEEL"].decode(), re.MULTILINE)
-        assert tag
-        write_wheel(folder, name, tag[1], files)
+        wheel_again(folder, dist)
+
+
+def wheel_again(folder: Path, dist: Distribution) -> None:
+    """The wheel that this was installed from."""
+    info = _info(dist)
+    name = info.removesuffix(".dist-info")
+    generated = {script.name for script in dist.entry_points}
+    files = {}
+    for file in dist.files or ():
+        if ".." not in file.parts:
+            target = str(file)
+        elif file.name not in generated:
+            target = f"{name}.data/scripts/{file.name}"
+        else:
+            continue
+        if _is_part(target):
+            files[target] = Path(str(file.locate())).read_bytes()
+    tag = re.search(r"^Tag: (.+)$", files[f"{info}/WHEEL"].decode(), re.MULTILINE)
+    assert tag
+    write_wheel(folder, name, tag[1], files)
 
 
 def agent_wheel(folder: Path, version: str, needs: str = "") -> Path:
