@@ -59,6 +59,7 @@ from ppi._types import (
     SessionCompactEvent,
     SessionShutdownEvent,
     SessionStartEvent,
+    ThinkingLevel,
     ToolCallDecision,
     ToolCallEvent,
     ToolExecutionEnd,
@@ -72,6 +73,7 @@ from ppi._types import (
     UsageRecord,
     UserMessage,
 )
+from ppi._ui import UserInterface
 
 if TYPE_CHECKING:
     from ppi._custom import StreamFunction
@@ -724,6 +726,30 @@ class ExtensionAPI:
         if isinstance(names, str):
             raise TypeError("set_active_tools needs a list of names, not one string")
         self._session._set_active_tools(names)
+
+    async def create_child_session(
+        self,
+        *,
+        session_dir: str | os.PathLike[str] | None = None,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | None = None,
+        tools: Sequence[str] | None = None,
+        append_system_prompt: str = "",
+        ui: UserInterface | None = None,
+    ) -> "AgentSession":
+        """Create a session for a part of the work. `AgentSession` has the details.
+
+        It has new instances of all extensions except the built-in ones, so that a
+        permission gate works there as well, and it is not created if one does not load.
+        """
+        return await self._session.create_child_session(
+            session_dir=session_dir,
+            model=model,
+            thinking_level=thinking_level,
+            tools=tools,
+            append_system_prompt=append_system_prompt,
+            ui=ui,
+        )
 
     async def exec(
         self,

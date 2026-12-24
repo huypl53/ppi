@@ -41,7 +41,7 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
 
-`--usage` shows the tokens and cost after the answer, or when you leave a conversation. A project can have settings of its own, once you [trust](#project-trust) it. `packages` lists the installed [packages](#packages).
+`--usage` shows the tokens and cost after the answer, or when you leave a conversation. A project can have settings of its own, once you [trust](#project-trust) it. `packages` lists the installed [packages](#packages), and `extensions` the [built-in extensions](#built-in-extensions) that are on.
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
@@ -117,6 +117,9 @@ uv run ppi -e my_extension.py -p "How many words does README.md have?"
 2. Those of the project, in `.ppi/extensions/` of the current directory, if you [trust](#project-trust) it.
 3. Your own, in `~/.ppi/extensions/`.
 4. Those of [packages](#packages).
+5. The [built-in](#built-in-extensions) ones that are on.
+
+If two register a tool with the same name, the first one wins.
 
 In the directories, every `name.py` and `name/__init__.py` is an extension, in the order of their names. What begins with `.` or `_` is not. A file that is found twice loads once. If a directory cannot be read, or a link leads nowhere, `ppi` stops, because that may be your permission gate.
 
@@ -127,6 +130,18 @@ An extension can import the modules next to its file, with `from . import helper
 - It waits for nothing: during an answer, a compaction or a command it is refused.
 - If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
 - A command of an extension can call `await ctx.reload()`, with a `ctx` of the type `CommandContext`. It should return right after that.
+
+### Built-in extensions
+
+`ppi` can bring extensions of its own. They are off, and one that is off is not even imported and adds nothing to a request. `-e builtin:NAME` turns one on for a run, and `extensions` in `~/.ppi/settings.json` for good, at the next start or `/reload`:
+
+```json
+{ "extensions": ["builtin:NAME"] }
+```
+
+They load after all others, also with `-e`, so any extension can replace their tools. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](#project-trust) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
+
+They use only the public API, so yours can do the same.
 
 ### Project Trust
 
@@ -208,6 +223,8 @@ def extension(pi: ExtensionAPI) -> None:
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
 - `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first, so use it in `agent_settled` and not in `turn_end`. `on_complete` and `on_error` tell how it ended. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
+- `ctx.is_project_trusted` tells whether the user has approved the project, also with `--approve`. Check it before you use files in `.ppi` of the project. It is also false if the project has nothing that `ppi` itself would load, because then nobody was asked.
+- `create_child_session` starts a [child session](#child-sessions).
 - `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
 
 ### Models in extensions
@@ -287,6 +304,54 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
+
+### Child sessions
+
+An extension can hand a part of the work to another agent, with a conversation of its own. An application does the same with `session.create_child_session()`:
+
+```python
+import asyncio
+
+from ppi import ExtensionAPI, ToolContext
+
+
+def extension(pi: ExtensionAPI) -> None:
+    @pi.register_tool
+    async def explore(question: str, ctx: ToolContext) -> str:
+        """Let another agent find something out."""
+        parent = ctx.session.file
+        async with await pi.create_child_session(
+            session_dir=parent and parent.with_suffix(""),
+            tools=[name for name in ("read", "bash") if name in pi.get_active_tools()],
+            append_system_prompt="Explore, and change nothing.",
+            ui=ctx.ui if ctx.has_ui else None,
+        ) as child:
+            pi.append_entry("explore", {"id": child.header["id"]})
+            work = asyncio.create_task(child.prompt(question))
+            stop = asyncio.create_task(ctx.signal.wait())
+            await asyncio.wait([work, stop], return_when=asyncio.FIRST_COMPLETED)
+            stop.cancel()
+            await child.abort()
+            await work
+            return child.last_assistant_text or "No answer"
+```
+
+What the child session gets from its parent:
+
+| | |
+| --- | --- |
+| Directory, settings, Project Trust, values of flags | The same. |
+| Extensions | New instances of those that the parent loaded last, also of packages, but not the built-in ones. What is new on disk does not count. **If one does not load, `create_child_session` raises an `ExtensionError`**, because it may be your permission gate. |
+| Tools | Those that are active in the parent, or fewer with `tools`. |
+| Model and thinking level | The same, unless you pass others. |
+| User | None, so dialogs give no answer. Pass `ctx.ui`, or a `UserInterface` of your own that calls it and says who asks. |
+| `--append-system-prompt`, conversation | Not passed on. |
+
+- It is saved in `session_dir`, under a new name, and its header names the file of the parent. Without `session_dir` it is not saved. `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
+- Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.
+- `prompt` runs commands of extensions, as always. So do not pass on a text of the model that begins with a slash.
+- Close it after use. The parent does so at the latest when it closes or reloads. Ctrl-C stops only the parent, so watch `ctx.signal` as above.
+- A child session cannot have child sessions.
 
 ### Commands, flags and dialogs
 

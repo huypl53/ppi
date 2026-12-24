@@ -656,7 +656,7 @@ class ExtensionError(PpiError):
     def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
         self.extension = extension
         """The path of its file, the full name of its function, or, for an entry point,
-        `package:name`. Empty for a message of the user that waited for a reload, and
+        `package:name`, or `builtin:name`. Empty for a message of the user that waited for a reload, and
         could not be sent then."""
         self.event = event
         """The event it was handling, or None if it failed to load."""

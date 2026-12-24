@@ -1,21 +1,60 @@
-"""Finds the extensions of a directory, and imports extensions from files."""
+"""Finds the extensions of a directory and the built-in ones, and imports files."""
 
 import builtins
 import itertools
 import os
+import pkgutil
 import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
 from contextlib import suppress
 from importlib.machinery import FileFinder, ModuleSpec, SourceFileLoader
+from importlib.metadata import EntryPoint
 from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
 from types import CodeType, ModuleType
 
-from ppi._types import PpiError
+from ppi import _builtin
+from ppi._types import PpiError, SettingsError
+
+BUILTIN = "builtin:"
+"""What the names of built-in extensions begin with, as in pi."""
 
 _PREFIX = "ppi_extension_"
 _numbers = itertools.count(1)
+
+
+def builtin_extension(name: str) -> EntryPoint:
+    """The built-in extension with this name, such as "builtin:todo". Imports nothing."""
+    names = [
+        f"{BUILTIN}{module.name}"
+        for module in pkgutil.iter_modules(_builtin.__path__)
+        if not module.name.startswith("_")
+    ]
+    if name not in names:
+        raise PpiError(
+            f"There is no built-in extension named {name!r}. Choose from: "
+            f"{', '.join(names) or '(none)'}."
+        )
+    module = f"{_builtin.__name__}.{name.removeprefix(BUILTIN)}"
+    return EntryPoint(name, f"{module}:extension", "ppi.extensions")
+
+
+def enabled_extensions(settings: Mapping[str, object]) -> list[EntryPoint]:
+    """The built-in extensions that `extensions` in the settings turns on."""
+    names = settings.get("extensions", [])
+    if not isinstance(names, list):
+        raise SettingsError(
+            f'"extensions" must be a list, such as ["{BUILTIN}NAME"], not {names!r}'
+        )
+    for name in names:
+        if not isinstance(name, str) or not name.startswith(BUILTIN):
+            raise SettingsError(
+                f'"extensions" turns on built-in extensions, as "{BUILTIN}NAME", and not '
+                f"{name!r}. Put your own into the directory `extensions` next to the "
+                "settings file."
+            )
+    return [builtin_extension(name) for name in names]
 
 
 def find_extensions(folder: Path) -> list[Path]:

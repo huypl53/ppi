@@ -171,6 +171,8 @@ async def create_agent_session(
     `on_extension_error` is told about that, and about every later failure. If it raises,
     creating the session or the prompt fails with that exception. By default the error is
     logged. `model` and the default can be a model of a provider that one registers.
+    "builtin:NAME" turns on a built-in extension, as `extensions` in the settings does. It
+    loads after all others, and an unknown name raises a PpiError.
 
     With `tools`, the model can only ever use the tools with these names, whatever
     extensions turn on. Each must exist once the extensions have started. An empty list
@@ -203,9 +205,6 @@ async def create_agent_session(
 
     `packages` are entry points that load after all others, as the packages of `ppi` do.
     """
-    check_level(thinking_level)
-    if isinstance(tools, str):
-        raise TypeError("tools must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
     restored = None
     if session_file is None:
@@ -220,23 +219,36 @@ async def create_agent_session(
         resources = Resources(
             file.cwd, settings, extensions, packages, discover, trust_project
         )
-        models, found = await resources.find()
-        host = ExtensionHost(on_extension_error, file.cwd, models)
-        try:
-            await host.load_all(found)
-            host.set_flags(flags or {})
-            # Only now, because it may be a model of an extension.
-            chosen = _chosen_model(models, model, restored)
-        except BaseException:
-            await host.close(HURRY_SECONDS)
-            raise
-        session = AgentSession(
-            chosen, models, file.cwd, file, host, resources, options, restored
+        return await _opened(
+            file, resources, on_extension_error, options, flags, model, restored
         )
-        return await _started(session)
     except BaseException:
         file.close()
         raise
+
+
+async def _opened(
+    file: SessionFile,
+    resources: Resources,
+    report: Callable[[ExtensionError], None],
+    options: "_Options",
+    flags: Flags | FlagChooser | None,
+    model: str | None,
+    restored: Restored | None = None,
+) -> "AgentSession":
+    models, found = await resources.find()
+    host = ExtensionHost(report, file.cwd, models)
+    try:
+        await host.load_all(found)
+        host.set_flags(flags or {})
+        # Only now, because it may be a model of an extension.
+        chosen = _chosen_model(models, model, restored)
+    except BaseException:
+        await host.close(HURRY_SECONDS)
+        raise
+    return await _started(
+        AgentSession(chosen, models, file.cwd, file, host, resources, options, restored)
+    )
 
 
 def _chosen_model(models: Models, name: str | None, restored: Restored | None) -> Model:
@@ -288,6 +300,12 @@ class _Options:
     append_system_prompt: str
     on_event: Listener | None
     ui: UserInterface | None
+    is_child: bool = False
+
+    def __post_init__(self) -> None:
+        check_level(self.thinking_level)
+        if isinstance(self.tools, str):
+            raise TypeError("tools must be a list of names, not one string")
 
 
 class AgentSession:
@@ -342,6 +360,9 @@ class AgentSession:
         self._flag_values = extensions.flag_values
         """What the user chose, also for a flag that is gone since a reload."""
         self._resources = resources
+        self._is_child = options.is_child
+        self._children: list[AgentSession] = []
+        """The child sessions that may still be open."""
         self._reloading: asyncio.Task[None] | None = None
         self._is_broken = False
         """Whether the last reload failed, so that there may be no permission gate."""
@@ -897,7 +918,14 @@ class AgentSession:
                 self._end_compactions()
             )
         await self._notify({"type": "session_shutdown", "reason": reason})
+        # This also ends the child sessions that are only being created.
         await self._extensions.close(HURRY_SECONDS)
+        if self._children:
+            # Nobody else would stop their tools.
+            closing = _Supervisor(self._signal, lambda: self._hurry)
+            await closing.finish(*(child.close() for child in self._children))
+            self._children.clear()
+            supervisor.failures += closing.failures
         if reason == "reload":
             self._clear_statuses()
         return supervisor
@@ -907,6 +935,104 @@ class AgentSession:
             if self._ui:
                 self._ui.set_status(key, None)
         self._statuses.clear()
+
+    async def create_child_session(
+        self,
+        *,
+        session_dir: str | os.PathLike[str] | None = None,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | None = None,
+        tools: Sequence[str] | None = None,
+        append_system_prompt: str = "",
+        ui: UserInterface | None = None,
+    ) -> "AgentSession":
+        """Create a session for a part of the work, with a conversation of its own.
+
+        It gets the directory, the settings, the approval of the project, the values of
+        flags, and new instances of the extensions, all as this session loaded them last.
+        What is new on disk since does not count. If one of the extensions does not load
+        now, this raises its ExtensionError, because it may be a permission gate. Built-in
+        extensions are left out, and a child session cannot have children.
+
+        `session_dir` is the directory to save it in, under a new name. The header then
+        names the file of this session. Without it, the child session is not saved.
+
+        `model` and `thinking_level` are by default those of this session. `tools` can
+        only name tools that are active in it, which are also the default. One that was
+        registered since the extensions started can be missing in the child session.
+
+        `ui` answers the dialogs. An extension can pass its `ctx.ui`, or an interface that
+        calls it, if `ctx.has_ui`. By default nobody answers. `append_system_prompt` of
+        this session is not passed on. Later failures of the extensions are reported as
+        those of this session.
+
+        Close it after use, for example with `async with`. This session closes it when it
+        closes or reloads, but `abort()` here does not stop it.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Open it again to create a child session."
+            )
+        if self._is_child:
+            raise PpiError("A child session cannot have a child session of its own.")
+        if self._is_broken:
+            if self._is_starting:
+                raise SessionBusyError(_RELOADING)
+            raise PpiError(f"The last reload failed. {_BROKEN}")
+        active = list(self._active_tools())
+        options = _Options(
+            active if tools is None else tools,
+            # What was wanted, because another model may have that level.
+            thinking_level
+            or (
+                self._wanted_level
+                if self._is_level_chosen or self._model.is_known
+                else None
+            ),
+            append_system_prompt,
+            None,
+            ui,
+            is_child=True,
+        )
+        if unknown := sorted(set(tools or ()) - set(active)):
+            raise PpiError(
+                "A child session can only have tools that are active in its parent, and "
+                f"not {', '.join(map(repr, unknown))}. Choose from: "
+                f"{', '.join(active) or '(none)'}."
+            )
+        parent = {"parentSession": str(self._file.path)} if self._file.persist else {}
+        file = SessionFile.new(
+            self._cwd,
+            persist=session_dir is not None,
+            folder=None if session_dir is None else Path(session_dir),
+            **parent,
+        )
+        host, values = self._extensions, self._flag_values
+
+        def report(error: ExtensionError) -> None:
+            if error.event is None:
+                raise error
+            host._report(error)
+
+        async def create() -> AgentSession:
+            child = await _opened(
+                file,
+                self._resources.for_child(),
+                report,
+                options,
+                lambda flags: {
+                    flag.name: values[flag.name]
+                    for flag in flags
+                    if flag.name in values
+                },
+                model or f"{self._model.provider}/{self._model.id}",
+            )
+            self._children = [item for item in self._children if not item._closed]
+            self._children.append(child)
+            return child
+
+        # A task of the extensions, so that the end of this session stops it.
+        return await host.start(None, create())
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -975,7 +1101,9 @@ class AgentSession:
             raise asyncio.CancelledError
         # Only now, because extensions may register tools when they start.
         available = {**_tools.TOOLS, **self._extensions.tools()}
-        if unknown := sorted((self._allowed or set()) - available.keys()):
+        unknown = sorted((self._allowed or set()) - available.keys())
+        # A child session may lack one that its parent got only since it started.
+        if unknown and not self._is_child:
             raise PpiError(
                 f"There is no tool named {', '.join(map(repr, unknown))}. Choose from: "
                 f"{', '.join(available)}."
@@ -1145,6 +1273,7 @@ class AgentSession:
             compact,
             ui,
             has_ui,
+            self._resources.is_trusted,
         )
 
     async def _notify(self, event: Notice) -> None:

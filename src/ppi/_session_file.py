@@ -186,8 +186,18 @@ class SessionFile:
         self._unsaved = b""
 
     @classmethod
-    def new(cls, cwd: str, *, persist: bool = True) -> "SessionFile":
-        path, header = _new_session(cwd)
+    def new(
+        cls,
+        cwd: str,
+        *,
+        persist: bool = True,
+        folder: Path | None = None,
+        **fields: object,
+    ) -> "SessionFile":
+        """`folder` is another place than the usual one. The header gets the fields."""
+        path, header = _new_session(cwd, **fields)
+        if folder:
+            path = folder.absolute() / path.name
         file = cls(json.loads(header), path, cwd, persist=persist)
         file._unsaved = header
         return file
@@ -576,7 +586,7 @@ def _new_session(cwd: str, **fields: object) -> tuple[Path, bytes]:
 
 def _make_folder(path: Path) -> None:
     # Sessions can hold secrets, so only the owner may read them.
-    for folder in reversed(path.parents[:3]):
+    for folder in reversed(path.parents):
         folder.mkdir(mode=0o700, exist_ok=True)
 
 

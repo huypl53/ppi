@@ -11,7 +11,12 @@ from pathlib import Path
 from typing import TYPE_CHECKING
 
 from ppi._contract import call
-from ppi._local import find_extensions
+from ppi._local import (
+    BUILTIN,
+    builtin_extension,
+    enabled_extensions,
+    find_extensions,
+)
 from ppi._models import Models, load_settings, project_settings
 from ppi._types import PpiError, SettingsError
 
@@ -53,12 +58,20 @@ class Resources:
     ) -> None:
         self._cwd = cwd
         self._settings = settings
-        self._given = list(extensions)
+        self._given: list[Source] = []
+        self._builtin: list[EntryPoint] = []
+        for item in extensions:
+            if isinstance(item, str) and item.startswith(BUILTIN):
+                self._builtin.append(builtin_extension(item))
+            else:
+                self._given.append(item)
         self._packages = list(packages)
         self._discover = discover
         self._trust = trust
         self.is_trusted = trust is True
         """Whether the user has approved the project, as of the last start or reload."""
+        self._found: tuple[Mapping[str, object], list[Source]] = {}, []
+        """The settings and the extensions of then, without the built-in ones."""
 
     async def find(self) -> tuple[Models, list[Source]]:
         """The providers of the settings, and the extensions in the order to load them.
@@ -67,23 +80,47 @@ class Resources:
         """
         found = list(self._given)
         settings = self._settings
+        is_trusted = self.is_trusted
         if self._discover:
-            project, problem = _look_into(self._cwd, with_settings=settings is None)
+            if settings is None:
+                # First, because if they are damaged the question would be in vain.
+                settings = load_settings()
+            project, problem = _look_into(
+                self._cwd, with_settings=self._settings is None
+            )
             if callable(self._trust):
                 # Each time, because the decision can have changed.
-                self.is_trusted = (
+                is_trusted = (
                     bool(project.resources) and await call(self._trust, project) is True
                 )
-            if self.is_trusted and problem:
+            if is_trusted and problem:
                 raise problem
-            resources = list(project.resources) if self.is_trusted else []
-            if settings is None:
-                settings = load_settings()
-                if resources and resources[0].name == "settings.json":
-                    settings = project_settings(settings, resources.pop(0))
+            resources = list(project.resources) if is_trusted else []
+            if (
+                self._settings is None
+                and resources
+                and resources[0].name == "settings.json"
+            ):
+                settings = project_settings(settings, resources.pop(0))
             found += self._local(resources)
         found += self._packages
-        return Models(settings or {}), found
+        settings = settings or {}
+        models = Models(settings)
+        builtin = dict.fromkeys([*self._builtin, *enabled_extensions(settings)])
+        self.is_trusted = is_trusted
+        self._found = settings, found
+        # Last, so that any other extension can replace their tools.
+        return models, [*found, *builtin]
+
+    def for_child(self) -> "Resources":
+        """The same for a child session, and not what is on disk by now.
+
+        If the file of a permission gate is gone, loading it must fail. The built-in
+        extensions are left out, because a sub-agent gets no others and no todo list.
+        """
+        settings, found = self._found
+        settings = {key: settings[key] for key in settings if key != "extensions"}
+        return Resources(self._cwd, settings, found, (), False, self.is_trusted)
 
     def _local(self, project: list[Path]) -> Iterator[Path]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
