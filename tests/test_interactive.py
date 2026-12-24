@@ -184,7 +184,8 @@ class Window:
 @contextmanager
 def opened(*args: str | Path, columns: int = 100) -> Generator[Window]:
     with started(PPI, *args, columns=columns) as window:
-        window.wait("/help lists the commands")
+        # A long history may already have moved it off the screen.
+        window.wait(lambda _: b"/help lists the commands" in window.raw)
         window.wait("anthropic/claude-opus-5-6")
         yield window
 
