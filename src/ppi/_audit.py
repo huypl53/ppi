@@ -111,6 +111,14 @@ def describe_extension(
     else:
         root = _file(source)
         files = [root] if root else []
+        if (
+            root
+            and root.name == "__init__.py"
+            and isinstance(source, str | os.PathLike)
+        ):
+            # Where it finds its helpers, also if it is a link.
+            root = Path(os.path.realpath(root)).parent
+            files = _python_files(root)
     return {
         "name": name,
         "source": str(root) if root else None,
@@ -141,14 +149,14 @@ def _package(module: str) -> tuple[Path | None, list[Path]]:
         if file := getattr(found, "__file__", None):
             path = Path(file).absolute()
             if hasattr(found, "__path__"):
-                return path.parent, [
-                    # A folder can have such a name, and a link lead nowhere.
-                    file
-                    for file in path.parent.rglob("*.py")
-                    if file.is_file()
-                ]
+                return path.parent, _python_files(path.parent)
             return path, [path]
     return None, []
+
+
+def _python_files(folder: Path) -> list[Path]:
+    # A folder can have such a name, and a link lead nowhere.
+    return [file for file in folder.rglob("*.py") if file.is_file()]
 
 
 def _digest(root: Path, files: list[Path]) -> str | None:

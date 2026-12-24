@@ -61,10 +61,15 @@ class ExtensionUI(UserInterface):
         user: UserInterface | None,
         signal: CancelSignal,
         turn: asyncio.Lock,
+        statuses: set[str],
+        is_replaced: Callable[[], bool],
         record: Callable[..., bool],
         can_redact_results: Callable[[], bool],
     ) -> None:
         """`turn` is held while a dialog is open. All contexts of a session share it.
+
+        They also share `statuses`, the keys of those in view. Nothing is shown any more
+        once a reload has replaced the extension.
 
         `record` gets the kind and the fields of an entry for the audit, and returns
         whether it was recorded. `can_redact_results` tells whether an extension may take
@@ -74,6 +79,8 @@ class ExtensionUI(UserInterface):
         self._has_user = user is not None
         self._signal = signal
         self._turn = turn
+        self._statuses = statuses
+        self._is_replaced = is_replaced
         self._record = record
         self._can_redact_results = can_redact_results
         self._unasked: list[object] = []
@@ -90,7 +97,11 @@ class ExtensionUI(UserInterface):
     def set_status(self, key: str, text: str | None) -> None:
         if text is not None:
             _text(text, "The status")
-        self._tell(self._user.set_status, _text(key, "The key"), text)
+        self._tell(self._keep_status, _text(key, "The key"), text)
+
+    def _keep_status(self, key: str, text: str | None) -> None:
+        (self._statuses.discard if text is None else self._statuses.add)(key)
+        self._user.set_status(key, text)
 
     async def select(self, title: str, options: Sequence[str]) -> str | None:
         _text(title, "The title")
@@ -135,11 +146,16 @@ class ExtensionUI(UserInterface):
             is_here = asyncio.get_running_loop() is self._loop
         except RuntimeError:
             is_here = False
+
+        def tell() -> None:
+            if not self._is_replaced():
+                function(*args)
+
         if is_here:
-            function(*args)
+            tell()
         else:
             # Tools that are not async call this from their own thread.
-            self._loop.call_soon_threadsafe(function, *args)
+            self._loop.call_soon_threadsafe(tell)
 
     async def _ask[T: bool | str](
         self,
@@ -172,7 +188,8 @@ class ExtensionUI(UserInterface):
 
         async def ask() -> T | None:
             async with self._turn:
-                return await question()
+                # It can have ended while this waited.
+                return None if self._signal._ended.is_set() else await question()
 
         # What the user does there, such as to stop the run, is not done by the extension.
         with _audit.acting({}):

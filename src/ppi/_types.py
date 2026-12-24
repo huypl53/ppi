@@ -407,12 +407,12 @@ type AgentEvent = (
 
 class SessionStartEvent(TypedDict):
     type: Literal["session_start"]
-    reason: Literal["startup"]
+    reason: Literal["startup", "reload"]
 
 
 class SessionShutdownEvent(TypedDict):
     type: Literal["session_shutdown"]
-    reason: Literal["quit"]
+    reason: Literal["quit", "reload"]
 
 
 class FileOperations(TypedDict):
@@ -656,7 +656,8 @@ class ExtensionError(PpiError):
     def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
         self.extension = extension
         """The path of its file, the full name of its function, or, for an entry point,
-        `package:name`."""
+        `package:name`. Empty for a message of the user that waited for a reload, and
+        could not be sent then."""
         self.event = event
         """The event it was handling, or None if it failed to load."""
         doing = f"failed in {event}" if event else "could not be loaded"
@@ -667,9 +668,12 @@ class ExtensionError(PpiError):
             if own := [frame for frame in frames if frame.filename == extension]:
                 where = f" ({own[-1].filename}, line {own[-1].lineno})"
                 break
-        super().__init__(
-            f'Extension "{extension}" {doing}: {describe(cause, with_type=True)}{where}'
+        what = (
+            f'Extension "{extension}" {doing}'
+            if extension
+            else "The message that waited for the reload could not be sent"
         )
+        super().__init__(f"{what}: {describe(cause, with_type=True)}{where}")
         self.__cause__ = cause
 
 

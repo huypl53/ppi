@@ -28,6 +28,7 @@ from ppi import (
     AgentSession,
     ExtensionAPI,
     ExtensionContext,
+    ExtensionError,
     PpiError,
     SessionFileError,
     ToolCallEvent,
@@ -74,7 +75,7 @@ def audit(source: AgentSession | Path) -> list[dict[str, Any]]:
     path = source if isinstance(source, Path) else source.session_file
     assert path
     found = [e["data"] for e in read_all(path) if e.get("customType") == "ppi.audit"]
-    assert found.pop(0)["kind"] == "session_opened"
+    assert found.pop(0)["kind"] == "extensions_loaded"
     return found
 
 
@@ -838,7 +839,7 @@ async def test_opening_records_the_code_that_is_loaded(
     ours = {"source": __file__, "version": None}
     ours["sha256"] = file_digest(__file__)
     data = {
-        "kind": "session_opened",
+        "kind": "extensions_loaded",
         "reason": "startup",
         "ppi": version("ppi-agent"),
         "extensions": [
@@ -904,7 +905,7 @@ async def test_audit_is_kept_from_the_model_and_from_extensions(
         await session.prompt("More")
         assert all(message["role"] != "custom" for message in session.messages)
     assert [entry["kind"] for entry in audit(session)] == ["context_changed"]
-    assert branch[-1]["data"]["kind"] == "session_opened"
+    assert branch[-1]["data"]["kind"] == "extensions_loaded"
     for text in (json.dumps(events), *(json.dumps(r.body) for r in server.requests)):
         assert "ppi.audit" not in text
         assert "context_changed" not in text
@@ -956,7 +957,7 @@ def test_documented_commands_read_the_audit(server: FakeServer) -> None:
         results.append([json.loads(line) for line in done.stdout.splitlines()])
     everything, ran_with, blocked, answers, failures, code = results
     assert [line[1] for line in everything] == [
-        *("session_opened", "dialog", "tool_input_changed", "tool_blocked"),
+        *("extensions_loaded", "dialog", "tool_input_changed", "tool_blocked"),
         *("changed_input_ran", "handler_failed"),
     ]
     assert everything[2][2:] == ["story.py", "toolu_0"]
@@ -1176,7 +1177,7 @@ async def test_looking_at_a_session_does_not_change_it(
     entries = read_all(old)[len(before.splitlines()) :]
     told = [entry.get("data", {}) for entry in entries]
     assert [(entry.get("kind"), entry.get("title")) for entry in told] == [
-        ("session_opened", None),
+        ("extensions_loaded", None),
         ("dialog", "Start?"),
         ("handler_failed", None),
         ("dialog", "Deploy?"),
@@ -1187,24 +1188,32 @@ async def test_looking_at_a_session_does_not_change_it(
     ]
 
 
+WATCH = """
+import asyncio
+
+tasks = []
+
+def extension(pi):
+    contexts = asyncio.Queue()
+
+    async def watch():
+        (await contexts.get()).abort()
+
+    tasks.append(asyncio.create_task(watch()))
+    pi.on("agent_start")(lambda event, ctx: contexts.put_nowait(ctx))
+    pi.on("turn_start")(lambda event, ctx: asyncio.sleep(0.05))
+"""
+
+
 async def test_abort_by_a_task_from_loading_is_not_the_users(
     server: FakeServer,
 ) -> None:
-    tasks: list[asyncio.Task[None]] = []
-
-    def extension(pi: ExtensionAPI) -> None:
-        contexts: asyncio.Queue[ExtensionContext] = asyncio.Queue()
-
-        async def watch() -> None:
-            (await contexts.get()).abort()
-
-        tasks.append(asyncio.create_task(watch()))
-        pi.on("agent_start")(lambda event, ctx: contexts.put_nowait(ctx))
-        pi.on("turn_start")(lambda event, ctx: asyncio.sleep(0.05))
-
-    async with await opened(extension) as session:
+    make_folder({"__init__.py": WATCH})
+    async with await opened("gate") as session:
         await session.prompt("Go")
-    assert audit(session)[0] == {"kind": "run_aborted", "extension": by(extension)}
+    # Under the name that all other entries have.
+    name = "gate/__init__.py"
+    assert audit(session)[0] == {"kind": "run_aborted", "extension": name}
 
 
 @pytest.mark.parametrize("where", ["tool", "command", "closing"])
@@ -1355,13 +1364,24 @@ async def test_extension_that_changes_an_input_twice_is_named_once(
     assert started["changedBy"] == [by(extension)]
 
 
+@pytest.mark.parametrize("when", ["waiting", "at an event"])
 async def test_abort_that_cannot_be_recorded(
-    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, when: str
 ) -> None:
     disk_is_full_for(monkeypatch, "run_aborted")
     barrier = Barrier()
+    aborts: list[asyncio.Task[None]] = []
+
+    def abort(event: Any) -> None:
+        if event["type"] == "message_update" and when != "waiting":
+            # Eager, so that the run is cancelled while it closes the connection.
+            loop = asyncio.get_running_loop()
+            work = asyncio.Task(session.abort(), loop=loop, eager_start=True)
+            aborts.append(work)
+
     server.reply(*anthropic_reply("Hel", barrier, "lo"))
     async with await opened() as session:
+        session.subscribe(abort)
         prompt = asyncio.create_task(session.prompt("Go"))
         assert await asyncio.to_thread(barrier.reached.wait, 5)
         await session.abort()
@@ -1448,3 +1468,318 @@ async def test_hash_of_unusual_packages(
     assert locked["source"] == str(folder / "spaces" / "locked")
     if os.geteuid():
         assert locked["sha256"] is None
+
+
+# Reloads
+
+GATE = """
+def extension(pi):
+    @pi.on("session_start")
+    def start(event, ctx):
+        pi.append_entry("start", event["reason"])
+
+    @pi.on("session_shutdown")
+    def stop(event, ctx):
+        raise OSError
+"""
+
+
+def broken_gate(error: ExtensionError) -> None:
+    """As the command does: without its extensions, a session does not go on."""
+    if error.event is None:
+        raise error
+
+
+def loads(path: Path) -> list[tuple[str, Any, Any]]:
+    """What the session tells about the extensions, in order."""
+    told = []
+    for entry in read_all(path):
+        data = entry.get("data", {})
+        if entry.get("customType") == "start":
+            told.append(("start", data, None))
+        elif entry.get("customType") == "ppi.audit":
+            hashes = [item["sha256"] for item in data.get("extensions", ())]
+            told.append((data["kind"], data.get("reason") or data.get("error"), hashes))
+    return told
+
+
+async def test_reloads_tell_which_code_was_active(server: FakeServer) -> None:
+    write("gate.py", GATE)
+    first = file_digest("gate.py")
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    async with await opened("gate.py", on_extension_error=broken_gate) as session:
+        await session.prompt("Go")
+        write("gate.py", GATE + "# changed\n")
+        second = file_digest("gate.py")
+        await session.reload()
+        assert session.session_file
+        # At once, because nobody knows what comes next.
+        assert loads(session.session_file)[-2][:2] == ("extensions_loaded", "reload")
+        write("gate.py", "def extension(pi:\n")
+        with pytest.raises(PpiError, match="may be a permission gate"):
+            await session.reload()
+        assert loads(session.session_file)[-1][:2] == (
+            *("extensions_removed", "SyntaxError"),
+        )
+        with pytest.raises(PpiError, match="last reload failed"):
+            await session.prompt("Refused")
+        write("gate.py", GATE)
+        await session.reload()
+        await session.prompt("Go on")
+    ended = ("handler_failed", "OSError", [])
+    assert loads(session.session_file) == [
+        ("extensions_loaded", "startup", [first]),
+        ("start", "startup", None),
+        ended,
+        ("extensions_loaded", "reload", [second]),
+        ("start", "reload", None),
+        ended,
+        ("extensions_removed", "SyntaxError", []),
+        ("extensions_loaded", "reload", [first]),
+        ("start", "reload", None),
+        ended,
+    ]
+    (removed,) = [
+        entry for entry in audit(session) if entry["kind"] == "extensions_removed"
+    ]
+    assert removed == {
+        **{"kind": "extensions_removed", "extension": "gate.py"},
+        "error": "SyntaxError",
+    }
+
+
+@pytest.mark.parametrize("how", ["handler", "stopped"])
+async def test_reload_that_fails_late_or_is_stopped(
+    server: FakeServer, how: str
+) -> None:
+    waiting = asyncio.Event()
+    count = 0
+
+    def extension(pi: ExtensionAPI) -> None:
+        nonlocal count
+        count += 1
+
+        @pi.on("session_start")
+        async def start(event: Any, ctx: ExtensionContext) -> None:
+            if event["reason"] == "reload" and count == 2:
+                if how == "handler":
+                    raise ValueError(SECRET)
+                waiting.set()
+                await asyncio.sleep(100)
+
+    def fail(error: ExtensionError) -> None:
+        raise error
+
+    server.reply(*anthropic_reply("One"))
+    async with await opened(extension, on_extension_error=fail) as session:
+        await session.prompt("Go")
+        reload = asyncio.create_task(session.reload())
+        if how == "stopped":
+            await waiting.wait()
+            reload.cancel()
+        await asyncio.wait([reload])
+        assert session.session_file
+        found = [entry for entry in audit(session) if "extension" not in entry["kind"]]
+        assert SECRET not in json.dumps(audit(session))
+        kinds = [entry[:2] for entry in loads(session.session_file)][1:]
+    failed = ("handler_failed", "ValueError")
+    error = "ValueError" if how == "handler" else "CancelledError"
+    assert kinds == [
+        ("extensions_loaded", "reload"),
+        *([failed] if found else []),
+        ("extensions_removed", error),
+    ]
+    assert bool(found) == (how == "handler")
+
+
+async def test_reload_that_changes_nothing_or_goes_on_without_one(
+    server: FakeServer,
+) -> None:
+    settings = Path.home() / ".ppi" / "settings.json"
+    settings.parent.mkdir()
+    write("gate.py", GATE)
+    server.reply(*anthropic_reply("One"))
+    async with await opened("gate.py", print_nothing, discover=True) as session:
+        await session.prompt("Go")
+        settings.write_text("{", encoding="utf-8")
+        before = audit(session)
+        with pytest.raises(PpiError):
+            await session.reload()
+        assert audit(session) == before
+        settings.write_text("{}", encoding="utf-8")
+        write("gate.py", "raise ValueError")
+        # An application that is only told goes on, and the list tells with what.
+        await session.reload()
+    *_, loaded = audit(session)
+    assert (loaded["kind"], loaded["reason"]) == ("extensions_loaded", "reload")
+    assert [item["name"] for item in loaded["extensions"]] == [by(print_nothing)]
+
+
+async def test_reload_of_an_unused_session_does_not_change_it(
+    server: FakeServer,
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    async with await opened() as session:
+        await session.prompt("Go")
+    path = session.session_file
+    assert path
+    before = path.read_bytes()
+    code = "def extension(pi): pi.on('session_start')(lambda *_: 1 / 0)\n"
+    write("gate.py", code)
+    options = {"session_file": path, "on_extension_error": broken_gate}
+    async with await opened("gate.py", **options) as session:
+        await session.reload()
+        write("gate.py", "raise ValueError")
+        with pytest.raises(PpiError):
+            await session.reload()
+        assert path.read_bytes() == before
+    assert path.read_bytes() == before
+    write("gate.py", code)
+    server.reply(*anthropic_reply("Two"))
+    async with await opened("gate.py", **options) as session:
+        await session.reload()
+        await session.prompt("Go on")
+    failed = ("handler_failed", "ZeroDivisionError")
+    assert [entry[:2] for entry in loads(path)[1:]] == [
+        *(("extensions_loaded", "startup"), failed),
+        *(("extensions_loaded", "reload"), failed),
+    ]
+
+
+async def test_removal_that_cannot_be_recorded(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk_is_full_for(monkeypatch, "extensions_removed")
+    tasks: list[asyncio.Task[None]] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            if event["reason"] == "reload":
+                tasks.append(asyncio.create_task(wait(pi)))
+                raise ValueError("no gate")
+
+    async def wait(pi: ExtensionAPI) -> None:
+        await pi.exec("sleep", ["60"])
+
+    def fail(error: ExtensionError) -> None:
+        raise error
+
+    server.reply(*anthropic_reply("One"))
+    async with await opened(extension, on_extension_error=fail) as session:
+        await session.prompt("Go")
+        with pytest.raises(PpiError, match="(?s)no gate.*No space left"):
+            await session.reload()
+        # The failed extensions are ended all the same.
+        async with asyncio.timeout(5):
+            await asyncio.wait(tasks)
+        with pytest.raises(PpiError, match="last reload failed"):
+            await session.prompt("Refused")
+
+
+def make_folder(files: dict[str, str]) -> Path:
+    folder = Path("gate").absolute()
+    for name, text in files.items():
+        (folder / name).parent.mkdir(parents=True, exist_ok=True)
+        (folder / name).write_text(text, encoding="utf-8")
+    # A link to the directory, and one to the file, whose helpers are where it leads.
+    Path("link").symlink_to(folder)
+    Path("far").mkdir()
+    Path("far/__init__.py").symlink_to(folder / "__init__.py")
+    return folder
+
+
+async def test_hash_covers_the_helpers_of_a_directory(server: FakeServer) -> None:
+    code = "import helper\ndef extension(pi): pass\n"
+    files = {"__init__.py": code, "helper.py": "", "helper2.py": code}
+    files["parts/more.py"] = ""
+    folder = make_folder(files)
+
+    def expected() -> str:
+        lines = [f"{file_digest(folder / name)}  {name}\n" for name in sorted(files)]
+        return digest("".join(lines).encode())
+
+    server.reply(*anthropic_reply("One"))
+    names = ("gate", "link/__init__.py", "far", "gate/helper2.py")
+    async with await opened(*names) as session:
+        await session.prompt("Go")
+        first = expected()
+        write("gate/helper.py", "NEW = 1")
+        await session.reload()
+    assert session.session_file
+    startup, reload = [
+        entry["data"]["extensions"]
+        for entry in read_all(session.session_file)
+        if entry.get("data", {}).get("kind") == "extensions_loaded"
+    ]
+    for loaded, sha256 in ((startup, first), (reload, expected())):
+        *folders, single = loaded
+        assert [item["name"] for item in folders] == [
+            *("gate/__init__.py", "link/__init__.py", "far/__init__.py")
+        ]
+        real = str(folder.resolve())
+        assert {(item["source"], item["sha256"]) for item in folders} == {
+            (real, sha256)
+        }
+        # Of a single file, only itself.
+        assert single["sha256"] == digest(code.encode())
+    assert first != expected()
+
+
+# Handlers that are given up
+
+
+async def test_message_is_saved_without_what_a_handler_wanted(
+    server: FakeServer,
+) -> None:
+    waiting = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("message_end")
+        async def redact(event: Any, ctx: ExtensionContext) -> None:
+            if event["message"]["role"] == "toolResult":
+                waiting.set()
+                await asyncio.sleep(100)
+
+    server.reply(*anthropic_tools(("bash", {"command": "echo hi"})))
+    async with await opened(extension) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await waiting.wait()
+        prompt.cancel()
+        await asyncio.sleep(0.01)
+        prompt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+    aborted, failed = audit(session)
+    assert aborted == {"kind": "run_aborted"}
+    assert failed == {
+        **{"kind": "handler_failed", "extension": by(extension)},
+        **{"event": "message_end", "toolCallId": "toolu_0", "toolName": "bash"},
+        "error": "CancelledError",
+    }
+    assert story(session)[-3:-1] == ["handler_failed", "toolResult"]
+
+
+@pytest.mark.parametrize("event", ["tool_result", "message_end"])
+async def test_failure_that_ends_the_run_is_not_given_up(
+    server: FakeServer, event: Any
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on(event)
+        def fail(event: Any, ctx: ExtensionContext) -> None:
+            if event.get("message", event).get("toolCallId"):
+                raise ValueError
+
+    def stop(error: ExtensionError) -> None:
+        raise error
+
+    server.reply(*anthropic_tools(("bash", {"command": "echo hi"})))
+    async with await opened(extension, on_extension_error=stop) as session:
+        with pytest.raises(ExtensionError):
+            await session.prompt("Go")
+    path = session.session_file
+    assert path
+    errors = [data.get("error") for data in audit(session)]
+    assert errors[0] == "ValueError"
+    assert "CancelledError" not in errors

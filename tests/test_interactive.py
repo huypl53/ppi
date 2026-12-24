@@ -1144,6 +1144,11 @@ def test_ctrl_c_stops_a_compaction(server: FakeServer, tmp_path: Path) -> None:
         window.wait("… Summarizing the older part")
         window.send("Fourth")
         window.wait("Steering: Fourth")
+        # Otherwise the summary would be the answer to the next request.
+        limit = time.monotonic() + 10
+        while not server.requests:
+            assert time.monotonic() < limit
+            time.sleep(0.01)
         window.type(CTRL_C)
         shown = window.wait_until_idle()
         assert "The compaction was cancelled." in shown
