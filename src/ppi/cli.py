@@ -242,6 +242,18 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
             block["type"] == "text" for block in message["content"]
         ):
             print(file=answer, flush=True)
+            if message["stopReason"] == "error":
+                # It cannot be taken back, and that of a retry would seem to continue it.
+                print(
+                    "The text above is incomplete, because the request failed.",
+                    file=sys.stderr,
+                )
+    elif event["type"] == "auto_retry_start":
+        print(
+            f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
+            f"{event['maxAttempts']}): {event['errorMessage']}",
+            file=sys.stderr,
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

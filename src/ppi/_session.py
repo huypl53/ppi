@@ -26,6 +26,7 @@ from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     AssistantMessage,
+    AutoRetryEnd,
     ExtensionError,
     Message,
     PpiError,
@@ -55,6 +56,14 @@ type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecut
 
 GRACE_SECONDS = 2.0
 """How long tools may take to clean up and return once the run is cancelled."""
+
+MAX_RETRIES = 3
+"""How often a request is sent again if the provider fails only for now, as in pi."""
+
+# shortcut: as in pi by default, a retry-after header is not read, honour it when limits
+# that last longer than the 14 seconds of all waits turn out to be common.
+RETRY_SECONDS = 2.0
+"""How long to wait before the first retry. Each later wait is twice as long."""
 
 HURRY_SECONDS = 0.1
 """How long they get when the prompt is cancelled a second time."""
@@ -133,6 +142,7 @@ class AgentSession:
         self._extensions = extensions
         self._tools: dict[str, RegisteredTool] = {}
         self._messages: list[Message] = []
+        self._usage = total_usage([])
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
         self._signal = CancelSignal()
@@ -158,15 +168,12 @@ class AgentSession:
 
     @property
     def usage(self) -> Usage:
-        """Tokens and cost of the whole session, in USD."""
-        return total_usage(
-            message["usage"]
-            for message in self._messages
-            if message["role"] == "assistant"
-        )
+        """Tokens and cost of the whole session, in USD, failed attempts included."""
+        return total_usage([self._usage])
 
     @property
     def messages(self) -> list[Message]:
+        """The conversation. As in pi, it lacks failed answers that were retried."""
         return list(self._messages)
 
     @property
@@ -206,8 +213,10 @@ class AgentSession:
         """Send a message and return once the agent has settled.
 
         As in pi, a provider failure is not raised: the last message then has the
-        stopReason "error" and an errorMessage. A message that cannot be saved raises
-        SessionFileError, and is then not part of the conversation.
+        stopReason "error" and an errorMessage. If it may be over soon, the request is
+        first sent again, up to three times. Subscribers get "auto_retry_start" before
+        each wait. A message that cannot be saved raises SessionFileError, and is then
+        not part of the conversation.
 
         Cancelling the task that awaits this stops the run like `abort()`, and only then
         raises CancelledError. Cancelling it again cuts the time for tools short.
@@ -298,14 +307,21 @@ class AgentSession:
         for listener in list(self._listeners):
             listener(event)
 
-    def _record(self, message: Message) -> None:
-        """Save a message, and only then tell the subscribers, who may fail."""
+    def _record(self, message: Message) -> str | None:
+        """Save a message, and only then tell the subscribers, who may fail.
+
+        Returns the ID of its entry, if the session is saved.
+        """
+        entry_id = None
         if self._file:
             # The file starts with the first user message, as in pi.
             save = message["role"] != "system" or bool(self._messages)
-            self._file.append("message", save=save, message=message)
+            entry_id = self._file.append("message", save=save, message=message)
         self._messages.append(message)
+        if message["role"] == "assistant":
+            self._usage = total_usage([self._usage, message["usage"]])
         self._emit({"type": "message_end", "message": message})
+        return entry_id
 
     async def _answer(self, text: str, signal: CancelSignal) -> None:
         start = len(self._messages)
@@ -319,6 +335,7 @@ class AgentSession:
         self._declare_tools()
         self._emit({"type": "message_start", "message": user})
         self._record(user)
+        retries = 0
         while True:
             if signal.cancelled and (run := asyncio.current_task()):
                 # As in pi, a run that ends during its tools ends with an empty answer.
@@ -330,26 +347,90 @@ class AgentSession:
             complete = _tools.with_missing_results(self._messages)
             messages = for_model(_with_one_system_message(complete), model)
             stream = provider.stream(self._client, key, model, messages)
+            entry_id, transient = None, False
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
-                        self._record(with_unique_ids(event["message"], self._messages))
+                        transient = event["transient"]
+                        entry_id = self._record(
+                            with_unique_ids(event["message"], self._messages)
+                        )
                     else:
                         self._emit(event)
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
             assert answer["role"] == "assistant"
+            if retries and answer["stopReason"] != "error":
+                self._end_retries(retries, answer)
+                retries = 0
             if answer["stopReason"] not in ("error", "aborted"):
                 results = await self._run_tools(answer, signal)
             self._emit({"type": "turn_end", "message": answer, "toolResults": results})
+            if transient and retries < MAX_RETRIES and not signal.cancelled:
+                retries += 1
+                # As in pi, each attempt is a run of its own.
+                messages = self._messages[start:]
+                self._emit(
+                    {"type": "agent_end", "messages": messages, "willRetry": True}
+                )
+                await self._wait_to_retry(answer, entry_id, retries, signal)
+                start = len(self._messages)
+                self._emit({"type": "agent_start"})
+                self._emit({"type": "turn_start"})
+                continue
             if not results:
                 break
             self._emit({"type": "turn_start"})
             if not signal.cancelled:
                 self._declare_tools()
-        self._emit({"type": "agent_end", "messages": self._messages[start:]})
+        messages = self._messages[start:]
+        self._emit({"type": "agent_end", "messages": messages, "willRetry": False})
+        if retries:
+            self._end_retries(retries, answer)
         aborted = answer["stopReason"] == "aborted"
         self._emit({"type": "agent_settled", "aborted": aborted})
+
+    async def _wait_to_retry(
+        self,
+        failed: AssistantMessage,
+        entry_id: str | None,
+        attempt: int,
+        signal: CancelSignal,
+    ) -> None:
+        """Take the failed answer out of the conversation, and wait.
+
+        If the run is cancelled, the next attempt ends as aborted before it sends anything.
+        """
+        if self._file:
+            self._file.append("context_edit", targetId=entry_id, replacement=None)
+        self._messages.pop()
+        seconds = RETRY_SECONDS * 2 ** (attempt - 1)
+        self._emit(
+            {
+                "type": "auto_retry_start",
+                "attempt": attempt,
+                "maxAttempts": MAX_RETRIES,
+                "delayMs": round(seconds * 1000),
+                "errorMessage": failed.get("errorMessage", ""),
+            }
+        )
+        try:
+            await asyncio.sleep(seconds)
+        except asyncio.CancelledError:
+            # The end of the event loop cancels us too.
+            signal._set()
+
+    def _end_retries(self, attempt: int, answer: AssistantMessage) -> None:
+        end: AutoRetryEnd = {
+            "type": "auto_retry_end",
+            "success": answer["stopReason"] not in ("error", "aborted"),
+            "attempt": attempt,
+        }
+        if answer["stopReason"] == "aborted":
+            end["finalError"] = "Retry cancelled"
+        elif not end["success"]:
+            end["finalError"] = answer.get("errorMessage", "")
+        self._emit(end)
 
     def _declare_tools(self) -> None:
         """Tell the model which tools and prompt text are new since the last request."""

@@ -32,8 +32,10 @@ class SessionFile:
             }
         )
 
-    def append(self, kind: str, *, save: bool = True, **fields: object) -> None:
-        """Add an entry after the last one. Without `save` it waits for the next save.
+    def append(self, kind: str, *, save: bool = True, **fields: object) -> str:
+        """Add an entry after the last one, and return its ID.
+
+        Without `save` it waits for the next save.
 
         After an error the entry does not exist, neither in the file nor here, so that
         no later entry can name a parent that the file lacks.
@@ -62,6 +64,7 @@ class SessionFile:
         self._unsaved = data
         self._ids.add(entry_id)
         self._leaf = entry_id
+        return entry_id
 
     def _write(self, data: bytes) -> None:
         # Sessions can hold secrets, so only the owner may read them.

@@ -29,6 +29,13 @@ class Barrier:
         self._released.wait(TIMEOUT)
 
 
+class Drop(Barrier):
+    """Put one between two chunks to break the connection there."""
+
+    def hold(self) -> None:
+        raise ConnectionError
+
+
 @dataclass
 class Request:
     path: str
