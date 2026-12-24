@@ -49,9 +49,8 @@ async def stream(
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
                 if (
-                    chunk.get("model", model.id) != model.id
-                    and "responseModel" not in message
-                ):
+                    chunk.get("model") or model.id
+                ) != model.id and "responseModel" not in message:
                     message = {**message, "responseModel": chunk["model"]}
                 if not started:
                     started = True

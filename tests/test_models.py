@@ -157,7 +157,7 @@ async def test_reasoning_and_the_model_that_answered_are_recorded(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:
     server.reply(
-        openai_chunk({"role": "assistant", "content": None}, model="local-1-dated"),
+        openai_chunk({"role": "assistant", "content": None}, model=None),
         openai_chunk({"reasoning_content": "Let me "}),
         openai_chunk({"reasoning_content": "think"}),
         ": keep-alive\r\n\r\n",

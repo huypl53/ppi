@@ -236,6 +236,6 @@ def openai_reply(
         ),
         openai_chunk(finish_reason=finish_reason, **more),
         # The usage follows the finish reason, in a chunk without choices.
-        openai_chunk(**{**more, "choices": [], "usage": OPENAI_USAGE}),
+        openai_chunk(**more, choices=[], usage=OPENAI_USAGE),
         "data: [DONE]\n\n",
     ]
