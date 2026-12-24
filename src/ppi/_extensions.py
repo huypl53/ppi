@@ -307,7 +307,8 @@ class ExtensionAPI:
 
         `prompt_snippet` is the tool's line in the list of tools in the system prompt, and
         `prompt_guidelines` are added to the rules there. With `sequential`, no other call
-        of the same reply runs at the same time.
+        of the same reply runs at the same time. A child session has replies of its own, so
+        there the tool can run at the same time. Lock a file if that must not happen.
 
         A tool can be registered at any time. The model sees it from the next request on.
         Types must be defined at module level and imported at run time.

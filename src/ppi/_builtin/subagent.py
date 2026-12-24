@@ -13,9 +13,11 @@ from typing import Any, Literal, get_args
 from ppi import (
     AgentEvent,
     AgentSession,
+    AssistantMessage,
     CommandContext,
     ExtensionAPI,
     ExtensionContext,
+    Model,
     PpiError,
     SessionStartEvent,
     ThinkingLevel,
@@ -33,6 +35,9 @@ MAX_RUNNING = 4
 
 NEVER = ("todo", NAME)
 """Tools that no sub-agent gets."""
+
+MAX_CAUSE = 2000
+"""An error of an extension can hold all that it worked on."""
 
 MAX_DESCRIPTION = 1024
 """The model gets the descriptions with every request."""
@@ -141,6 +146,19 @@ def read_agents(folder: Path, problems: list[str]) -> dict[str, Agent]:
     return found
 
 
+def cut(text: str, limit: int) -> str:
+    return text if len(text) <= limit else f"{text[: limit - 1]}…"
+
+
+def printable(text: str) -> str:
+    """What a model or a file name says can hold anything, also what controls the terminal."""
+    return "".join(c if c.isprintable() else ascii(c)[1:-1] for c in text)
+
+
+def line(text: str, limit: int) -> str:
+    return cut(printable(" ".join(text.split())), limit)
+
+
 class Voice(UserInterface):
     """The user of the parent, who is told which sub-agent speaks."""
 
@@ -169,7 +187,7 @@ def activity(event: AgentEvent) -> str | None:
         return "thinking"
     if event["type"] == "tool_execution_start":
         first = next(iter(event["args"].values()), "")
-        return " ".join(f"{event['toolName']} {first}".split())[:200]
+        return f"{event['toolName']} {first}"
     if event["type"] == "auto_retry_start":
         return f"trying again after: {event['errorMessage']}"
     if event["type"] == "compaction_start":
@@ -177,20 +195,30 @@ def activity(event: AgentEvent) -> str | None:
     return None
 
 
-def outcome(work: asyncio.Task[None], child: AgentSession | None) -> tuple[str, str]:
+def cause_of(error: BaseException) -> str:
+    if isinstance(error, asyncio.CancelledError):
+        return "It was interrupted."
+    return cut(str(error) or type(error).__name__, MAX_CAUSE)
+
+
+def outcome(
+    work: asyncio.Task[None],
+    child: AgentSession | None,
+    answer: AssistantMessage | None,
+) -> tuple[str, str]:
     """How a sub-agent ended, and its answer or the cause."""
     if work.cancelled():
-        return "aborted", "It was interrupted."
+        return "aborted", cause_of(asyncio.CancelledError())
     if error := work.exception():
-        return "error", str(error) or type(error).__name__
-    messages = child.messages if child else []
-    answer = next((m for m in reversed(messages) if m["role"] == "assistant"), None)
+        return "error", cause_of(error)
     if not answer:
         return "error", "An extension took care of the task, so there is no answer."
     if answer["stopReason"] == "aborted":
         return "aborted", "An extension stopped it."
     if answer["stopReason"] == "error":
-        return "error", answer.get("errorMessage", "The request failed.")
+        return "error", cut(
+            answer.get("errorMessage", "The request failed."), MAX_CAUSE
+        )
     text = "".join(b["text"] for b in answer["content"] if b["type"] == "text")
     where = "The session is not saved."
     if child and child.session_file:
@@ -199,6 +227,12 @@ def outcome(work: asyncio.Task[None], child: AgentSession | None) -> tuple[str, 
     if answer["stopReason"] == "length":
         text += "\n\n[Cut off: the model reached its output limit.]"
     return "done", text
+
+
+def folder_of(session: Path) -> Path:
+    """Where the sub-agents of a session are saved."""
+    folder = session.with_suffix("")
+    return folder if folder != session else session.with_name(f"{session.name}-agents")
 
 
 def describe(data: dict[str, Any], status: str, details: dict[str, Any]) -> str:
@@ -212,18 +246,45 @@ def describe(data: dict[str, Any], status: str, details: dict[str, Any]) -> str:
         parts.append(f"{usage['totalTokens']:,} tokens")
         if cost := usage["cost"]["total"]:
             parts.append(f"${cost:.4f}")
-    return f"{' · '.join(parts)}\n  {data.get('file') or '(not saved)'}"
+    lines = [" · ".join(parts)]
+    if isinstance(task := data.get("task"), str):
+        lines.append(f"  {line(task, 100)}")
+    if isinstance(error := data.get("error"), str):
+        lines.append(f"  {line(error, 200)}")
+    else:
+        lines.append(f"  {data.get('file') or '(not saved)'}")
+    return "\n".join(lines)
 
 
 def extension(pi: ExtensionAPI) -> None:
     agents = {GENERAL.name: GENERAL}
     slots = asyncio.Semaphore(MAX_RUNNING)
     numbers = itertools.count(1)
+    unpriced: set[str] = set()
+    """The models that the user was told of."""
     ended: dict[str, dict[str, Any] | None] = {}
     """The details of those of this process, by ID, or None while one runs.
 
     The results of a reply are only saved once all of its sub-agents have ended.
     """
+
+    def warn(ctx: ExtensionContext, text: str) -> None:
+        if ctx.has_ui:
+            ctx.ui.notify(text, "warning")
+        else:
+            logging.getLogger(__name__).warning(text)
+
+    def warn_about_price(model: Model, ctx: ExtensionContext) -> None:
+        """The user is told about the model of the parent anyway."""
+        name = f"{model.provider}/{model.id}"
+        ours = f"{ctx.model.provider}/{ctx.model.id}"
+        if model.cost is None and name != ours and name not in unpriced:
+            unpriced.add(name)
+            warn(
+                ctx,
+                f"The prices of {printable(name)} are not known, so the cost of its "
+                "sub-agents is missing in the total. Set them in ~/.ppi/settings.json.",
+            )
 
     async def subagent(agent: str, task: str, ctx: ToolContext) -> ToolResult:
         if not (chosen := agents.get(agent)):
@@ -231,19 +292,23 @@ def extension(pi: ExtensionAPI) -> None:
         if not task.strip():
             raise ValueError("The task is empty. Say what the sub-agent has to do.")
         child: AgentSession | None = None
+        answer: AssistantMessage | None = None
         id_ = file = None
+        label = ""
         missing: list[str] = []
         began = time.perf_counter()
 
-        def show(event: AgentEvent) -> None:
+        def follow(event: AgentEvent) -> None:
+            nonlocal answer
             if text := activity(event):
-                ctx.progress(text)
+                ctx.progress(f"{label} {line(text, 200)}")
+            if event["type"] == "message_end":
+                if event["message"]["role"] == "assistant":
+                    answer = event["message"]
 
         async def delegate() -> None:
-            nonlocal child, id_, file, began
+            nonlocal child, answer, id_, file, label, began
             async with slots:
-                if ctx.signal.cancelled:
-                    raise asyncio.CancelledError
                 began = time.perf_counter()
                 tools = [tool for tool in pi.get_active_tools() if tool not in NEVER]
                 if (wanted := chosen.tools) is not None:
@@ -255,29 +320,45 @@ def extension(pi: ExtensionAPI) -> None:
                         )
                     tools = [tool for tool in tools if tool in wanted]
                 number = next(numbers)
-                parent = ctx.session.file
-                user = Voice(ctx.ui, f"{chosen.name} #{number}") if ctx.has_ui else None
-                async with await pi.create_child_session(
-                    session_dir=parent and parent.with_suffix(""),
-                    model=chosen.model,
-                    thinking_level=chosen.thinking,
-                    tools=tools,
-                    append_system_prompt=f"{ROLE}\n\n{chosen.instructions}".rstrip(),
-                    ui=user,
-                ) as child:
+                label = f"#{number}"
+                # The user sees the same number in the dialogs and in `/agents`.
+                ctx.progress(f"{label} starting")
+                started = {
+                    "agent": chosen.name,
+                    "number": number,
+                    "task": cut(task, 100),
+                }
+                about = line(task, 40).replace('"', "'")
+                user = Voice(ctx.ui, f'{chosen.name} {label} "{about}"')
+                try:
+                    child = await pi.create_child_session(
+                        session_dir=ctx.session.file and folder_of(ctx.session.file),
+                        model=chosen.model,
+                        thinking_level=chosen.thinking,
+                        tools=tools,
+                        append_system_prompt=f"{ROLE}\n\n{chosen.instructions}".rstrip(),
+                        ui=user if ctx.has_ui else None,
+                    )
+                except (Exception, asyncio.CancelledError) as error:
+                    # Its extensions may have done something already, and no other file
+                    # tells of it.
+                    failed = {"id": None, "file": None, "error": cause_of(error)}
+                    pi.append_entry(NAME, {**started, **failed})
+                    raise
+                async with child:
                     # Nothing may come before this entry: it leads to the file, also if
                     # ppi is killed now.
                     id_ = str(child.header["id"])
                     file = child.session_file and str(child.session_file)
-                    started = {"id": id_, "file": file, "agent": chosen.name}
-                    pi.append_entry(NAME, {**started, "number": number})
+                    pi.append_entry(NAME, {**started, "id": id_, "file": file})
                     ended[id_] = None
-                    child.subscribe(show)
+                    child.subscribe(follow)
                     # One of its extensions may have started a run.
                     await child.wait_for_idle()
+                    # An extension can take care of the task, and that is no answer to it.
+                    answer = None
                     # With the space, a slash calls no command, skill or template.
                     await child.prompt(f" {task}" if task.startswith("/") else task)
-                    await child.wait_for_idle()
 
         work = asyncio.create_task(delegate())
         stop = asyncio.create_task(ctx.signal.wait())
@@ -288,6 +369,7 @@ def extension(pi: ExtensionAPI) -> None:
             await asyncio.wait([work])
         finally:
             stop.cancel()
+            # Again, if this is given up: then the child session must hurry.
             work.cancel()
             if id_:
                 ended.pop(id_, None)
@@ -302,7 +384,8 @@ def extension(pi: ExtensionAPI) -> None:
                         "usage": child.usage,
                     }
                 )
-        status, text = outcome(work, child)
+                warn_about_price(child.model, ctx)
+        status, text = outcome(work, child, answer)
         details: dict[str, Any] = {"agent": chosen.name, "status": status}
         if child and id_:
             details |= {
@@ -342,23 +425,18 @@ def extension(pi: ExtensionAPI) -> None:
     def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
         nonlocal numbers
         problems: list[str] = []
-        agents.update(read_agents(Path.home() / ".ppi" / "agents", problems))
-        if ctx.is_project_trusted:
-            agents.update(read_agents(Path(ctx.cwd) / ".ppi" / "agents", problems))
+        own = Path.home() / ".ppi" / "agents"
+        theirs = Path(ctx.cwd) / ".ppi" / "agents"
+        agents.update(read_agents(own, problems))
+        # They are the same if ppi runs in the home directory.
+        if ctx.is_project_trusted and theirs.resolve() != own.resolve():
+            agents.update(read_agents(theirs, problems))
         register()
         used = [data.get("number") for data in started_in(ctx)]
         last = max((number for number in used if isinstance(number, int)), default=0)
         numbers = itertools.count(last + 1)
         if problems:
-            # A file name can hold anything, also what controls the terminal.
-            text = "\n".join(
-                "".join(c if c.isprintable() else ascii(c)[1:-1] for c in problem)
-                for problem in problems
-            )
-            if ctx.has_ui:
-                ctx.ui.notify(text, "warning")
-            else:
-                logging.getLogger(__name__).warning(text)
+            warn(ctx, "\n".join(printable(problem) for problem in problems))
 
     def started_in(ctx: ExtensionContext) -> list[dict[str, Any]]:
         return [
@@ -385,5 +463,7 @@ def extension(pi: ExtensionAPI) -> None:
             id_ = data.get("id")
             details = ended.get(id_) or results.get(id_) or {}
             status = "running" if id_ in ended else "stopped without a result"
+            if "error" in data:
+                status = "did not start"
             lines.append(describe(data, details.get("status", status), details))
         ctx.ui.notify("\n".join(lines) or "This session has no sub-agents.")

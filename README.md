@@ -199,10 +199,10 @@ Search widely first, then read only what matters. Answer with paths and line num
 - The model chooses by the `description`, which it gets with every request, so keep it short. The text below becomes part of the system prompt of the sub-agent. Without a `name`, that of the file counts.
 - Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo` and `subagent` are never there.
 - An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
-- **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, and name the sub-agent.
+- **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, with the number of the sub-agent, which its line shows while it runs, and the start of its task.
 - Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
 
-You see what each one does while it runs. `/agents` lists all of the session with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total. If one fails, or is stopped, the model is told the cause.
+You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
 
 ### Project Trust
 
@@ -427,7 +427,8 @@ What an extension only remembers is not compared, and a new instance does not kn
 - It is saved in `session_dir`, under a new name. That can begin with `~`, and a relative one is in the directory of the session. Its header names the file of the parent. Without `session_dir` it is not saved. It has its own [audit entries](#audit). `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
 - Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.
 - `prompt` runs commands of extensions, skills and prompt templates, as always. So do not pass on a text of the model that begins with a slash.
-- Close it after use. The parent does so at the latest when it closes or reloads, and `create_child_session` raises a `SessionClosedError` if that happens before the child session is ready. Ctrl-C stops only the parent, so watch `ctx.signal` as above.
+- Close it after use. The parent does so at the latest when it closes or reloads, and `create_child_session` raises a `SessionClosedError` if that happens before the child session is ready. Ctrl-C stops only the parent, so watch `ctx.signal` as above. The parent then waits longer for a tool whose child session is still stopping, up to eight seconds after the usual two, so that no file changes after that. A second Ctrl-C hurries both.
+- A `sequential` tool waits only for the other calls of the same reply. A child session has replies of its own, so the tool can run there at the same time as in the parent or in another child session. If that must not happen, lock a file in the tool.
 - A child session cannot have child sessions.
 
 ### Commands, flags and dialogs

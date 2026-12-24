@@ -5,6 +5,8 @@ import json
 import os
 import signal
 import subprocess
+import time
+from functools import partial
 from pathlib import Path
 from typing import Any
 
@@ -17,6 +19,7 @@ from fake_server import (
     anthropic_stop,
     anthropic_text,
     anthropic_tools,
+    openai_reply,
 )
 from test_builtin import GATE, entries, put, results
 from test_cli import PPI, run
@@ -25,10 +28,12 @@ from test_extension_ui import User
 from test_interactive import opened
 from test_interactive import started as terminal
 
+import ppi._changes
 from ppi import (
     AgentSession,
     ExtensionAPI,
     ExtensionContext,
+    InputDecision,
     PpiError,
     SessionStartEvent,
     ToolContext,
@@ -103,6 +108,17 @@ def files() -> tuple[Path, list[Path]]:
     return parent, sorted(folder.glob("*/*/*.jsonl"))
 
 
+def in_child(pi: ExtensionAPI) -> bool:
+    """For extensions of these tests. The tool is never there."""
+    return "subagent" not in pi.get_active_tools()
+
+
+async def listed(session: AgentSession, user: User) -> str:
+    """What `/agents` says."""
+    await session.prompt("/agents")
+    return user.seen[-1][1]
+
+
 def process() -> int:
     """The shell that wrote down its ID, or 0 if it has not yet."""
     path = Path("pid")
@@ -149,7 +165,7 @@ def test_it_works_apart_and_returns_only_its_answer(server: FakeServer) -> None:
     header = entries(path)[0]
     assert header["parentSession"] == str(parent)
     link = {"id": header["id"], "file": str(path), "agent": "general", "number": 1}
-    assert links(entries(parent)) == [link]
+    assert links(entries(parent)) == [{**link, "task": "Look around"}]
     (message,) = [
         e["message"]
         for e in entries(parent)
@@ -264,6 +280,125 @@ async def test_it_waits_for_what_its_extensions_start(server: FakeServer) -> Non
         assert results(session) == ["Found it"]
 
 
+async def test_a_run_before_the_task_does_not_answer_it(server: FakeServer) -> None:
+    def early(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                pi.send_user_message("Warm up")
+
+    def taker(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def take(event: Any, ctx: ExtensionContext) -> InputDecision | None:
+            return {"action": "handled"} if event["text"] == "Look" else None
+
+    delegate(server, "Look")
+    server.reply(*anthropic_reply("Warm"), to="Warm")
+    async with await create_agent_session(extensions=[early, taker, ON]) as session:
+        await session.prompt("Go")
+        assert "An extension took care of the task" in results(session)[0]
+        assert outcomes(session)[0]["details"]["status"] == "error"
+
+
+async def test_an_extension_can_answer_with_a_run_of_its_own(
+    server: FakeServer,
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def take(event: Any, ctx: ExtensionContext) -> InputDecision | None:
+            if event["text"] != "Look":
+                return None
+            pi.send_user_message("Better look")
+            return {"action": "handled"}
+
+    delegate(server, "Look")
+    server.reply(*anthropic_reply("Found it"), to="Better look")
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        await session.prompt("Go")
+        assert results(session) == ["Found it"]
+
+
+async def test_a_session_file_without_a_suffix(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello"), to="Hi")
+    async with await create_agent_session() as session:
+        await session.prompt("Hi")
+        assert session.session_file
+        talk = session.session_file.rename(session.session_file.with_name("talk"))
+    # The conversation still begins with the first prompt.
+    server.reply(
+        *anthropic_tools(("subagent", {"agent": "general", "task": "Look"})), to="Hi"
+    )
+    server.reply(*anthropic_reply("OK"), to="Look")
+    server.reply(*anthropic_reply("Done"), to="Hi")
+    async with await create_agent_session(
+        extensions=[ON], session_file=talk
+    ) as session:
+        await session.prompt("Go")
+        assert results(session) == ["OK"]
+        assert Path(started(session)[0]["file"]).parent.name == "talk-agents"
+
+
+def test_the_user_is_told_once_of_a_model_without_a_price(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("ACME_KEY", "fake")
+    provider = {
+        "baseUrl": f"{server.url}/v1",
+        "api": "openai-completions",
+        "apiKey": "$ACME_KEY",
+        "models": [{"id": "one"}],
+    }
+    put(
+        Path.home() / ".ppi/settings.json",
+        json.dumps({"providers": {"acme": provider}}),
+    )
+    agent_file(mine(), "cheap", model="acme/one")
+    delegate(server, "Look", "Listen", agent="cheap")
+    for _ in range(2):
+        server.reply(*openai_reply("OK"), to="You are a sub-agent")
+    result = run("-e", ON, "--usage", "-p", "Go")
+    assert (result.returncode, result.stdout) == (0, "Done\n"), result.stderr
+    assert result.stderr.count("The prices of acme/one are not known") == 1
+
+
+async def test_what_the_user_sees_of_each(server: FakeServer) -> None:
+    """The model writes the task and the calls, and the provider the errors."""
+    put("gate.py", GATE)
+    task = 'Look\x1b[2J at\n"this"] and at ' + "that " * 50
+    delegate(server, task)
+    server.reply("Busy\nplease \x1b[2J wait", status=529, to="Look")
+    server.reply(
+        *anthropic_tools(("bash", {"command": "echo\n\x1b[2J rm -rf"})), to="Look"
+    )
+    server.reply(*anthropic_reply("OK"), to="Look")
+    user = User(True)
+    async with await create_agent_session(
+        extensions=["gate.py", ON], ui=user
+    ) as session:
+        shown: list[str] = []
+
+        def look(event: Any) -> None:
+            if event["type"] == "tool_execution_update":
+                shown.append(event["partialResult"]["content"][0]["text"])
+
+        session.subscribe(look)
+        await session.prompt("Go")
+        list_ = await listed(session, user)
+    assert shown[:2] == ["#1 starting", "#1 thinking"]
+    assert any(text.startswith("#1 trying again after: ") for text in shown)
+    assert "#1 bash echo \\x1b[2J rm -rf" in shown
+    title = next(seen[0] for seen in user.seen if seen[0].startswith("["))
+    assert title == (
+        "[sub-agent general #1 \"Look\\x1b[2J at 'this'] and at that that…\"] Allow it?"
+    )
+    assert '\n  Look\\x1b[2J at "this"] and at that that' in list_
+    assert len(list_.splitlines()) == 3
+    for text in (*shown, title):
+        assert text.isprintable()
+        assert len(text) < 250
+    assert "\x1b" not in list_
+
+
 async def test_an_unsaved_parent_leaves_no_files(server: FakeServer) -> None:
     delegate(server, "Look")
     server.reply(*anthropic_reply("x" * 60_000), to="Look")
@@ -374,6 +509,16 @@ def test_agent_files_that_cannot_be_used(server: FakeServer) -> None:
         assert cause in line
 
 
+def test_problems_are_told_once_in_the_home_directory(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    put(mine() / "none.md", "Nothing at the top")
+    monkeypatch.chdir(Path.home())
+    server.reply(*anthropic_reply("Hello"))
+    result = run("-e", ON, "--approve", "-p", "Hi")
+    assert result.stderr.count("it has no description") == 1, result.stderr
+
+
 async def test_tools_can_only_be_fewer(server: FakeServer) -> None:
     agent_file(mine(), "some", tools="read, edit, subagent, todo, grep")
     agent_file(mine(), "none", tools="edit")
@@ -433,8 +578,8 @@ async def test_a_gate_asks_the_user_of_the_parent(server: FakeServer) -> None:
         children = [entries(Path(data["file"])) for data in started(session)]
     titles = {question[0] for question in user.seen}
     assert titles == {
-        "[sub-agent general #1] Allow it?",
-        "[sub-agent general #2] Allow it?",
+        '[sub-agent general #1 "One"] Allow it?',
+        '[sub-agent general #2 "Two"] Allow it?',
     }
     ran = [
         entry["message"]["isError"]
@@ -475,11 +620,262 @@ async def test_it_does_not_start_without_a_gate(server: FakeServer) -> None:
         assert "did not start" in results(session)[0]
         assert "oops" in results(session)[0]
         assert result["details"] == {"agent": "general", "status": "error"}
-        assert started(session) == []
+        (entry,) = started(session)
+        assert "oops" in entry.pop("error")
+        assert entry == {
+            "id": None,
+            "file": None,
+            "agent": "general",
+            "number": 1,
+            "task": "Clean",
+        }
     assert len(server.requests) == 2
 
 
 # Failures and interrupts
+
+
+async def test_a_failed_start_leaves_a_trace(server: FakeServer) -> None:
+    """Its extensions may have done something already."""
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                raise ValueError("Broken \x1b[2J" + "x" * 500_000)
+
+    delegate(server, "Look")
+    user = User()
+    async with await create_agent_session(
+        extensions=[extension, ON], ui=user
+    ) as session:
+        await session.prompt("Go")
+        (result,) = results(session)
+        assert result.startswith("The sub-agent did not start. ")
+        assert "Broken" in result
+        assert len(result) < 2100
+        (entry,) = started(session)
+        assert "Broken" in entry["error"]
+        assert len(entry["error"]) == 2000
+        text = await listed(session, user)
+        assert text.startswith("general #1 · did not start\n  Look\n  ")
+        assert "Broken \\x1b[2Jxxx" in text
+        assert len(text) < 300
+
+
+async def test_an_interrupted_start_leaves_a_trace(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.1)
+    begun = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        async def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                begun.set()
+                await asyncio.sleep(60)
+
+    delegate(server, "Look")
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await begun.wait()
+        await session.abort()
+        await prompt
+        assert started(session)[0]["error"] == "It was interrupted."
+
+
+async def test_an_extension_can_stop_it(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("turn_start")
+        def stop(event: Any, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                ctx.abort()
+
+    delegate(server, "Look")
+    server.reply(*anthropic_reply("OK"), to="Look")
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        await session.prompt("Go")
+        assert "An extension stopped it." in results(session)[0]
+        assert outcomes(session)[0]["details"]["status"] == "aborted"
+
+
+async def test_one_that_is_done_is_listed_before_the_others_are(
+    server: FakeServer,
+) -> None:
+    barrier = Barrier()
+    delegate(server, "One", "Two")
+    server.reply(*anthropic_reply("OK"), to="One")
+    server.reply(*anthropic_reply(barrier, "OK"), to="Two")
+    user = User()
+    async with await create_agent_session(extensions=[ON], ui=user) as session:
+        ended: list[Any] = []
+
+        def look(event: Any) -> None:
+            if event["type"] == "tool_execution_end":
+                ended.append(event)
+
+        session.subscribe(look)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await until(lambda: ended and barrier.reached.is_set())
+        text = await listed(session, user)
+        barrier.release()
+        await prompt
+    assert "general #1 · done" in text
+    assert "general #2 · running" in text
+
+
+def sleeper(begun: asyncio.Event) -> Any:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def fetch() -> str:
+            """Does not look at the signal."""
+            begun.set()
+            await asyncio.sleep(60)
+            return ""
+
+    return extension
+
+
+async def test_a_parent_waits_until_the_child_has_stopped(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Both begin to stop at the same moment, and have the same time."""
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.1)
+    begun = asyncio.Event()
+    delegate(server, "Look")
+    server.reply(*anthropic_tools(("fetch", {})), to="Look")
+    user = User()
+    async with await create_agent_session(
+        extensions=[sleeper(begun), ON], ui=user
+    ) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await begun.wait()
+        await session.abort()
+        await prompt
+        details = outcomes(session)[0].get("details", {})
+        assert details["status"] == "aborted"
+        assert details["usage"]["totalTokens"] == PER_REPLY
+        assert {"id", "file", "model", "durationMs"} <= details.keys()
+        assert "general #1 · aborted" in await listed(session, user)
+
+
+@pytest.mark.parametrize("hurried", [False, True])
+async def test_a_parent_waits_for_a_change_that_has_begun(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, *, hurried: bool
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 60 if hurried else 0.1)
+    written = partial(Path("new.txt").read_text, "utf-8")
+    fill = ppi._changes._fill
+    begun: list[bool] = []
+
+    def slowly(*args: Any) -> None:
+        begun.append(True)
+        time.sleep(1)
+        fill(*args)
+
+    monkeypatch.setattr("ppi._changes._fill", slowly)
+    delegate(server, "Write")
+    server.reply(
+        *anthropic_tools(("write", {"path": "new.txt", "content": "All"})), to="Write"
+    )
+    async with await create_agent_session(extensions=[ON]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await until(lambda: begun)
+        prompt.cancel()
+        if hurried:
+            await asyncio.sleep(0)
+            prompt.cancel()
+        async with asyncio.timeout(10):
+            await asyncio.wait([prompt])
+        # Now, and not only once the session is closed.
+        assert written() == "All"
+
+
+async def test_a_parent_does_not_wait_for_ever(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 2)
+    monkeypatch.setattr("ppi._session.CHANGE_SECONDS", 0.1)
+    monkeypatch.setattr("ppi._session.CLOSE_SECONDS", 0.1)
+    begun = asyncio.Event()
+    leaving = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_shutdown")
+        async def leave(event: Any, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                leaving.set()
+                await asyncio.sleep(60)
+
+    delegate(server, "Look")
+    server.reply(*anthropic_tools(("fetch", {})), to="Look")
+    user = User()
+    async with await create_agent_session(
+        extensions=[sleeper(begun), extension, ON], ui=user
+    ) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await begun.wait()
+        await session.abort()
+        await prompt
+        # Given up while the child session closes, which may take two seconds.
+        assert leaving.is_set()
+        assert "details" not in outcomes(session)[0]
+        assert "general #1 · stopped without a result" in await listed(session, user)
+
+
+async def test_a_second_interrupt_does_not_wait_for_the_end_of_the_child(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 60)
+    leaving = asyncio.Event()
+    left = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_shutdown")
+        async def leave(event: Any, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                leaving.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    left.set()
+
+    barrier = Barrier()
+    delegate(server, "Look")
+    server.reply(*anthropic_reply(barrier), to="Look")
+    user = User()
+    async with await create_agent_session(
+        extensions=[extension, ON], ui=user
+    ) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await until(barrier.reached.is_set)
+        prompt.cancel()
+        await leaving.wait()
+        prompt.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.wait([prompt])
+            # The child session hurries, too.
+            await left.wait()
+        assert "general #1 · stopped without a result" in await listed(session, user)
+
+
+async def test_a_second_interrupt_reaches_a_tool_of_the_child(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 60)
+    begun = asyncio.Event()
+    delegate(server, "Look")
+    server.reply(*anthropic_tools(("fetch", {})), to="Look")
+    async with await create_agent_session(extensions=[sleeper(begun), ON]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await begun.wait()
+        prompt.cancel()
+        await until(lambda: "run_aborted" in files()[1][0].read_text("utf-8"))
+        prompt.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.wait([prompt])
+        assert outcomes(session)[0]["isError"]
 
 
 @pytest.mark.usefixtures("no_retries")
@@ -645,7 +1041,7 @@ def test_what_the_terminal_shows(server: FakeServer) -> None:
         window.wait("This session has no sub-agents.")
         window.send("Go")
         window.wait("bash touch began; sleep 60")
-        window.wait("task=Wait: thinking")
+        window.wait("task=Wait: #2 thinking")
         window.send("/agents")
         window.wait("scout #2 · running")
         window.type("\x03")
@@ -708,6 +1104,9 @@ async def test_a_tool_can_report_a_failure_with_details(server: FakeServer) -> N
 
 def test_truncate_output() -> None:
     assert truncate_output("a\nb", "x") == "a\nb"
+    assert truncate_output("a\n" * 3000, "").endswith(
+        "\n\n[Showing lines 1001-3000 of 3000.]"
+    )
     long = truncate_output("\ud83d" + "é" * 30_000, "The rest is lost.")
     assert long.endswith("é\n\n[Showing last 50.0KB of line 1. The rest is lost.]")
     assert list(Path(os.environ["TMPDIR"]).iterdir()) == []

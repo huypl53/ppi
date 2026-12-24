@@ -15,6 +15,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, suppress
+from contextvars import ContextVar
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint, version
 from pathlib import Path
@@ -127,6 +128,12 @@ HURRY_SECONDS = 0.1
 
 CHANGE_SECONDS = 5.0
 """How much longer a change to a file may take that has begun and cannot be stopped."""
+
+CLOSE_SECONDS = GRACE_SECONDS + 1.0
+"""How much longer still a child session may take to end, with its `session_shutdown`."""
+
+_tool: ContextVar[asyncio.Task[Any] | None] = ContextVar("ppi_tool", default=None)
+"""The tool call that this code belongs to, also in tasks that the tool starts."""
 
 
 _RELOADING = "The session is reloading its extensions. Wait until that is over."
@@ -375,6 +382,8 @@ class AgentSession:
         self._is_child = options.check_child is not None
         self._children: list[AgentSession] = []
         """The child sessions that may still be open."""
+        self._caller: asyncio.Task[Any] | None = None
+        """The call in the parent that this child session works for."""
         self._creations: set[asyncio.Task[AgentSession]] = set()
         """Those that are only being created."""
         self._dropping: set[asyncio.Task[None]] = set()
@@ -1101,10 +1110,12 @@ class AgentSession:
                 },
                 model or f"{self._model.provider}/{self._model.id}",
             )
+            child._caller = tool
             self._children = [item for item in self._children if not item._closed]
             self._children.append(child)
             return child
 
+        tool = _tool.get()
         # Its own task, so that the end of this session can stop it and wait for it.
         creation = asyncio.create_task(create())
         self._creations.add(creation)
@@ -1255,7 +1266,9 @@ class AgentSession:
         self._use(model, request_key(model))
         self._signal = CancelSignal(self._record_abort)
         self._hurry = False
-        self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
+        self._supervisor = _Supervisor(
+            self._signal, lambda: self._hurry, children=lambda: self._children
+        )
         # Its own task, so that the run can record how it ended before the caller goes on.
         # An extension may have started it, but what happens in it is not its doing.
         with _audit.acting({}):
@@ -1282,6 +1295,19 @@ class AgentSession:
             run.add_done_callback(
                 lambda run: None if run.cancelled() else report(run.exception())
             )
+
+    def _hurry_up(self) -> None:
+        """Do what a second Ctrl-C does, for one in the parent."""
+        if self._run and self._end(of_run=True) and not self._hurry:
+            self._hurry = True
+            self._run.cancel()
+
+    def _end(self, *, of_run: bool) -> asyncio.Task[None] | None:
+        """What is about to end it, if that has begun, or only what ends its run."""
+        if self._is_running and self._signal.cancelled:
+            return self._run
+        is_closing = self._ending and not self._ending.done()
+        return self._ending if is_closing and not of_run else None
 
     def _stop_from_outside(self) -> None:
         """For callers that have the session, which an extension gets only of a child."""
@@ -2285,6 +2311,7 @@ class AgentSession:
             if signal.cancelled:
                 updates.put_nowait(None)
                 return
+            _tool.set(asyncio.current_task())
             loop = asyncio.get_running_loop()
 
             def progress(partial: str | ToolResult) -> None:
@@ -2459,8 +2486,13 @@ class _Supervisor:
         signal: CancelSignal,
         is_hurried: Callable[[], bool],
         seconds: float = math.inf,
+        children: Callable[[], Sequence[AgentSession]] = tuple,
     ) -> None:
-        """`seconds` is the time for all work, also if nothing is cancelled."""
+        """`seconds` is the time for all work, also if nothing is cancelled.
+
+        `children` are the child sessions that the tools may wait for.
+        """
+        self._children = children
         self.signal = signal
         self.changes: dict[asyncio.Task[Any] | None, asyncio.Event] = {}
         """Set once the tool of the task, which changes a file, has returned."""
@@ -2508,22 +2540,61 @@ class _Supervisor:
                 continue
             if self._failed(done):
                 self._limit()
+        # A child session began to stop at the same time as we, or later.
+        limit = now() + CHANGE_SECONDS + CLOSE_SECONDS
+        spared = {task for task in running if self._ends(task)}
         # In the order of the calls, so that events of those given up come in that order.
         for task in tasks:
-            task.cancel()
+            if task not in spared:
+                task.cancel()
         # A change to a file that has begun goes on after that, and its result counts.
         changing = running & self.changes.keys()
         await self._wait_for_changes(changing)
         # What cleans up when it is cancelled gets a moment for that, and so do the
         # handlers of a change that ended only now.
+        running = await self._wait_a_moment(running)
+        while now() < limit and (ends := [e for t in running for e in self._ends(t)]):
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait(
+                    ends, timeout=limit - now(), return_when=asyncio.FIRST_COMPLETED
+                )
+                # For the tool to return what became of it.
+                running = await self._wait_a_moment(running)
+        if left := running & spared:
+            for task in left:
+                task.cancel()
+            running = await self._wait_a_moment(running)
+        for task in running & changing:
+            # Again, because a cancel by the end of the event loop can hide the first one.
+            task.cancel(_changes.GIVE_UP)
+
+    async def _wait_a_moment(
+        self, running: set[asyncio.Task[None]]
+    ) -> set[asyncio.Task[None]]:
+        """Returns those that still run."""
+        now = asyncio.get_running_loop().time
         end = now() + HURRY_SECONDS
         while running and now() < end:
             with suppress(asyncio.CancelledError):
                 done, running = await asyncio.wait(running, timeout=end - now())
                 self._failed(done)
-        for task in running & changing:
-            # Again, because a cancel by the end of the event loop can hide the first one.
-            task.cancel(_changes.GIVE_UP)
+        return running
+
+    def _ends(self, tool: asyncio.Task[None]) -> list[asyncio.Task[None]]:
+        """The ends of the child sessions of a tool that are being stopped.
+
+        They limit their time themselves. If we must hurry, so must they, and then we only
+        wait for their runs, where a change to a file can have begun.
+        """
+        is_hurried = self._is_hurried()
+        found = []
+        for child in self._children():
+            if child._caller is tool:
+                if is_hurried:
+                    child._hurry_up()
+                if end := child._end(of_run=is_hurried):
+                    found.append(end)
+        return found
 
     async def _wait_for_changes(self, tasks: set[asyncio.Task[None]]) -> None:
         """Give up those that hang. Nothing extends or shortens their time."""
