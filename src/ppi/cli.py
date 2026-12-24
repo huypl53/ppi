@@ -88,6 +88,8 @@ def _reserve_stdout() -> TextIO | None:
         sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
         # Otherwise the next file that is opened would get what programs print there.
         os.dup2(sys.stderr.fileno(), 2)
+        # It may already be 2, and then dup2 does not make programs inherit it.
+        os.set_inheritable(2, True)
     answer = sys.stdout
     if isinstance(answer, io.TextIOWrapper):
         number = answer.fileno()

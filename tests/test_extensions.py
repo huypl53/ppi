@@ -1203,3 +1203,16 @@ def test_command_keeps_the_answer_apart_without_a_stderr(server: FakeServer) -> 
     command = ["sh", "-c", '"$0" -e prints.py -p Go 2>&-', PPI]
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert (result.returncode, result.stdout, result.stderr) == (0, "Done\n", "")
+
+
+def test_programs_of_an_extension_get_a_stderr_without_one(server: FakeServer) -> None:
+    write(
+        "warns.py",
+        "import subprocess\ndef extension(pi):\n"
+        "    subprocess.run(['sh', '-c', 'echo hi >&2 || touch lost'])\n",
+    )
+    server.reply(*anthropic_reply("Done"))
+    command = ["sh", "-c", '"$0" -e warns.py -p Go 2>&-', PPI]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stdout) == (0, "Done\n")
+    assert not Path("lost").exists()
