@@ -82,10 +82,10 @@ uv run ppi -e my_extension.py -p "How many words does README.md have?"
 
 An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate.
 
-An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A `tool_result` handler that fails lets the original result through, so do not count on one to keep secrets from the model.
+An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
 
 A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
-On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled. No other tool starts after the signal.
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end.
 
-Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. What an extension prints goes to stderr, so that stdout holds only the answer.
+Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension prints goes to stderr, so that stdout holds only the answer.

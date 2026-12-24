@@ -109,14 +109,15 @@ class ExtensionAPI:
         With `parameters`, a JSON Schema, the function is called with the arguments as
         one dictionary, and the context.
 
-        It returns a string, a `ToolResult`, or None. What it raises is returned to the
-        model as an error. A function that is not async runs in a thread.
+        It returns a string, a `ToolResult`, or None. To report a failure it raises an
+        exception, whose text the model gets as an error. A function that is not async runs in a thread.
 
         `prompt_snippet` is the tool's line in the list of tools in the system prompt, and
         `prompt_guidelines` are added to the rules there. With `sequential`, no other call
         of the same reply runs at the same time.
 
         A tool can be registered at any time. The model sees it from the next request on.
+        Types must be defined at module level and imported at run time.
         """
 
         def register[F: ToolFunction](function: F) -> F:
@@ -183,7 +184,8 @@ class ExtensionAPI:
           hold them. It lacks a `default_factory`, the defaults inside of a nested model,
           and what a tool with `parameters` does about arguments that are left out.
         - `tool_result`: after a tool has run. Return the fields to replace, such as
-          `{"content": [...]}`. If the handler fails, the model gets the original result.
+          `{"content": [...]}`. If the handler fails or is
+          interrupted, the model gets the original result.
         - `tool_execution_start`, `tool_execution_update`, `tool_execution_end`: only
           for information.
         """
@@ -231,8 +233,15 @@ class ExtensionHost:
                 tools.setdefault(name, tool)
         return tools
 
-    async def notify(self, event: _ToolExecutionEvent, ctx: ExtensionContext) -> None:
+    async def notify(
+        self,
+        event: _ToolExecutionEvent,
+        ctx: ExtensionContext,
+        is_wanted: Callable[[], bool],
+    ) -> None:
         for api, handler in self._handlers(event["type"]):
+            if not is_wanted():
+                return
             try:
                 await _call(handler, json_copy(event), ctx)
             except Exception as error:  # noqa: BLE001
@@ -276,10 +285,15 @@ class ExtensionHost:
         return arguments
 
     async def after_call(
-        self, event: ToolResultEvent, ctx: ExtensionContext
+        self,
+        event: ToolResultEvent,
+        ctx: ExtensionContext,
+        is_wanted: Callable[[], bool],
     ) -> ToolResultEvent:
         """The event with what the handlers replaced in it."""
         for api, handler in self._handlers("tool_result"):
+            if not is_wanted():
+                break
             try:
                 patch = _PATCH.validate_python(
                     await _call(handler, json_copy(event), ctx)

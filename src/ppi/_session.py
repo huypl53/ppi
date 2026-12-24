@@ -44,6 +44,7 @@ from ppi._types import (
 )
 
 type Listener = Callable[[AgentEvent], None]
+type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
 
 GRACE_SECONDS = 2.0
 """How long tools may take to clean up and return once the run is cancelled."""
@@ -234,6 +235,8 @@ class AgentSession:
 
         Tools get two seconds to clean up and return. As in pi, the prompt then returns
         normally, and the last message has the stopReason "aborted".
+
+        Do not await this in a tool or a handler: it would wait for itself.
         """
         self._stop()
         if self._run:
@@ -262,7 +265,10 @@ class AgentSession:
         self._model, self._key = model, key
 
     async def close(self) -> None:
-        """Stop a running prompt and release the connections. Safe to repeat."""
+        """Stop a running prompt and release the connections. Safe to repeat.
+
+        Do not await this in a tool or a handler: it would wait for itself.
+        """
         self._closed = True
         await self.abort()
         await self._client.aclose()
@@ -361,18 +367,6 @@ class AgentSession:
         self._emit({"type": "message_start", "message": system})
         self._record(system)
 
-    async def _notify(
-        self,
-        event: ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd,
-        signal: CancelSignal,
-    ) -> None:
-        """Tell the extensions and then, as in pi, the subscribers."""
-        try:
-            await self._extensions.notify(event, ExtensionContext(self._cwd, signal))
-        finally:
-            # Also if an extension took too long and was cancelled.
-            self._emit(event)
-
     async def _run_tools(
         self, answer: AssistantMessage, signal: CancelSignal
     ) -> list[ToolResultMessage]:
@@ -410,18 +404,47 @@ class AgentSession:
         returned: dict[int, tuple[ToolResult, bool]] = {}
         ready: list[tuple[int, RegisteredTool, dict[str, object]]] = []
 
-        async def announce(index: int) -> None:
+        # What subscribers must still get, by identity. A dictionary keeps the order.
+        unsent: dict[int, _ToolExecutionEvent] = {}
+
+        def send(event: _ToolExecutionEvent) -> None:
+            if unsent.pop(id(event), None):
+                self._emit(event)
+
+        def tell(*events: _ToolExecutionEvent) -> Coroutine[None, None, None]:
+            """Tell the extensions and then, as in pi, the subscribers.
+
+            From this call on, subscribers get the events, whatever the extensions do.
+            """
+            unsent.update({id(event): event for event in events})
+
+            async def work() -> None:
+                for event in events:
+                    try:
+                        await self._extensions.notify(
+                            event, ctx, lambda event=event: id(event) in unsent
+                        )
+                    finally:
+                        send(event)
+
+            return work()
+
+        async def finish(*work: Coroutine[None, None, None]) -> None:
+            await supervisor.finish(*work)
+            # Handlers that still run are given up, and their events do not wait for them.
+            for event in list(unsent.values()):
+                with supervisor.keep_going():
+                    send(event)
+
+        def announce(index: int) -> ToolExecutionStart:
             announced.add(index)
             call = calls[index]
-            await self._notify(
-                {
-                    "type": "tool_execution_start",
-                    "toolCallId": call["id"],
-                    "toolName": call["name"],
-                    "args": call["arguments"],
-                },
-                signal,
-            )
+            return {
+                "type": "tool_execution_start",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "args": call["arguments"],
+            }
 
         def conclude(
             index: int, result: ToolResult, is_error: bool
@@ -452,7 +475,7 @@ class AgentSession:
             for index, call in enumerate(calls):
                 if signal.cancelled:
                     return
-                await announce(index)
+                await tell(announce(index))
                 try:
                     tool = self._tool(call, truncated)
                     arguments = await self._extensions.before_call(
@@ -461,8 +484,7 @@ class AgentSession:
                 except ToolError as error:
                     # It may have been given up, and only now returned.
                     if index not in results:
-                        end = conclude(index, to_result(str(error)), True)
-                        await self._notify(end, signal)
+                        await tell(conclude(index, to_result(str(error)), True))
                 else:
                     ready.append((index, tool, arguments))
 
@@ -505,6 +527,9 @@ class AgentSession:
                 loop.call_soon(updates.put_nowait, None)
             returned[index] = result, is_error
             await published.wait()
+            if index in results:
+                # The tool was given up, and only now returned.
+                return
             event: ToolResultEvent = {
                 "type": "tool_result",
                 "toolCallId": call["id"],
@@ -513,14 +538,16 @@ class AgentSession:
                 **result,
                 "isError": is_error,
             }
-            event = await self._extensions.after_call(event, ctx)
+            event = await self._extensions.after_call(
+                event, ctx, lambda: index not in results
+            )
             result = {"content": event["content"]}
             if "details" in event:
                 result["details"] = event["details"]
             if "usage" in event:
                 result["usage"] = event["usage"]
             if index not in results:
-                await self._notify(conclude(index, result, event["isError"]), signal)
+                await tell(conclude(index, result, event["isError"]))
 
         async def publish(
             index: int,
@@ -529,18 +556,11 @@ class AgentSession:
         ) -> None:
             try:
                 while (update := await updates.get()) and index not in results:
-                    await self._notify(update, signal)
+                    await tell(update)
             finally:
                 published.set()
 
-        async def give_up(index: int, end: ToolExecutionEnd) -> None:
-            try:
-                if index not in announced:
-                    await announce(index)
-            finally:
-                await self._notify(end, signal)
-
-        await supervisor.finish(check())
+        await finish(check())
         work: list[Coroutine[None, None, None]] = []
         for item in ready:
             updates: asyncio.Queue[ToolExecutionUpdate | None] = asyncio.Queue()
@@ -549,15 +569,21 @@ class AgentSession:
                 run(*item, updates, published),
                 publish(item[0], updates, published),
             ]
-        await supervisor.finish(*work)
+        await finish(*work)
         aborted = to_result("Operation aborted"), True
         # All of them have a result before an extension hears of the first one.
-        ends = [
-            (index, conclude(index, *returned.get(index, aborted)))
+        rest = {
+            index: conclude(index, *returned.get(index, aborted))
             for index in range(len(calls))
             if index not in results
-        ]
-        await supervisor.finish(*(give_up(*end) for end in ends))
+        }
+        # As in pi, a call that was never looked at is announced as well.
+        await finish(
+            *[
+                tell(end) if index in announced else tell(announce(index), end)
+                for index, end in rest.items()
+            ]
+        )
         return [results[index] for index in range(len(calls))]
 
     def _tool(self, call: ToolCall, truncated: bool) -> RegisteredTool:

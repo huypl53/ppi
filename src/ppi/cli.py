@@ -84,8 +84,12 @@ def _reserve_stdout() -> TextIO | None:
 
     So does the output of other programs that an extension runs, unlike in pi.
     """
+    if not sys.stderr:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        # Otherwise the next file that is opened would get what programs print there.
+        os.dup2(sys.stderr.fileno(), 2)
     answer = sys.stdout
-    if isinstance(answer, io.TextIOWrapper) and sys.stderr:
+    if isinstance(answer, io.TextIOWrapper):
         number = answer.fileno()
         answer = open(  # noqa: SIM115, open until the end
             os.dup(number), "w", encoding=answer.encoding, errors=answer.errors

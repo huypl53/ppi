@@ -1,5 +1,6 @@
 import asyncio
 import json
+import math
 import os
 import subprocess
 import threading
@@ -699,7 +700,7 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        ("1 / 0", "ZeroDivisionError: division by zero (bad.py, line 9)"),
+        ("1 / 0", "ZeroDivisionError: division by zero (bad.py, line 13)"),
         ("raise SystemExit(2)", "it tried to exit with status 2"),
         (
             "pi.on('tool_cal')",
@@ -717,6 +718,32 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
         ),
         ("pi.register_tool('f')", "needs a function, not 'f'"),
         ("pi.on('tool_call')(None)", "needs a function, not None"),
+        *(
+            (
+                f"pi.register_tool({name}, description='x')",
+                "has no type hints that ppi can read. Pass parameters=",
+            )
+            for name in ("partial(f, a=1)", "Tool()")
+        ),
+        (
+            "class Local: ...\n"
+            "    def local(a: 'Local'): ...\n"
+            "    pi.register_tool(local, description='x')",
+            "name 'Local' is not defined. Types must be defined at module level and "
+            "imported at run time",
+        ),
+        (
+            "class Outer(BaseModel):\n"
+            "        inner: 'Inner'\n"
+            "    class Inner(BaseModel): ...\n"
+            "    def nested(a: Outer): ...\n"
+            "    pi.register_tool(nested, description='x')",
+            "Types must be defined at module level",
+        ),
+        (
+            "import asyncio\n    asyncio.current_task().cancel()",
+            "RuntimeError: it was cancelled",
+        ),
         *(
             (
                 f"pi.register_tool({name}, description='x')",
@@ -751,7 +778,11 @@ async def test_extension_that_fails_to_load_is_named_and_left_out(
 ) -> None:
     write(
         "bad.py",
+        "from functools import partial\n"
+        "from pydantic import BaseModel\n"
         "from ppi import ExtensionContext, ToolContext\n"
+        "class Tool:\n"
+        "    def __call__(self, a: int): ...\n"
         "def base(ctx: ExtensionContext): ...\n"
         "def maybe(ctx: ToolContext | None = None): ...\n"
         "def f(a): ...\ndef g(*a: int): ...\ndef h(a: open): ...\n"
@@ -989,6 +1020,9 @@ def test_command_stops_if_an_extension_does_not_load(
     assert not list((tmp_path / "home").rglob("*.jsonl"))
 
 
+MARKER = object()
+
+
 async def test_gates_see_defaults(server: FakeServer) -> None:
     class Level(Enum):
         LOW = "low"
@@ -1002,11 +1036,14 @@ async def test_gates_see_defaults(server: FakeServer) -> None:
             target: str = "production",
             level: Any = Level.LOW,
             when: date = date(2026, 1, 2),
+            timeout: float = math.inf,
+            marker: Any = MARKER,
             retries: int = None,  # ty: ignore[invalid-parameter-default]
             notes: Annotated[list[str], Field(default_factory=lambda: ["none"])] = ...,  # ty: ignore[invalid-parameter-default]
         ) -> str:
             """Deploy."""
             deployed.append((target, level, when, retries))
+            assert (timeout, marker) == (math.inf, MARKER)
             return target
 
         @pi.on("tool_call")
@@ -1122,3 +1159,47 @@ async def test_keyboard_interrupt_is_not_swallowed(server: FakeServer) -> None:
 
     with pytest.raises(KeyboardInterrupt):
         await asyncio.to_thread(asyncio.run, main())
+
+
+async def test_handler_that_cancels_itself_has_failed(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        def cancel() -> None:
+            task = asyncio.current_task()
+            assert task
+            task.cancel()
+
+        @pi.on("tool_call")
+        async def gate(event: object, ctx: ExtensionContext) -> None:
+            cancel()
+            await asyncio.sleep(0)
+
+        @pi.on("tool_execution_end")
+        def observe(event: object, ctx: ExtensionContext) -> None:
+            cancel()
+
+    go = await Run(server, [("bash", {"command": "touch ran"})])(extension)
+    assert "failed while it checked the call (RuntimeError)" in go.texts[0]
+    assert not ran()
+    assert [error.event for error in go.errors] == ["tool_call", "tool_execution_end"]
+    assert all("it was cancelled" in str(error) for error in go.errors)
+
+
+def test_command_reports_an_extension_that_cancels_itself(server: FakeServer) -> None:
+    write(
+        "own.py",
+        "import asyncio\nasync def extension(pi):\n"
+        "    asyncio.current_task().cancel()\n    await asyncio.sleep(0)\n",
+    )
+    result = run("-e", "own.py", "-p", "Go")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "could not be loaded: RuntimeError: it was cancelled" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_command_keeps_the_answer_apart_without_a_stderr(server: FakeServer) -> None:
+    write("prints.py", PRINTS)
+    server.reply(*anthropic_tools(("chatty", {})))
+    server.reply(*anthropic_reply("Done"))
+    command = ["sh", "-c", '"$0" -e prints.py -p Go 2>&-', PPI]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Done\n", "")

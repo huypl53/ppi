@@ -4,7 +4,7 @@ import asyncio
 from typing import Any
 
 import pytest
-from fake_server import FakeServer, anthropic_tools
+from fake_server import FakeServer, anthropic_reply, anthropic_tools
 from test_abort import HOW, recorded, results, stop
 from test_extensions import ran
 from test_tools import text
@@ -224,3 +224,87 @@ async def test_loading_cannot_swallow_a_cancellation(server: FakeServer) -> None
     with pytest.raises(asyncio.CancelledError):
         await asking
     assert server.requests == []
+
+
+@pytest.mark.parametrize("slow", ["tool_execution_start", "tool_execution_end"])
+async def test_subscribers_get_every_event_once_and_in_order(
+    server: FakeServer, slow: Any
+) -> None:
+    """Although an extension takes long to clean up."""
+    waiting, returned = asyncio.Event(), asyncio.Event()
+    late: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on(slow)
+        async def handler(event: Any, ctx: ExtensionContext) -> None:
+            if event["toolCallId"] != "toolu_0":
+                return
+            waiting.set()
+            try:
+                await asyncio.sleep(100)
+            finally:
+                await asyncio.sleep(0.3)
+                returned.set()
+
+        @pi.on(slow)
+        def next_handler(event: Any, ctx: ExtensionContext) -> None:
+            if event["toolCallId"] == "toolu_0":
+                late.append(slow)
+
+    events: list[AgentEvent] = []
+    command = ("bash", {"command": "echo hi"})
+    server.reply(*anthropic_tools(command, command))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session(extensions=[extension]) as session:
+        session.subscribe(events.append)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await waiting.wait()
+        await interrupt_twice(prompt)
+        ended = [dict(event) for event in events]
+        await returned.wait()
+        # Would let the late handler of the first prompt go on.
+        await session.prompt("Again")
+    seen = [
+        (event["type"], event.get("toolCallId"))
+        for event in ended
+        if "tool_execution" in str(event["type"])
+    ]
+    for call in ("toolu_0", "toolu_1"):
+        assert [kind for kind, of in seen if of == call] == [
+            *("tool_execution_start", "tool_execution_end")
+        ]
+    assert ended[-1]["type"] == "agent_settled"
+    again = events[len(ended) :]
+    assert not [event for event in again if "tool_execution" in event["type"]]
+    assert not late
+
+
+async def test_given_up_tool_does_not_reach_the_handlers(server: FakeServer) -> None:
+    waiting, returned = asyncio.Event(), asyncio.Event()
+    seen: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def slow() -> str:
+            """Take long to clean up."""
+            waiting.set()
+            try:
+                await asyncio.sleep(100)
+            except asyncio.CancelledError:
+                await asyncio.sleep(0.3)
+            returned.set()
+            return "Too late"
+
+        @pi.on("tool_result")
+        def handler(event: ToolResultEvent, ctx: ExtensionContext) -> None:
+            seen.append(event["toolCallId"])
+
+    server.reply(*anthropic_tools(("slow", {})))
+    async with await create_agent_session(extensions=[extension]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await waiting.wait()
+        await interrupt_twice(prompt)
+        await returned.wait()
+        await asyncio.sleep(0.01)
+        assert [text(result) for result in results(session)] == ["Operation aborted"]
+    assert not seen

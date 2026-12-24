@@ -3,6 +3,7 @@
 import asyncio
 import concurrent.futures
 import contextvars
+import functools
 import inspect
 import json
 import math
@@ -15,7 +16,9 @@ from dataclasses import dataclass, field
 from typing import Any
 
 import jsonschema
-from pydantic import TypeAdapter, ValidationError
+from pydantic import PydanticUserError, TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
+from pydantic_core import PydanticSerializationError
 from referencing import Registry
 
 from ppi._signal import CancelSignal
@@ -142,6 +145,14 @@ def define_tool(
     """Raises ValueError or TypeError if a provider or the agent could not use it."""
     if not callable(function):
         raise TypeError(f"register_tool needs a function, not {function!r}")
+    if parameters is None and (
+        # These become routines in Python 3.14.
+        isinstance(function, functools.partial) or not inspect.isroutine(function)
+    ):
+        raise TypeError(
+            f"{function!r} has no type hints that ppi can read. Pass parameters=, or "
+            "call it in a function of your own."
+        )
     name = name or getattr(function, "__name__", "")
     # One bad name or schema would make the provider refuse every request.
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
@@ -163,7 +174,12 @@ def define_tool(
     defaults: dict[str, object] = {}
     if parameters is None:
         parameters, defaults, convert, function = _typed(name, function)
-    parameters = json_copy(parameters)
+    try:
+        parameters = json_copy(parameters)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f'The parameters of tool "{name}" do not fit in JSON: {error}'
+        ) from None
     if parameters.get("type") != "object":
         raise ValueError(f'The parameters of tool "{name}" must have the type "object"')
     try:
@@ -203,6 +219,18 @@ def _check_takes_two(name: str, function: ToolFunction) -> None:
         ) from None
 
 
+class _Schema(GenerateJsonSchema):
+    """Leaves out the default values that JSON cannot hold, without a warning."""
+
+    ignored_warning_kinds = {"skipped-choice", "non-serializable-default"}  # noqa: RUF012
+
+    def encode_default(self, dft: object) -> object:
+        try:
+            return json_copy(super().encode_default(dft))
+        except (TypeError, ValueError) as error:
+            raise PydanticSerializationError(str(error)) from error
+
+
 def _typed(
     name: str, function: ToolFunction
 ) -> tuple[
@@ -213,7 +241,8 @@ def _typed(
 ]:
     """Its schema, its defaults, a check for its arguments, and a way to call it."""
     signature = inspect.signature(function)
-    hints = typing.get_type_hints(function, include_extras=True)
+    with _resolving_types(name):
+        hints = typing.get_type_hints(function, include_extras=True)
     contexts = [key for key in signature.parameters if hints.get(key) is ToolContext]
     accepted = []
     for key, parameter in signature.parameters.items():
@@ -248,9 +277,9 @@ def _typed(
         parameters=accepted, return_annotation=inspect.Signature.empty
     )
     collect.__annotations__ = {key.name: key.annotation for key in accepted}
-    adapter: TypeAdapter[dict[str, object]] = TypeAdapter(collect)  # ty: ignore[invalid-type-form]
-
-    schema = adapter.json_schema()
+    with _resolving_types(name):
+        adapter: TypeAdapter[dict[str, object]] = TypeAdapter(collect)  # ty: ignore[invalid-type-form]
+        schema = adapter.json_schema(schema_generator=_Schema)
     defaults = {
         key: json_copy(argument["default"])
         for key, argument in schema.get("properties", {}).items()
@@ -272,6 +301,24 @@ def _typed(
         return await output if inspect.isawaitable(output) else output
 
     return schema, defaults, convert, run_async if _is_async(function) else run
+
+
+@contextmanager
+def _resolving_types(name: str) -> Generator[None]:
+    try:
+        yield
+    # Pydantic's own error for this is a NameError, too.
+    except (NameError, AttributeError, PydanticUserError) as error:
+        cause = str(error)
+        if isinstance(error, PydanticUserError):
+            if error.code != "class-not-fully-defined":
+                raise
+            cause = "a model refers to a type that did not exist yet"
+        raise TypeError(
+            f'A type of tool "{name}" cannot be found: {cause}. Types must be defined '
+            "at module level and imported at run time, not inside of extension() or "
+            "under TYPE_CHECKING."
+        ) from error
 
 
 def to_result(output: object) -> ToolResult:
@@ -299,9 +346,21 @@ async def call[**P, T](
     function: Callable[P, Awaitable[T] | T], *args: P.args, **kwargs: P.kwargs
 ) -> T:
     """Call code of an extension. See `contained`."""
-    with contained():
-        result = function(*args, **kwargs)
-        return await result if inspect.isawaitable(result) else result
+
+    async def work() -> T:
+        with contained():
+            result = function(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+    caller = asyncio.current_task()
+    before = caller.cancelling() if caller else 0
+    try:
+        # In its own task, so that it can cancel that one, and not the run.
+        return await asyncio.create_task(work())
+    except asyncio.CancelledError as error:
+        if caller and caller.cancelling() > before:
+            raise
+        raise RuntimeError("it was cancelled") from error
 
 
 @contextmanager
