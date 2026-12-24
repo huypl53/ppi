@@ -101,7 +101,7 @@ async def main() -> None:
 asyncio.run(main())
 ```
 
-What your class does not override does nothing, and gives no answer. The task that shows a dialog is cancelled when the run or the session ends. `prompt` runs commands, so do not pass it a text that starts with a slash and that you do not trust.
+What your class does not override does nothing, and gives no answer. Set `has_user = False` in it if nobody can answer: then no dialog reaches it, and `notify` gets [what `ppi -p` shows](reference/extensions.md#commands-flags-and-dialogs). The task that shows a dialog is cancelled when the run or the session ends. `prompt` runs commands, so do not pass it a text that starts with a slash and that you do not trust.
 
 ## Load what the user has
 

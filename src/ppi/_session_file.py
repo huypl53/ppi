@@ -37,6 +37,8 @@ class SessionInfo:
     They are of all branches, so not all of them need to be part of the conversation
     that goes on.
     """
+    extensions: dict[str, str]
+    """For those of `user_messages` that an extension sent: which one, by entry ID."""
 
 
 def list_sessions() -> Iterator[SessionInfo]:
@@ -112,6 +114,7 @@ def session_info(path: str | os.PathLike[str]) -> SessionInfo:
             for entry in entries
             if _is_user_message(entry) and (text := _message_text(entry))
         },
+        extensions=senders(entries),
     )
 
 
@@ -650,6 +653,21 @@ def session_name(entries: list[Entry]) -> str | None:
             name = entry.get("name")
             return (name.strip() or None) if isinstance(name, str) else None
     return None
+
+
+def senders(entries: list[Entry]) -> dict[str, str]:
+    """The extensions that sent messages of the user, by the ID of the message."""
+    found: dict[str, str] = {}
+    for entry in entries:
+        data = entry.get("data")
+        if (
+            entry.get("customType") == "ppi.audit"
+            and isinstance(data, dict)
+            and data.get("kind") == "user_message_sent"
+            and isinstance(extension := data.get("extension"), str)
+        ):
+            found[str(data.get("entryId"))] = extension
+    return found
 
 
 def _is_user_message(entry: Entry) -> bool:

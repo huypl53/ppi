@@ -405,3 +405,51 @@ async def test_loaded_extensions_of_both(server: FakeServer) -> None:
             "sha256": hashlib.sha256(loaded_code).hexdigest(),
         }
     ]
+
+
+async def test_who_changed_the_model_and_compacted_the_child(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    children: list[AgentSession] = []
+    barrier = Barrier()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def arrange() -> None:
+            """Arrange the child."""
+            children[0].set_model("anthropic/claude-haiku-5-5")
+            await children[0].compact("Names")
+
+        @pi.register_command("shrink")
+        def shrink(args: str, ctx: ExtensionContext) -> None:
+            ctx.compact()
+
+    async with await create_agent_session(extensions=[extension]) as session:
+        async with await session.create_child_session(session_dir="children") as child:
+            children.append(child)
+            for text in ("One", "Two"):
+                server.reply(*anthropic_reply(text))
+                await child.prompt(text + "x" * 80_000)
+            server.reply(*anthropic_tools(("arrange", {})))
+            server.reply(*anthropic_reply("Summary"))
+            server.reply(*anthropic_reply("Done"))
+            await session.prompt("Go")
+            assert audit(session) == []
+            assert audit(child) == [
+                {"kind": "model_changed", "by": "parent"},
+                {
+                    "kind": "compaction_requested",
+                    "by": "parent",
+                    "instructions": "Names",
+                },
+            ]
+            # Its own extension stops the run, and not the parent.
+            server.reply(*anthropic_reply("Half", barrier))
+            work = asyncio.create_task(child.prompt("Go on"))
+            await until(barrier.reached.is_set)
+            await child.prompt("/shrink")
+            await work
+            await child.wait_for_idle()
+            itself = {"extension": f"{extension.__module__}.{extension.__qualname__}"}
+            (stopped,) = [e for e in audit(child) if e["kind"] == "run_aborted"]
+            assert stopped == {"kind": "run_aborted", **itself, "command": "shrink"}

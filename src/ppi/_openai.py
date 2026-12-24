@@ -159,7 +159,7 @@ async def stream(
         message = {**message, "stopReason": stop_reason}
     except FAILURES as error:
         failure = explain(
-            *(error, model.provider, "OpenAI", model.address_setting, key),
+            *(error, model.provider, "OpenAI", model._address_setting, key),
             model.key_variable,
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}

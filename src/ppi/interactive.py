@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from contextlib import suppress
 from importlib.metadata import version
-from typing import Literal, NamedTuple, TextIO
+from typing import Literal, NamedTuple, TextIO, cast
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -53,9 +53,11 @@ from ppi import (
     AgentEvent,
     AgentSession,
     CompactionError,
+    HistoryItem,
     PpiError,
     TextContent,
     UserInterface,
+    UserMessage,
 )
 from ppi.cli import as_typed, printable
 
@@ -596,6 +598,10 @@ class Conversation:
                 self._compact,
             ),
             "/help": Command("Show the commands and keys", lambda _: self._help()),
+            "/model": Command(
+                "Use another model, as provider/id. Without one, show which is used",
+                self._choose_model,
+            ),
             "/quit": Command("Leave", lambda _: self._quit()),
             "/reload": Command(
                 "Load settings, extensions, skills, templates and instructions again",
@@ -899,11 +905,8 @@ class Conversation:
 
     def _give_back(self) -> None:
         """As in pi, the user decides again about what has not been sent."""
-        steering = self._session.get_steering_messages()
-        if texts := [*steering, *self._session.get_follow_up_messages()]:
-            # shortcut: drops what extensions have queued as well. Take only the user's
-            # messages out once the session offers that.
-            self._session.clear_queue()
+        waiting = self._session.clear_queue()
+        if texts := waiting["steering"] + waiting["followUp"]:
             texts += [self._editor.text] if self._editor.text.strip() else []
             self._editor.text = "\n\n".join(texts)
             self._editor.buffer.cursor_position = len(self._editor.text)
@@ -941,6 +944,23 @@ class Conversation:
     def _compact(self, instructions: str) -> None:
         self._start(self._session.compact(instructions or None))
 
+    def _choose_model(self, name: str) -> None:
+        level = self._session.thinking_level
+        if len(name.split()) > 1:
+            self._show_error("Give only one model, as /model provider/id.")
+            return
+        if name:
+            try:
+                self._session.set_model(name)
+            except PpiError as error:
+                self._show_error(str(error))
+                return
+        model = self._session.model
+        text = f"\nModel: {model.provider}/{model.id}"
+        if self._session.thinking_level != level:
+            text += f", thinking level: {self._session.thinking_level}"
+        self._terminal.show(text)
+
     def _help(self) -> None:
         commands = self._descriptions()
         width = max(map(len, (commands | KEYS))) + 1
@@ -954,8 +974,7 @@ class Conversation:
         elif event["type"] == "message_end":
             message = event["message"]
             if message["role"] == "user":
-                text = as_typed("".join(block["text"] for block in message["content"]))
-                self._terminal.show("\n> " + text.replace("\n", "\n  "), "bold")
+                self._show_user_message(message, self._session.history[-1].extension)
             elif message["role"] == "custom" and message["display"]:
                 text = "".join(block["text"] for block in message["content"])
                 self._terminal.show(f"\n[{message['customType']}]\n{text}")
@@ -1003,6 +1022,9 @@ class Conversation:
             what = _describe_call(event["toolName"], event["args"])
             self._tools[event["toolCallId"]] = what
         elif event["type"] == "tool_execution_update":
+            # An extension can have changed the input.
+            what = _describe_call(event["toolName"], event["args"])
+            self._tools[event["toolCallId"]] = what
             text = "\n".join(part["text"] for part in event["partialResult"]["content"])
             self._progress[event["toolCallId"]] = text.strip().split("\n")[-1]
         elif event["type"] == "tool_execution_end":
@@ -1016,17 +1038,20 @@ class Conversation:
 
     def _show_earlier_messages(self) -> None:
         """Those of a session that is continued, as they looked when they were new."""
-        for message in self._session.messages:
+        for item in self._session.history:
+            message = item.message
             if message["role"] == "user":
-                text = as_typed("".join(block["text"] for block in message["content"]))
-                self._editor.buffer.history.append_string(text)
-            elif message["role"] == "assistant":
+                self._show_user_message(message, item.extension)
+                if not item.extension:
+                    self._editor.buffer.history.append_string(_text_of(message))
+                continue
+            if message["role"] == "assistant":
                 for index, block in enumerate(message["content"]):
                     if block["type"] == "text":
                         self._write(index, block["text"])
                     elif block["type"] == "toolCall":
-                        what = _describe_call(block["name"], block["arguments"])
-                        self._tools[block["id"]] = what
+                        ran = item.changed_inputs.get(block["id"], block["arguments"])
+                        self._tools[block["id"]] = _describe_call(block["name"], ran)
             elif message["role"] == "toolResult":
                 self._show_outcome(
                     message["toolCallId"],
@@ -1038,6 +1063,13 @@ class Conversation:
         self._tools.clear()
         if self._session.usage["totalTokens"]:
             self._count()
+
+    def _show_user_message(self, message: UserMessage, extension: str | None) -> None:
+        text = _text_of(message)
+        if extension:
+            self._terminal.show(f"\n[{extension}]\n{text}")
+        else:
+            self._terminal.show("\n> " + text.replace("\n", "\n  "), "bold")
 
     def _write(self, block: int, delta: str) -> None:
         if self._block is None:
@@ -1090,9 +1122,10 @@ class Conversation:
         lines: StyleAndTextTuples = []
         if self._line:
             lines.append(("", _flat(self._line[-room:]) + "\n"))
+        steering, follow_up = self._session.get_queue()
         notes = [
-            *(f"Steering: {text}" for text in self._session.get_steering_messages()),
-            *(f"Follow-up: {text}" for text in self._session.get_follow_up_messages()),
+            *(_describe_queued("Steering", item) for item in steering),
+            *(_describe_queued("Follow-up", item) for item in follow_up),
         ]
         # Those that tell what they do come last, where there is room for them.
         for call, what in sorted(
@@ -1141,6 +1174,15 @@ def _cancel(task: asyncio.Task[None]) -> None:
         asyncio.get_running_loop().call_soon(task.cancel)
     else:
         task.cancel()
+
+
+def _text_of(message: UserMessage) -> str:
+    return as_typed("".join(block["text"] for block in message["content"]))
+
+
+def _describe_queued(what: str, item: HistoryItem) -> str:
+    sender = f" from {item.extension}" if item.extension else ""
+    return f"{what}{sender}: {_text_of(cast(UserMessage, item.message))}"
 
 
 def _flat(text: str) -> str:

@@ -13,7 +13,7 @@ from html import escape
 from pathlib import Path
 from typing import Literal
 
-from ppi._front_matter import Field, split_front_matter
+from ppi._front_matter import split_front_matter
 from ppi._types import ExtensionError, PpiError
 
 _INSTRUCTIONS = (
@@ -258,7 +258,7 @@ def _read(path: Path, *, is_place: bool = False) -> str:
 
 def read_front_matter(
     path: str | os.PathLike[str], fields: Collection[str]
-) -> tuple[dict[str, Field], str]:
+) -> tuple[dict[str, str | bool | list[str] | None], str]:
     """Read a Markdown file that begins with fields between `---`, as skills do.
 
     Returns those of the `fields` that it has, and the text below. A value is a text, true

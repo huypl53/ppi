@@ -65,7 +65,7 @@ One immutable record in a **Session**, linked to its parent **Entry**. A message
 _Avoid_: Event, line
 
 **Audit Entry**:
-An **Entry** that `ppi` itself adds to tell what an **Extension** changed or blocked, what the user answered in a **Dialog**, or how a run was stopped or a request repeated. The model never gets it. It explains what happened, and does not prove it.
+An **Entry** that `ppi` itself adds to tell what an **Extension** changed, blocked or did in the name of the user, what the user answered in a **Dialog**, or how a run was stopped or a request repeated. The model never gets it. It explains what happened, and does not prove it.
 _Avoid_: Log, trace, audit log
 
 **Retry**:

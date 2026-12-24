@@ -56,8 +56,8 @@ def extension(pi: ExtensionAPI) -> None:
     pi.events.on("budget:spent", stop)
 ```
 
-- `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
-- After an interrupt, messages that still wait come with the next prompt. `clear_queue` takes back those of your extension, for example in `agent_settled`.
+- `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. You see that one under the name of the extension. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
+- After an interrupt, messages of extensions that still wait come with the next prompt. `clear_queue` takes back those of your extension, for example in `agent_settled`.
 - `append_entry` saves data that the model does not see, under any type but `ppi.audit`. It is part of the session file, also after you continue or fork the session.
 - `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
 - `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`. `get_all_tools` also has those that are not active, and tells which extension each one belongs to. The name of your own is `pi.name`.
@@ -163,7 +163,8 @@ A `path` is as the model wrote it: absolute, starting with `~/`, or relative to 
 
 ## Commands, flags and dialogs
 
-- `notify` and `set_status` do not wait for the user, and show nothing if there is none, as with `ppi -p`. A status stays in view until you set it to `None`.
+- `notify` and `set_status` do not wait for the user. A status stays in view until you set it to `None`.
+- If there is no user, as with `ppi -p` and `--mode json`, a status is not shown. Every `notify` of a command goes to stderr, and of handlers and tools only a `"warning"` or an `"error"`.
 - `ctx.has_ui` tells whether a user is present, for example to give another reason.
 - Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting.
 - A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
@@ -174,6 +175,7 @@ A `path` is as the model wrote it: absolute, starting with `~/`, or relative to 
 
 - When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
 - What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
+- A `tool_call` handler sees the input with the changes of the extensions that were [loaded before its own](#where-they-are-found). A later one can still change it, and a gate is not asked again, so load the gate last. To be sure of what runs, let the gate replace the tool itself. The screen and the [audit](audit.md) show the input that really ran.
 - A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
 ## When an extension fails

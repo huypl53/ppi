@@ -225,7 +225,7 @@ def address(model: Model) -> tuple[str, str]:
     if not is_theirs and (url := os.environ.get("ANTHROPIC_BASE_URL")):
         check_address(url, "ANTHROPIC_BASE_URL")
         return url, "ANTHROPIC_BASE_URL"
-    return model.base_url, model.address_setting
+    return model.base_url, model._address_setting
 
 
 def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:

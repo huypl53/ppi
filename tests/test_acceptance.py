@@ -128,6 +128,8 @@ def test_the_sample_package(
     server.reply(*anthropic_tools(change, other, first_id=1))
     server.reply(*anthropic_reply("Upgraded"))
     command, template = examples("docs/packages.md", "text")[0].splitlines()
+    answered = run("--no-session", "-p", command)
+    assert (answered.stdout, answered.stderr) == ("", f"{MISFIT}\n")
     with opened() as window:
         window.send(command)
         window.wait(MISFIT)
@@ -138,6 +140,9 @@ def test_the_sample_package(
         window.wait_until_idle()
         window.send("/quit")
         assert window.leave() == 0
+    with opened("-c") as window:
+        window.wait("Upgraded")
+        assert "\n  All dependencies fit (1).\n" in window.text
     first, second, third = (request.body for request in server.requests)
     asked = first["messages"][-1]["content"][-1]["text"]
     assert asked.startswith("Upgrade the dependency httpx to the newest version.")

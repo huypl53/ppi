@@ -24,8 +24,10 @@ import httpx
 
 from ppi import _audit, _changes, _compaction, _tools
 from ppi._context import (
+    HistoryItem,
     Restored,
     conversation,
+    history,
     request_system_message,
     restore,
     system_change,
@@ -47,6 +49,7 @@ from ppi._extensions import (
     FlagChooser,
     Flags,
     Notice,
+    owned,
 )
 from ppi._guidance import Guidance
 from ppi._http import ReplyEnd
@@ -306,6 +309,8 @@ class _Queued:
     behavior: _Delivery | None = None
     extension: str | None = None
     """The one that sent it, if it was not the user."""
+    sent_by: _audit.Actor | None = None
+    """For the audit, if an extension sent it as a message of the user."""
     is_seen: bool = False
     """Whether the `input` handlers are done with it."""
     typed: list[TextContent] | None = None
@@ -403,6 +408,8 @@ class AgentSession:
         self._follow_up: list[_Queued] = []
         self._taken: list[_Queued] = []
         """Out of a queue, but not saved yet."""
+        self._first: _Queued | None = None
+        """What the present run began with. It was in no queue, or is in `_taken` too."""
         self._next_prompt: list[CustomMessage] = []
         self._after_turn: list[CustomMessage] = []
         self._forced_prompt: str | None = None
@@ -433,10 +440,7 @@ class AgentSession:
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         self._closed = False
-        ui = options.ui
-        # What an extension passes to a child session, although there is no user.
-        is_nobody = isinstance(ui, ExtensionUI) and not ui.has_user
-        self._ui = None if is_nobody else ui
+        self._ui = options.ui
         self._dialog = asyncio.Lock()
         """Held while a dialog is open."""
         self._commands: dict[asyncio.Task[None], CancelSignal] = {}
@@ -502,6 +506,14 @@ class AgentSession:
     def messages(self) -> list[AgentMessage]:
         """The conversation. As in pi, it lacks failed answers that were retried."""
         return list(self._messages)
+
+    @property
+    def history(self) -> list[HistoryItem]:
+        """`messages`, each with what the audit tells about it.
+
+        A user interface needs it to show who sent a message, and what really ran.
+        """
+        return history(self._file.branch, self._messages)
 
     @property
     def session_file(self) -> Path | None:
@@ -616,17 +628,40 @@ class AgentSession:
 
         Do not await this in a tool or a handler, which have `ctx.compact()`.
         """
+        who = self._outsider()
+        requested = self._requested(who, custom_instructions) if who else None
+        return await self._compact_for(who, custom_instructions, requested)
+
+    def _requested(
+        self, who: _audit.Actor, instructions: str | None
+    ) -> dict[str, object]:
+        """What to record of an extension that asks for a compaction, if there is one."""
+        if not instructions:
+            return {**who}
+        if _audit.may_quote(can_redact_results=self._can_redact_results()):
+            return {**who, "instructions": instructions}
+        return {**who, "isTextOmitted": True}
+
+    async def _compact_for(
+        self,
+        who: _audit.Actor,
+        instructions: str | None,
+        requested: dict[str, object] | None,
+    ) -> CompactionResult:
+        """`requested` is what to record. Nothing if the user or an application asks."""
         while True:
             if self._closed:
                 raise SessionClosedError(
                     "This session is closed. Open it again to compact it."
                 )
-            if not self._is_running:
+            if not (self._run and self._is_running):
                 break
-            await self.abort()
+            with _audit.acting(who):
+                self._stop()
+            await asyncio.wait([self._run])
         done: list[CompactionResult] = []
         await self._finish(
-            self._begin(lambda: self._compact_alone(custom_instructions, done))
+            self._begin(lambda: self._compact_alone(instructions, requested, done))
         )
         if not done:
             raise CompactionError("The compaction was cancelled.")
@@ -750,34 +785,54 @@ class AgentSession:
             raise SessionClosedError("The session was closed during the command.")
 
     def get_steering_messages(self) -> list[str]:
-        """The user's messages from `steer` that have not been sent yet."""
+        """The messages from `steer` that have not been sent yet.
+
+        Those that extensions sent with `send_user_message` are there too.
+        """
         return _texts(self._steering)
 
     def get_follow_up_messages(self) -> list[str]:
-        """The user's messages from `follow_up` that have not been sent yet."""
+        """The same for the messages from `follow_up`."""
         return _texts(self._follow_up)
 
+    def get_queue(self) -> tuple[list[HistoryItem], list[HistoryItem]]:
+        """The messages of both, each with the extension that sent it."""
+        steering, follow_up = (
+            [
+                HistoryItem(queued.message, queued.extension)
+                for queued in queue
+                if queued.message["role"] == "user"
+            ]
+            for queue in (self._steering, self._follow_up)
+        )
+        return steering, follow_up
+
     def clear_queue(self) -> QueuedMessages:
-        """Drop the messages that have not been sent yet, and return the user's.
+        """Take back the user's messages that have not been sent yet, and return them.
 
         A user interface can give them back to the user, for example before it aborts.
+        What extensions have sent stays, and only they can take it back.
         """
-        cleared: QueuedMessages = {
-            "steering": self.get_steering_messages(),
-            "followUp": self.get_follow_up_messages(),
-        }
-        self._steering.clear()
-        self._follow_up.clear()
+        mine = [
+            [queued for queued in queue if queued.extension is None]
+            for queue in (self._steering, self._follow_up)
+        ]
+        self._drop(lambda queued: queued.extension is None)
         self._emit_queue()
-        return cleared
+        return {"steering": _texts(mine[0]), "followUp": _texts(mine[1])}
+
+    def _drop(self, is_unwanted: Callable[[_Queued], bool]) -> bool:
+        """Returns whether there was any."""
+        found = False
+        for queue in (self._steering, self._follow_up):
+            left = [queued for queued in queue if not is_unwanted(queued)]
+            found |= len(left) < len(queue)
+            queue[:] = left
+        return found
 
     def _clear_queue_of(self, extension: str) -> bool:
         """For `ExtensionAPI.clear_queue`."""
-        found = False
-        for queue in (self._steering, self._follow_up):
-            left = [queued for queued in queue if queued.extension != extension]
-            found |= len(left) < len(queue)
-            queue[:] = left
+        found = self._drop(lambda queued: queued.extension == extension)
         if found:
             self._emit_queue()
         return found
@@ -790,7 +845,7 @@ class AgentSession:
         message has the stopReason "aborted".
 
         As in pi, queued messages stay queued and are sent with the next prompt. Call
-        `clear_queue()` first if the user should decide about them. Closing drops them.
+        `clear_queue()` first if the user should decide about theirs. Closing drops all.
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
@@ -825,18 +880,25 @@ class AgentSession:
         As in pi, this is recorded at once, and a running prompt uses the new model from
         its next turn on.
         """
+        self._set_model(name, self._outsider())
+
+    def _set_model(self, name: str, who: _audit.Actor) -> None:
+        """`who` is recorded, if it is an extension or the parent."""
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to choose a model."
             )
         model = self._models.find(name)
         key = request_key(model)
-        self._file.append(
-            "model_change",
-            save=self._file.exists,
-            provider=model.provider,
-            modelId=model.id,
-        )
+        with self._file.together():
+            if who:
+                self._save_note("model_changed", who, save=False)
+            self._file.append(
+                "model_change",
+                save=self._file.exists,
+                provider=model.provider,
+                modelId=model.id,
+            )
         self._use(model, key)
 
     def _use(self, model: Model, key: str) -> None:
@@ -1342,9 +1404,13 @@ class AgentSession:
 
     def _stop_from_outside(self) -> None:
         """For callers that have the session, which an extension gets only of a child."""
-        who = _audit.actor()
-        with _audit.acting(_audit.PARENT if self._is_child and who else who):
+        with _audit.acting(self._outsider()):
             self._stop()
+
+    def _outsider(self) -> _audit.Actor:
+        """Who calls a method of the session. Empty for an application."""
+        who = _audit.actor()
+        return _audit.PARENT if self._is_child and who else who
 
     def _stop(self) -> None:
         if self._run and not self._run.done() and not self._signal.cancelled:
@@ -1416,9 +1482,13 @@ class AgentSession:
             on_error: Callable[[PpiError], object] | None = None,
         ) -> None:
             check()
+            who = _audit.actor()
+            requested = self._requested(who, custom_instructions)
 
             def start() -> None:
-                work = self._compact_later(custom_instructions, on_complete, on_error)
+                work = self._compact_later(
+                    who, custom_instructions, requested, on_complete, on_error
+                )
                 task = loop.create_task(work)
                 self._compactions.add(task)
                 task.add_done_callback(self._compactions.discard)
@@ -1441,9 +1511,9 @@ class AgentSession:
                 and (command is None or command._ended.is_set())
             ),
             self._note,
-            lambda: any(map(self._extensions.handles, ("tool_result", "message_end"))),
+            self._can_redact_results,
         )
-        has_ui = self._ui is not None
+        has_ui = self._ui is not None and self._ui.has_user
         return ExtensionContext(
             self._cwd,
             self._model,
@@ -1456,6 +1526,9 @@ class AgentSession:
             has_ui,
             self._resources.is_trusted,
         )
+
+    def _can_redact_results(self) -> bool:
+        return any(map(self._extensions.handles, ("tool_result", "message_end")))
 
     async def _notify(self, event: Notice) -> None:
         if self._extensions.handles(event["type"]):
@@ -1608,7 +1681,8 @@ class AgentSession:
     ) -> None:
         if not isinstance(text, str):
             raise TypeError(f"The message must be a string, not {text!r}")
-        queued = _Queued(_user_message(text), deliver_as, extension)
+        who = _audit.acting_for(extension)
+        queued = _Queued(_user_message(text), deliver_as, extension, sent_by=who)
         if not self._is_active:
             self._start_with(queued)
         elif deliver_as:
@@ -1739,7 +1813,13 @@ class AgentSession:
             if name not in self._inactive
         }
 
-    def _set_active_tools(self, names: Sequence[str]) -> None:
+    def _set_active_tools(self, extension: str, names: Sequence[str]) -> None:
+        tools = [name for name in self._all_tools() if name in names]
+        if tools != list(self._active_tools()):
+            who = _audit.acting_for(extension)
+            if not self._note("active_tools_changed", who, tools=tools):
+                # The run ends with the error.
+                return
         self._inactive = self._all_tools().keys() - set(names)
 
     def _add(self, message: CustomMessage) -> None:
@@ -1748,8 +1828,11 @@ class AgentSession:
         self._save(message)
         self._emit({"type": "message_end", "message": message})
 
-    def _save(self, message: AgentMessage) -> str:
-        """Returns the ID of the entry."""
+    def _save(self, message: AgentMessage, sent_by: _audit.Actor | None = None) -> str:
+        """Returns the ID of the entry.
+
+        `sent_by` is recorded: the extension that sent a message of the user.
+        """
         # The file starts with the first message of the user or the model, as in pi.
         save = self._file.exists or message["role"] in ("user", "assistant")
         if message["role"] == "custom":
@@ -1760,7 +1843,16 @@ class AgentSession:
             }
             entry_id = self._file.append("custom_message", save=save, **fields)
         else:
-            entry_id = self._file.append("message", save=save, message=message)
+            with self._file.together():
+                entry_id = self._file.append(
+                    "message", save=save and not sent_by, message=message
+                )
+                if sent_by:
+                    # After it and with its ID, so that a fork gets both or none.
+                    note = {"kind": "user_message_sent", **sent_by, "entryId": entry_id}
+                    self._file.append(
+                        "custom", save=save, customType=_audit.TYPE, data=note
+                    )
         self._messages.append(message)
         self._run_messages.append(message)
         if message["role"] == "assistant" or message["role"] == "toolResult":
@@ -1787,7 +1879,9 @@ class AgentSession:
             if event["message"] is not message:
                 replaced = with_unique_ids(event["message"], self._messages)
                 message = cast(M, replaced)
-        entry_id = self._save(message)
+        waiting = [*([self._first] if self._first else []), *self._taken]
+        sent_by = next((one.sent_by for one in waiting if one.message is given), None)
+        entry_id = self._save(message, sent_by)
         # Only now, because a message that cannot be saved must not be lost.
         self._taken = [queued for queued in self._taken if queued.message is not given]
         self._next_prompt = [item for item in self._next_prompt if item is not given]
@@ -1798,6 +1892,7 @@ class AgentSession:
 
     async def _work(self, first: _Queued) -> None:
         """All that a prompt leads to, until nothing is left to do."""
+        self._first = first
         try:
             try:
                 message = await self._input(first)
@@ -1821,7 +1916,9 @@ class AgentSession:
 
     async def _compact_later(
         self,
+        who: _audit.Actor,
         custom_instructions: str | None,
+        requested: dict[str, object],
         on_complete: Callable[[CompactionResult], object] | None,
         on_error: Callable[[PpiError], object] | None,
     ) -> None:
@@ -1829,7 +1926,7 @@ class AgentSession:
         await self._start_over.wait()
         try:
             try:
-                result = await self.compact(custom_instructions)
+                result = await self._compact_for(who, custom_instructions, requested)
             except PpiError as error:
                 if on_error:
                     await call_extension(on_error, error)
@@ -1843,14 +1940,19 @@ class AgentSession:
             self._extensions.report(name, "compact", error)
 
     async def _compact_alone(
-        self, custom_instructions: str | None, done: list[CompactionResult]
+        self,
+        instructions: str | None,
+        requested: dict[str, object] | None,
+        done: list[CompactionResult],
     ) -> None:
         """The run of `compact()`, with what was sent while it lasted."""
         earlier = [*self._steering, *self._follow_up]
         failure = None
         try:
             result = await _compaction.compact(
-                self, self._request(), "manual", instructions=custom_instructions
+                *(self, self._request(), "manual"),
+                instructions=instructions,
+                requested=requested,
             )
             assert result
             done.append(result)
@@ -2341,6 +2443,7 @@ class AgentSession:
                     changedBy=changed_by,
                     input=arguments,
                 )
+            args = arguments if changed_by else call["arguments"]
             # Whatever an extension made of its own cancellation, nothing starts now. The
             # same is true if the changed input could not be saved.
             if signal.cancelled:
@@ -2348,16 +2451,22 @@ class AgentSession:
                 return
             loop = asyncio.get_running_loop()
 
-            def progress(partial: str | ToolResult) -> None:
-                update: ToolExecutionUpdate = {
+            def update(partial: str | ToolResult) -> ToolExecutionUpdate:
+                return {
                     "type": "tool_execution_update",
                     "toolCallId": call["id"],
                     "toolName": call["name"],
-                    "args": call["arguments"],
+                    "args": args,
                     "partialResult": to_result(partial),
                 }
+
+            def progress(partial: str | ToolResult) -> None:
                 # Tools that are not async call this from their own thread.
-                loop.call_soon_threadsafe(updates.put_nowait, update)
+                loop.call_soon_threadsafe(updates.put_nowait, update(partial))
+
+            if changed_by:
+                # Before it starts, so that nobody is shown what does not run.
+                self._emit(update({"content": []}))
 
             returning = asyncio.Event()
             if tool.changes_files:
@@ -2367,12 +2476,13 @@ class AgentSession:
             started[index] = time.perf_counter()
             result: ToolResult
             is_error = False
+            tool_ctx = ToolContext(**vars(ctx), call_id=call["id"], progress=progress)
             try:
                 who = {"extension": tool.extension, **about} if tool.extension else {}
                 with _audit.acting(who):
                     result = await tool.run(
                         arguments,
-                        ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
+                        owned(tool_ctx, tool.extension) if tool.extension else tool_ctx,
                     )
                     is_error = result.pop("isError", False)
             except ToolError as error:

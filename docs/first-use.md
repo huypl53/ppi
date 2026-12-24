@@ -6,7 +6,8 @@ First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one promp
 
 - `/help` lists the commands and keys, also those of extensions, skills and prompt templates. `/quit` leaves.
 - While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done.
-- Ctrl-C stops the agent and gives you back what it has not been sent yet.
+- Ctrl-C stops the agent and gives you back those of your messages that it has not been sent yet.
+- `/model provider/model` uses another model from the next request on, and `/model` alone shows the present one.
 - `/compact` summarizes the older part of the conversation, with what you write after it as instructions. A long one is [compacted by itself](reference/running.md#long-conversations).
 - Of tool output you see the last five lines. The session holds all that the model got.
 
@@ -48,7 +49,7 @@ ppi -c -p "Fix the first one"
 
 `-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one. The files are in `~/.ppi/sessions/`, in a subdirectory for each project, and `ls -t ~/.ppi/sessions/*/*.jsonl | head -1` names the newest. [More about sessions](reference/running.md#sessions).
 
-**A session can contain secrets**: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. Only your user account can read the files. Use `--no-session` to save nothing.
+**A session can contain secrets**: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. The commands of the model see your environment, so one like `env` puts your API keys into the session. Only your user account can read the files. Use `--no-session` to save nothing.
 
 ## Tell it about your project
 
@@ -83,5 +84,11 @@ Two extensions come with `ppi`, and are off. With `todo` the model keeps a list 
 [What they do](reference/built-in-extensions.md).
 
 ## In a script
+
+```sh
+git diff | ppi -p "Review this change."
+```
+
+What you pipe to `ppi` comes before the prompt. [What to know about it](reference/running.md#piped-input).
 
 With `-p`, stdout holds only the answer. Warnings and errors go to stderr, and the exit status is 1 if there is no complete answer. `--tools` allows only the tools that it names. For a program that wants to follow what happens, there is a [JSON mode](reference/running.md#json-mode).

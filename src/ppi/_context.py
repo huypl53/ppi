@@ -4,13 +4,14 @@ A file can come from anywhere, so nothing in an entry is taken for granted.
 """
 
 import math
-from collections.abc import Iterable
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, field
 from datetime import datetime
 from typing import cast
 
+from ppi._audit import is_audit
 from ppi._models import total_usage, unique_ids
-from ppi._session_file import Entry, content_text
+from ppi._session_file import Entry, content_text, senders
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
@@ -63,6 +64,52 @@ def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
         model=model,
         thinking_level=level,
     )
+
+
+@dataclass(frozen=True)
+class HistoryItem:
+    """A message of the conversation, with what the audit tells about it."""
+
+    message: AgentMessage
+    extension: str | None = None
+    """For a message with the role `user`: the extension that sent it, as in
+    `ExtensionError`. None if it was the user or an application."""
+    changed_inputs: Mapping[str, dict[str, object]] = field(default_factory=dict)
+    """For an answer: the inputs that ran instead of those that it asks for, by the ID of
+    the call, where an extension has changed them."""
+
+
+def history(branch: list[Entry], messages: list[AgentMessage]) -> list[HistoryItem]:
+    """`messages` is the conversation that the branch holds."""
+    sent_by = senders(branch)
+    inputs: dict[str, dict[str, dict[str, object]]] = {}
+    answer = ""
+    for entry in branch:
+        data = _object(entry.get("data")) if is_audit(entry) else {}
+        if _object(entry.get("message")).get("role") == "assistant":
+            answer = str(entry["id"])
+        elif data.get("kind") == "changed_input_ran":
+            # An ID can come again in a later answer.
+            ran = inputs.setdefault(answer, {})
+            ran[_text(data.get("toolCallId"))] = _object(data.get("input"))
+    # Only results are moved or left out of a conversation, so the others are in order.
+    ids = {
+        role: iter(
+            [
+                str(entry["id"])
+                for entry, found in projected(branch)
+                for message in found
+                if message["role"] == role
+            ]
+        )
+        for role in ("user", "assistant")
+    }
+    items: list[HistoryItem] = []
+    for message in messages:
+        id_ = next(ids.get(message["role"], iter(())), "")
+        extension = sent_by.get(id_) if message["role"] == "user" else None
+        items.append(HistoryItem(message, extension, inputs.get(id_, {})))
+    return items
 
 
 def current_system_message(messages: Iterable[AgentMessage]) -> SystemMessage:

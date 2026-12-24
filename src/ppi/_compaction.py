@@ -166,11 +166,13 @@ async def compact(
     reason: CompactionReason,
     *,
     instructions: str | None = None,
+    requested: Mapping[str, object] | None = None,
     failed: str | None = None,
 ) -> CompactionResult | None:
     """Summarize the older part of the conversation. Works inside of a run.
 
-    `failed` is the entry of an answer that is taken out of the conversation too. Returns
+    `requested` tells the audit which extension asked for it. `failed` is the entry of an
+    answer that is taken out of the conversation too. Returns
     None if there is nothing to summarize. Until the summary is saved, nothing changes.
     """
     branch = [entry for entry in session._file.branch if entry["id"] != failed]
@@ -207,21 +209,23 @@ async def compact(
             session, request, preparation, instructions, spent
         )
         is_ours = decision.result is None
-        _save(session, result, failed, is_from_extension=not is_ours)
+        _save(session, result, failed, requested, is_from_extension=not is_ours)
     except Exception as failure:  # noqa: BLE001
         error = failure
         usage = total_usage(spent)
         if usage["totalTokens"] and not isinstance(error, SessionFileError):
             try:
-                session._append_usage(
-                    {
-                        "kind": "compaction",
-                        "provider": model.provider,
-                        "model": model.id,
-                        "usage": usage,
-                        "note": "without a summary",
-                    }
-                )
+                with session._file.together():
+                    _record_request(session, requested)
+                    session._append_usage(
+                        {
+                            "kind": "compaction",
+                            "provider": model.provider,
+                            "model": model.id,
+                            "usage": usage,
+                            "note": "without a summary",
+                        }
+                    )
             except SessionFileError as unsaved:
                 error = unsaved
         end: CompactionEnd = {
@@ -508,10 +512,19 @@ async def _complete(
     )
 
 
+def _record_request(
+    session: "AgentSession", requested: Mapping[str, object] | None
+) -> None:
+    """Together with what came of it, so that it cannot seem to belong to a later one."""
+    if requested is not None:
+        session._save_note("compaction_requested", requested, save=False)
+
+
 def _save(
     session: "AgentSession",
     result: CompactionResult,
     failed: str | None,
+    requested: Mapping[str, object] | None,
     *,
     is_from_extension: bool,
 ) -> None:
@@ -530,6 +543,7 @@ def _save(
             session._file.append(
                 "context_edit", save=False, targetId=failed, replacement=None
             )
+        _record_request(session, requested)
         session._file.append("compaction", **fields)
     session._messages = conversation(session._file.branch)
     if usage := result.get("usage"):

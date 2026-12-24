@@ -30,7 +30,7 @@ ROOT = Path(__file__).parent.parent
 
 EXAMPLES = {
     "README.md": {"sh": 1},
-    "docs/first-use.md": {"json": 2, "markdown": 1, "sh": 2},
+    "docs/first-use.md": {"json": 2, "markdown": 1, "sh": 3},
     "docs/extensions.md": {"python": 2, "sh": 3},
     "docs/packages.md": {"sh": 2, "text": 2, "toml": 1},
     "docs/sdk.md": {"python": 4},
@@ -149,6 +149,18 @@ def test_a_prompt_template(server: FakeServer) -> None:
         "Review main.py. Focus on error handling.",
         "Review main.py. Focus on correctness.",
     ]
+
+
+def test_a_change_in_a_pipe(server: FakeServer) -> None:
+    git("init", "-q")
+    put("a.txt", "one\n")
+    git("add", "a.txt")
+    put("a.txt", "two\n")
+    server.reply(*anthropic_reply("Fine"))
+    done = shell(examples("docs/first-use.md", "sh")[2])
+    assert (done.returncode, done.stdout, done.stderr) == (0, "Fine\n", "")
+    sent = server.requests[0].body["messages"][0]["content"][0]["text"]
+    assert sent.startswith("diff --git") and sent.endswith("+twoReview this change.")
 
 
 def test_built_in_extensions_in_the_settings(server: FakeServer) -> None:

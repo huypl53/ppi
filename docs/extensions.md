@@ -95,6 +95,7 @@ Now `/push` pushes to `backup`, and the agent has to ask you before it does. The
 - Keep the state of an extension inside of `extension()`, because each session and each reload calls it again.
 - Make a tool `async` if it uses the actions of `pi`, such as `exec`, or opens a dialog.
 - A handler that is not `async` stops everything else while it runs, so it must be quick.
+- An extension that is loaded after a gate can still change the input that the gate has allowed. So keep a gate in `~/.ppi/extensions/` under a name that comes last, and not in `-e`, which loads first. [More about that](reference/extensions.md#requests-and-changes).
 - A gate that looks for a text such as `rm -rf` prevents accidents. It does not stop a model that writes the command in another way.
 
 [The reference](reference/extensions.md) has the rest: the [inputs of the built-in tools](reference/extensions.md#inputs-of-the-built-in-tools), messages of your own, data in the session, other models and providers, reloads and what happens on Ctrl-C. An extension can also start [child sessions](reference/child-sessions.md).

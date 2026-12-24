@@ -17,6 +17,14 @@ The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choo
 
 A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
+## Piped input
+
+With `-p` and `--mode json`, what is piped to `ppi` comes right before the prompt, without anything in between. Without a prompt, it is the prompt. It can be 10 MB at most.
+
+- `ppi` waits for its end, and says so on stderr after two seconds. In a shell loop, or if the program that starts `ppi` leaves stdin open, add `< /dev/null`.
+- A command such as `/review` runs only from the prompt, or if there is nothing but the piped text. So do not pipe a text that you do not trust without a prompt.
+- `-r` and `--fork` read your choice from stdin instead.
+
 ## Sessions
 
 A session is a file in the format of the coding agent pi, so pi can open a copy of it. It also tells what extensions changed: see [Audit](audit.md).
@@ -33,7 +41,7 @@ If the provider is overloaded, limits the rate or drops the connection, the requ
 
 ## Long conversations
 
-A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
+A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. The request for the summary also has what a `context` handler of an extension hides from the model. If it cannot be written, the conversation goes on as it was.
 
 ## Ctrl-C
 

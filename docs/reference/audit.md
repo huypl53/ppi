@@ -34,6 +34,10 @@ The file starts with your first prompt. If you open a new session, answer a comm
 | `message_replaced` | An extension replaced a message before it was saved: the next one in the file with this role and, if it is a result, this `toolCallId`. One with the role `custom` is an entry of the type `custom_message`, which has no role. | `role` |
 | `input_rewritten`, `input_handled` | An extension changed what you wrote, or took care of it, so the agent did not see it. | |
 | `context_changed`, `request_changed`, `system_prompt_changed` | An extension changed what the model gets, but not the session. The first two come once for each request. | |
+| `user_message_sent` | An extension wrote the message of the user that is the entry with this ID. One without this came from you, the application or the parent. | `entryId` |
+| `model_changed` | An extension chose the model in the next entry, or the parent did, if `by` is `parent`. | `by` |
+| `active_tools_changed` | An extension turned tools on or off. | `tools` with all that are on now |
+| `compaction_requested` | An extension, or the parent, asked for the compaction that follows, or for the summary that failed if a `usage` entry follows. | `instructions`, or `isTextOmitted` if they may quote what another handler takes out, `by` |
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
 | `handler_failed` | A handler or command of an extension failed. For `tool_result` and `message_end`, a `CancelledError` says that it did not finish after an interrupt, so the result or message was saved without its change. | `error` with the type of the exception |
 | `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |

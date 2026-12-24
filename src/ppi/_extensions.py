@@ -570,12 +570,15 @@ class ExtensionAPI:
           interrupted, the message is saved as it was. If you change a system message,
           ppi, like pi, adds one with its own text again before the next turn.
         - `context`: before each request. Change `event["messages"]`, or return
-          `{"messages": [...]}`, to send something else. The session stays as it is.
+          `{"messages": [...]}`, to send something else. The session stays as it is, and
+          as in pi, the request for the summary of a compaction has all of it.
           System messages are not included.
         - `before_provider_request`: the body of the request, in the format of the API.
           Change `event["payload"]` or return another one.
         - `tool_call`: before a tool runs. Change `event["input"]`, or block the call by
           returning `{"block": True, "reason": "..."}`. An error in the handler blocks it.
+          The input has the changes of the extensions that were loaded before this one.
+          Those after it can still change it, so load a permission gate last.
           The input includes the defaults of the function's own arguments, if JSON can
           hold them. It lacks a `default_factory`, the defaults inside of a nested model,
           and what a tool with `parameters` does about arguments that are left out.
@@ -773,7 +776,7 @@ class ExtensionAPI:
         the new one. Raises an APIKeyError if its key is missing, and changes nothing.
         """
         name = model if isinstance(model, str) else f"{model.provider}/{model.id}"
-        self._session.set_model(name)
+        self._session._set_model(name, _audit.acting_for(self._name))
 
     def get_active_tools(self) -> list[str]:
         """The names of the tools that the model may call."""
@@ -798,7 +801,7 @@ class ExtensionAPI:
         """
         if isinstance(names, str):
             raise TypeError("set_active_tools needs a list of names, not one string")
-        self._session._set_active_tools(names)
+        self._session._set_active_tools(self._name, names)
 
     async def create_child_session(
         self,
@@ -1230,7 +1233,7 @@ class ExtensionHost:
         extension = info.extension or ""
         with _audit.acting({"extension": extension, "command": name}):
             try:
-                await _call(handler, arguments, ctx)
+                await _call(handler, arguments, owned(ctx, extension))
             except Exception as error:  # noqa: BLE001
                 self.report(extension, f"command /{name}", error, is_handler=True)
 
@@ -1255,7 +1258,7 @@ class ExtensionHost:
         ask(who)
         with _audit.acting(who):
             try:
-                result = await _call(handler, event, ctx)
+                result = await _call(handler, event, owned(ctx, api._name))
             except Exception:
                 ask(None)
                 raise
@@ -1467,7 +1470,7 @@ class ExtensionHost:
                 blocked = bool(decision and decision["block"])
                 if not blocked:
                     # Checked after each handler, so that the next one, which may be a
-                    # permission gate, sees exactly what would run.
+                    # permission gate, sees what would run without those after it.
                     wanted = tool.check(given["input"])
                     if not _audit.is_same(arguments, wanted):
                         # Without the input, because this may not be the last change.
@@ -1534,6 +1537,21 @@ def _checked[T](adapter: TypeAdapter[T], value: object) -> T:
             f"it did not return what it should: {'; '.join(problems(error)[:3])}"
         ) from None
     return _fitting(cast(T, value), "What it returns")
+
+
+def owned[C: ExtensionContext](ctx: C, extension: str) -> C:
+    """The context for one extension, so that it is known also in a thread of its own."""
+
+    def compact(
+        custom_instructions: str | None = None,
+        *,
+        on_complete: Callable[[CompactionResult], object] | None = None,
+        on_error: Callable[[PpiError], object] | None = None,
+    ) -> None:
+        with _audit.acting(_audit.acting_for(extension)):
+            ctx.compact(custom_instructions, on_complete=on_complete, on_error=on_error)
+
+    return replace(ctx, compact=compact)
 
 
 async def _call[**P, T](

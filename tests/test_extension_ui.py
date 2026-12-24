@@ -356,7 +356,7 @@ def test_command_line_sets_flags(
         (["-p", "Hi", "--level"], "argument --level: expected one argument"),
         (["-p", "Hi", "--plan=no"], "argument --plan: ignored explicit argument"),
         # Without `--level`, this one looks like the prompt.
-        (["-p", "--level", "high"], "-p and a prompt"),
+        (["-p", "--level", "high"], "-p needs a prompt"),
         (["-p", "Hi", "--pla"], "unrecognized arguments: --pla"),
     ],
 )

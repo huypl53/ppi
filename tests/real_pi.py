@@ -40,7 +40,14 @@ def find_pi() -> Path | None:
     return path if found.returncode == 0 and path.exists() else None
 
 
-def run_pi(pi: Path, home: Path, project: Path, server: FakeServer, *args: str) -> str:
+def run_pi(
+    pi: Path,
+    home: Path,
+    project: Path,
+    server: FakeServer,
+    *args: str,
+    piped: str | None = None,
+) -> str:
     """Run pi with a temporary home, and check that it only talked to the server."""
     agent = home / "pi-agent"
     agent.mkdir(exist_ok=True)
@@ -64,7 +71,8 @@ def run_pi(pi: Path, home: Path, project: Path, server: FakeServer, *args: str) 
             "HTTPS_PROXY": server.url,
             "NO_PROXY": "127.0.0.1",
         },
-        stdin=subprocess.DEVNULL,
+        stdin=subprocess.DEVNULL if piped is None else None,
+        input=piped,
         capture_output=True,
         check=False,
         encoding="utf-8",
