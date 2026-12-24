@@ -1,4 +1,4 @@
-You are working on py-pi-agent (`ppi`), a small terminal coding agent in Python. It ports the concepts of the pi coding agent and is extended through Python extensions and packages.
+You are working on `ppi`, a small terminal coding agent in Python. It ports the concepts of the pi coding agent and is extended through Python extensions and packages.
 
 ## Guidelines
 

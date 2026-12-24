@@ -8,7 +8,6 @@
 
 **Spec:** `../spec.md`, user stories 2, 3, 7, 8, 10, 11, 12, 16, 17, 21
 
-- [ ] `ppi` and `py-pi-agent` run the same command
 - [ ] Text reaches subscribers and stdout as it streams, not only at the end
 - [ ] The API key comes from the environment. A missing key gives a clear message on stderr and a non-zero exit code
 - [ ] The session closes cleanly, and closing twice is harmless

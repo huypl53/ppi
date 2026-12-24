@@ -1,4 +1,4 @@
-# py-pi-agent v1
+# ppi v1
 
 Status: ready-for-agent
 
@@ -10,7 +10,7 @@ Existing Python reimplementations do not advertise an equivalent of pi's extensi
 
 ## Solution
 
-`py-pi-agent` (short command: `ppi`) is a small coding agent for the terminal, written in Python. It keeps pi's concepts, event names and event semantics, and exposes them through a Python-style API.
+`ppi` is a small coding agent for the terminal, written in Python. It keeps pi's concepts, event names and event semantics, and exposes them through a Python-style API.
 
 - The core is small: an agent loop, four tools, two provider APIs, sessions, and a basic terminal UI.
 - The same agent is available as a stable Python SDK. The command-line interface is built on that SDK, so there is one code path.
@@ -22,7 +22,7 @@ Existing Python reimplementations do not advertise an equivalent of pi's extensi
 ### Running the agent
 
 1. As a user, I want to start an interactive conversation with `ppi`, so that I can work on the project in my current directory.
-2. As a user, I want the full command `py-pi-agent` to behave the same as `ppi`, so that I can use whichever name does not clash on my machine.
+2. As a user, I want one short command, `ppi`, so that it is quick to type.
 3. As a user, I want the response streamed as it is generated, so that I can follow along without waiting.
 4. As a user, I want to see each tool call and its outcome, so that I know what the agent did to my files.
 5. As a user, I want to interrupt a running turn without ending the program, so that I can redirect the agent.
@@ -241,14 +241,14 @@ Semantics that must hold:
 
 ### Packages
 
-- A package is a standard Python distribution. Extensions are declared as entry points in the `py_pi_agent.extensions` group. Skills and prompt templates are data files inside the distribution.
+- A package is a standard Python distribution. Extensions are declared as entry points in the `ppi.extensions` group. Skills and prompt templates are data files inside the distribution.
 - All packages resolve together into one environment managed by the agent, using `uv` (ADR-0003). The agent's own dependencies take part in the resolution, so a package cannot break the agent.
 - Every change resolves the full set of packages together, builds a new versioned environment, checks that it imports, and only then switches a pointer to it along with the configuration. Installing packages one at a time is not acceptable: it can break an earlier package without reporting an error. Running sessions keep the environment they started with.
 - The `ppi` command is a small launcher that uses only the standard library. It lives in its own top-level module, because importing the SDK package would load the SDK's dependencies. It replaces itself with the managed environment's Python, in a mode that never imports modules from the current directory. Adding the environment to the import path is not acceptable: it mixes library versions and lets project code run before trust.
 - When the launcher and the environment disagree on the agent version, the environment is resolved again.
 - The command-line interface uses one global set of packages. A project carries local extensions instead.
 - An application that uses the SDK installs packages as ordinary dependencies in its own environment, and opts in to discovering them. It never uses the managed environment.
-- `uv` is a dependency of `py-pi-agent`, so one install command is enough.
+- `uv` is a dependency of `ppi`, so one install command is enough.
 - Package changes need a restart. `/reload` covers local extensions, skills, prompt templates and instructions.
 
 ### Reload
@@ -274,7 +274,7 @@ Semantics that must hold:
 
 ### Configuration
 
-- The distribution and main command are `py-pi-agent`, with `ppi` as the short command.
+- The command, the import package and the project are all called `ppi`. Only the distribution is called `py-pi-agent`, because an unrelated project owns `ppi` on PyPI.
 - Global configuration lives in `~/.ppi/` and project configuration in `.ppi/`.
 - Skills load from the global directory, the project directory, packages, `~/.agents/skills`, and `.agents/skills` from the working directory up to the repository root. The project ones need Project Trust and the home one does not.
 - Everything supplied by a project that can run code or steer the agent through configuration, skills or prompt templates needs Project Trust. Instruction files are read as pi reads them.

@@ -7,12 +7,14 @@ requires-python = ">=3.12"
 dependencies = []
 
 [project.scripts]
-py-pi-agent = "py_pi_agent.cli:main"
-ppi = "py_pi_agent.cli:main"
+ppi = "ppi.cli:main"
 
 [build-system]
 requires = ["uv_build>=0.9.26,<0.10.0"]
 build-backend = "uv_build"
+
+[tool.uv.build-backend]
+module-name = "ppi"
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
