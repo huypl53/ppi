@@ -6,7 +6,6 @@ import py_compile
 import stat
 import subprocess
 from collections.abc import Callable
-from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import Any
 
@@ -83,10 +82,16 @@ async def test_sdk_loads_in_order(
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     make(tmp_path / "installed" / "ppi_test_package.py", leaves("package"))
+    info = tmp_path / "installed" / "ppi_test-1.0.dist-info"
+    make(info / "METADATA", "Metadata-Version: 2.1\nName: ppi-test\nVersion: 1.0\n")
+    entry = "[ppi.extensions]\none = ppi_test_package:extension\n"
+    make(info / "entry_points.txt", entry)
     monkeypatch.syspath_prepend(tmp_path / "installed")
-    package = EntryPoint("one", "ppi_test_package:extension", "ppi.extensions")
     async with await create_agent_session(
-        extensions=[one_of_each], discover=True, trust_project=True, packages=[package]
+        extensions=[one_of_each],
+        discover=True,
+        trust_project=True,
+        packages=["ppi-test"],
     ):
         assert notes() == ["given.py", "b.py", "c/__init__.py", "a.py", "package"]
 

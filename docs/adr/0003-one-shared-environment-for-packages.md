@@ -18,3 +18,11 @@ Pi installs packages with separate module roots, so two packages can use differe
 - The environment uses the Python that `ppi` was installed with at that time. It stays in use when `ppi` moves to another Python.
 - A package that is missing or does not load stops the command, because it may be a permission gate.
 - Only the extensions of the listed packages load, in the order of the list, and not those of their dependencies.
+- A package declares its skills and prompt templates as entry points as well, in the groups `ppi.skills` and `ppi.prompts`. The value names a directory inside of a Python package, such as `my_package.skills`. Every build tool supports that, it also works for a working copy, whose files are not listed in the environment, and nothing has to be imported to find the files.
+- An SDK application names distributions, `packages=["my-package"]`, and not entry points. So a package can provide other things later without a change in the applications.
+- A source has a prefix, `pypi:` or `git:`, as in pi. Without one it is a path, so a typing mistake in a path never installs a stranger's package.
+- An address with a password or token is refused. The settings file may be shared, and git has better places.
+- The versions of the last environment are preferred, and packages from git stay at their commit. Only `ppi update`, or installing the package again, gets newer ones.
+- A process holds a shared lock on the environment that it runs in, and an environment is deleted only if nobody holds one. A lock ends with its process, also after a crash. So the files of a package, such as a skill that the model reads late, stay as they were for a running session.
+- `ppi remove` saves the shorter list also if the rest cannot be built, but only if `ppi` could not start before either. Otherwise the user could not get rid of two packages that both do not fit a new version of the agent.
+- What builds and checks an environment runs without a terminal, in a session of its own. It cannot write control characters there or wait for an answer, and an interrupt ends all of it.

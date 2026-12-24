@@ -156,7 +156,7 @@ async def create_agent_session(
     flags: Flags | FlagChooser | None = None,
     discover: bool = False,
     trust_project: bool | TrustChooser = False,
-    packages: Sequence[EntryPoint] = (),
+    packages: Sequence[str] = (),
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -209,11 +209,16 @@ async def create_agent_session(
     whether the user approves. Only True is a yes. A reload calls it again.
     `load_project_trust` and `save_project_trust` remember what the user decided.
 
-    `packages` are entry points that load after all others, as the packages of `ppi` do.
+    `packages` are the names of packages in the environment of this program. Their
+    extensions load after all others, and their skills and prompt templates count last,
+    also without `discover`. `find_packages` names those that are installed. A PpiError is
+    raised if one is missing. The packages of the `ppi` command are not in there.
     """
     check_level(thinking_level)
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
+    if isinstance(packages, str):
+        raise TypeError("packages must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
     restored = None
     if session_file is None:

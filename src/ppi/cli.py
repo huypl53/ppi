@@ -36,7 +36,7 @@ from ppi import (
     save_project_trust,
     session_info,
 )
-from ppi_launcher._managed import package_extensions
+from ppi_launcher._managed import installed_packages
 
 if TYPE_CHECKING:
     from ppi.interactive import Dialogs, Terminal
@@ -73,7 +73,8 @@ def main() -> int:
     parser = argparse.ArgumentParser(
         prog="ppi",
         description="A small coding agent for the terminal.",
-        epilog="`ppi install PATH` installs a package. See `ppi install --help`.",
+        epilog="`ppi install`, `ppi list`, `ppi update` and `ppi remove` manage packages. "
+        "See `ppi install --help`.",
         # Otherwise a flag of an extension could count as the start of one of ours.
         allow_abbrev=False,
         add_help=False,
@@ -235,7 +236,7 @@ def main() -> int:
 def _may_have_flags(args: argparse.Namespace) -> bool:
     """Whether an extension may know an option that we do not."""
     # The sessions of these can be of another directory, with extensions of its own.
-    if args.extensions or args.session or args.source or package_extensions():
+    if args.extensions or args.session or args.source or installed_packages():
         return True
     folders = (Path.home(), Path.cwd())
     return any(os.path.lexists(folder / ".ppi" / "extensions") for folder in folders)
@@ -297,7 +298,7 @@ async def _help(
             flags=show,
             discover=True,
             trust_project=approve or partial(_choose_trust, None, set()),
-            packages=package_extensions(),
+            packages=installed_packages(),
         )
     except PpiError as error:
         _report(str(error))
@@ -787,7 +788,7 @@ async def _run_prompt(
         flags=choose_flags,
         discover=True,
         trust_project=approve or partial(_choose_trust, dialogs, set()),
-        packages=package_extensions(),
+        packages=installed_packages(),
     ) as session:
         is_started = True
         if unloaded:

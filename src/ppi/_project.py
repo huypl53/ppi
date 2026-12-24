@@ -13,7 +13,7 @@ from collections.abc import (
     Sequence,
 )
 from dataclasses import dataclass
-from importlib.metadata import EntryPoint
+from importlib.metadata import EntryPoint, PackageNotFoundError, distribution
 from pathlib import Path
 from typing import TYPE_CHECKING
 
@@ -30,6 +30,7 @@ from ppi._guidance import (
 from ppi._local import find_extensions
 from ppi._models import Models, load_settings, project_settings
 from ppi._types import PpiError, SettingsError
+from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder_of
 
 if TYPE_CHECKING:
     from ppi._extensions import Extension
@@ -66,14 +67,14 @@ class Resources:
         cwd: str,
         settings: Mapping[str, object] | None,
         extensions: Sequence[Source],
-        packages: Sequence[EntryPoint],
+        packages: Sequence[str],
         discover: bool,
         trust: bool | TrustChooser,
     ) -> None:
         self._cwd = cwd
         self._settings = settings
         self._given = list(extensions)
-        self._packages = list(packages)
+        self._packages = [entry for name in packages for entry in _contents(name)]
         self._discover = discover
         self._trust = trust
         self.is_trusted = trust is True
@@ -108,30 +109,51 @@ class Resources:
                     settings = project_settings(settings, path)
             found += self._local(_of_kind(resources, "extension"))
             self._load(guidance, project.path, resources)
-        found += self._packages
+        elif self._packages:
+            guidance = Guidance()
+            guidance.load_skills(self._of_packages(SKILLS, guidance.warnings))
+            guidance.load_templates(self._of_packages(PROMPTS, guidance.warnings))
+        found += [entry for entry in self._packages if entry.group == EXTENSIONS]
         models = Models(settings or {})
         # The last step, because after a failure the session goes on as it was.
         self.guidance = guidance
         return models, found
 
-    @staticmethod
-    def _load(guidance: Guidance, project: str, approved: tuple[Resource, ...]) -> None:
+    def _of_packages(self, group: str, warnings: list[str]) -> list[Path]:
+        find = find_skills if group == SKILLS else find_templates
+        found: list[Path] = []
+        for entry in self._packages:
+            if entry.group == group:
+                if folder := folder_of(entry):
+                    found += find(folder, warnings)
+                else:
+                    name = entry.dist.name if entry.dist else entry.name
+                    warnings.append(
+                        f'The package {name} has no directory "{entry.value}" any more, '
+                        "so what it holds was left out. Install the package again."
+                    )
+        return found
+
+    def _load(
+        self, guidance: Guidance, project: str, approved: tuple[Resource, ...]
+    ) -> None:
         """As in pi, what is closer to the project counts more."""
         user = _global_folder()
         warnings = guidance.warnings
         shared = Path.home() / ".agents" / "skills"
-        # Those of packages belong at the end of these lists.
         guidance.load_skills(
             [
                 *_of_kind(approved, "skill"),
                 *find_skills(user / "skills", warnings),
                 *find_skills(shared, warnings, is_shared=True),
+                *self._of_packages(SKILLS, warnings),
             ]
         )
         guidance.load_templates(
             [
                 *_of_kind(approved, "prompt"),
                 *find_templates(user / "prompts", warnings),
+                *self._of_packages(PROMPTS, warnings),
             ]
         )
         if _of_kind(approved, "instructions"):
@@ -148,6 +170,22 @@ class Resources:
             if (identity := _identity(path)) not in seen:
                 seen.add(identity)
                 yield path
+
+
+def _contents(package: str) -> list[EntryPoint]:
+    try:
+        found = contents(distribution(package))
+    except (PackageNotFoundError, ValueError) as error:
+        raise PpiError(
+            f"There is no package {package!r} in the environment of this program. Install "
+            "it there, or use one that `find_packages` names."
+        ) from error
+    if not found:
+        raise PpiError(
+            f"The package {package!r} provides nothing for ppi: it has no entry points for "
+            "extensions, skills or prompt templates."
+        )
+    return found
 
 
 def _of_kind(resources: tuple[Resource, ...], kind: str) -> list[Path]:

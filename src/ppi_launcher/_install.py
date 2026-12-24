@@ -5,124 +5,337 @@ import fcntl
 import io
 import json
 import os
+import re
+import shlex
 import shutil
 import signal
 import subprocess
 import sys
 import tempfile
-from collections.abc import Generator
-from contextlib import contextmanager
+import threading
+from collections.abc import Callable, Generator, Iterable
+from contextlib import contextmanager, nullcontext, suppress
 from importlib.metadata import PackageNotFoundError, files, version
 from pathlib import Path
 from types import FrameType
 from zipfile import ZipFile
 
 from ppi_launcher import (
+    Installed,
+    Package,
     PackageError,
+    Record,
     agent_files,
     check_directories,
+    clean,
     current_environment,
+    fits,
     is_same,
     package_entries,
-    package_path,
-    package_paths,
+    package_of,
     packages_folder,
+    packages_of,
+    parse_package,
+    read_record,
     read_settings,
+    removal,
     settings_file,
     wanted,
 )
 
+CHECK_SECONDS = 300.0
+"""How long all packages together may take to be imported. Some libraries are slow."""
 
-def install_command(arguments: list[str]) -> int:
-    parser = argparse.ArgumentParser(
-        prog="ppi install",
-        description="Install a package, or install it again to pick up new extensions "
-        "and dependencies. Its code runs with all the rights of your user account, "
-        "now and whenever ppi starts, so install only what you trust.",
-    )
-    parser.add_argument("path", help="the directory of the package")
-    given = parser.parse_args(arguments).path
-    path = Path(os.path.abspath(os.path.expanduser(given)))
-    # An empty variable in a script must not install the current directory.
-    if not given or not path.is_dir():
-        raise PackageError(
-            f"There is no directory {given!r}. Give the path of one that holds a "
-            "Python package."
+_TRUST = "Its code runs with all the rights of your user account, now and whenever ppi starts."
+_SOURCE = (
+    "the path of a directory, pypi:NAME, pypi:NAME==VERSION, or the address of a git "
+    "repository as in git:https://HOST/PATH, with @TAG or @BRANCH at the end if needed"
+)
+
+
+def manage(command: str, arguments: list[str]) -> int:
+    """`ppi install`, `ppi list`, `ppi update` and `ppi remove`."""
+    parser = argparse.ArgumentParser(prog=f"ppi {command}")
+    if command == "list":
+        parser.description = "List the installed packages."
+        parser.parse_args(arguments)
+        return _list()
+    if command == "install":
+        parser.description = (
+            "Install a package, or install it again to pick up new extensions and "
+            f"dependencies. {_TRUST} So install only what you trust."
         )
-    _say(
-        f"Installing {path}. Its code runs with all the rights of your user account, "
-        "now and whenever ppi starts."
-    )
+        parser.add_argument("source", help=_SOURCE)
+    elif command == "remove":
+        parser.description = "Remove a package."
+        parser.add_argument("source", help="the package as `ppi list` shows it")
+    else:
+        parser.description = (
+            "Get the newest versions of all packages and their dependencies, or of one "
+            "package. One that was installed with a version or a tag stays at that."
+        )
+        parser.add_argument(
+            "source", nargs="?", help="the package as `ppi list` shows it"
+        )
+    source = parser.parse_args(arguments).source
+    package = None if source is None else _given(source)
+    if command == "install" and package:
+        if package.kind == "path" and not os.path.isdir(package.source):
+            raise PackageError(
+                f"There is no directory {source!r}. Give the path of one that holds a "
+                "Python package, or write pypi:NAME or git:https://HOST/PATH."
+            )
+        _say(f"Installing {package.source}. {_TRUST}")
     try:
-        names = _install(path)
+        if command == "install" and package:
+            done = _install(package)
+        elif command == "remove" and package:
+            done = _remove(package)
+        else:
+            done = _update(package)
     except KeyboardInterrupt:
         _say("Interrupted. Nothing was changed.")
         raise
     except (PackageError, OSError) as error:
-        raise PackageError(
-            f"{error}\n{path} was not installed. Nothing was changed."
-        ) from error
-    # The install must not fail because stdout cannot show the path.
-    if isinstance(sys.stdout, io.TextIOWrapper):
-        sys.stdout.reconfigure(errors="backslashreplace")
-    print(
-        f"Installed {path} with: {', '.join(names)}. "
-        "Restart ppi where it is running to use it."
-    )
+        raise PackageError(f"{error}\nNothing was changed.") from error
+    _tell(f"{done} Restart ppi where it is running: it keeps what it started with.")
     return 0
 
 
-def renew_environment() -> Path:
-    """For when the list of packages was edited, or the agent was updated."""
+def _given(source: str) -> Package:
+    # An empty variable in a script must not mean the current directory.
+    if not source:
+        raise PackageError(f"The package is missing. Give {_SOURCE}.")
+    return parse_package(source, Path.cwd())
+
+
+def _list() -> int:
+    packages = packages_of(package_entries(read_settings()))
+    if not packages:
+        _tell("No packages are installed.")
+        return 0
+    environment = current_environment(packages)
+    record = read_record(environment) if environment else None
+    if not record:
+        _tell("\n".join(package.source for package in packages))
+        _say("They are not ready. The next start of ppi prepares them.")
+        return 0
+    for package, installed in zip(packages, record["packages"], strict=True):
+        provides = ", ".join(installed["provides"])
+        _tell(f"{package.source}\n  {_version(installed)}: {provides}")
+    return 0
+
+
+def _version(installed: Installed) -> str:
+    commit = f" ({installed['commit'][:10]})" if installed["commit"] else ""
+    return f"{installed['name']} {installed['version']}{commit}"
+
+
+def renew_environment() -> Path | None:
+    """For when the list of packages was edited, or the agent was updated.
+
+    Returns None if there are no packages any more.
+    """
     with _lock():
-        paths = package_paths(package_entries(read_settings()))
+        packages = packages_of(package_entries(read_settings()))
         # Another process may have done it while we waited.
-        if environment := current_environment(paths):
-            return environment
+        if not packages or (environment := current_environment(packages)):
+            return environment if packages else None
+        # We may have been killed after a switch, or the list is again as it was.
+        for environment in packages_folder().glob("env-*"):
+            if fits(environment, packages):
+                _point_to(environment.name)
+                return environment
+        old = _current_record()
         _say("Preparing the environment for your packages.")
         try:
-            with _new_environment(paths) as environment:
+            with _new_environment(packages) as environment:
                 _point_to(environment.name)
+                _delete_unused()
         except PackageError as error:
+            is_updated = old and old["agent"] != wanted([])[0]
+            cause = "ppi was updated since they were installed. " if is_updated else ""
+            commands = "\n".join(f"  {removal(package)}" for package in packages)
             raise PackageError(
-                f"{error}\nppi cannot start with your packages. Fix the cause, or "
-                f'remove the package from "packages" in {settings_file()}.'
+                f"{error}\n{cause}ppi cannot start with your packages. Fix the cause, get "
+                f"newer versions with `ppi update`, or remove what does not fit:\n{commands}"
             ) from error
         return environment
 
 
-def _install(path: Path) -> list[str]:
-    """Install the package, and return the names of its extensions."""
+def _install(package: Package) -> str:
+    def add(entries: list[str]) -> list[str]:
+        same = [is_same(package_of(entry), package) for entry in entries]
+        if True not in same:
+            return [*entries, _entry(package)]
+        index = same.index(True)
+        if package_of(entries[index]).source == package.source:
+            return entries
+        return [*entries[:index], _entry(package), *entries[index + 1 :]]
+
     with _lock():
-        # Before the work, and because replacing the file would work all the same.
-        if settings_file().exists() and not os.access(settings_file(), os.W_OK):
+        record = _change(add, package)
+    index = next(
+        index
+        for index, source in enumerate(record["sources"])
+        if is_same(parse_package(source, Path()), package)
+    )
+    installed = record["packages"][index]
+    provides = ", ".join(installed["provides"])
+    # That of a working copy says nothing.
+    version = "" if package.kind == "path" else f" ({_version(installed)})"
+    return f"Installed {package.source}{version} with: {provides}."
+
+
+def _update(package: Package | None) -> str:
+    def keep(entries: list[str]) -> list[str]:
+        found = _installed(entries, package)
+        if package and found[0].source != package.source and package.kind != "path":
             raise PackageError(
-                f"{settings_file()} is read-only, so the package cannot be added to it."
+                f"The package is installed as {found[0].source}. To get another version, "
+                f"use: ppi install {shlex.quote(package.source)}"
             )
-        settings = read_settings()
-        entries = _with_package(package_entries(settings), path)
-        with _new_environment(package_paths(entries)) as new:
-            # The user may have edited the file in the meantime.
-            settings = read_settings()
-            old_entries = package_entries(settings)
-            settings["packages"] = _with_package(old_entries, path)
-            is_new = settings["packages"] != old_entries
-            _switch(new, settings if is_new else None)
-        record = json.loads((new / "ppi.json").read_text(encoding="utf-8"))
-        found = record["extensions"].items()
-        return next(names for place, names in found if is_same(Path(place), path))
-
-
-def _with_package(entries: list[str], path: Path) -> list[str]:
-    # Relative, as in pi.
-    new = os.path.relpath(path, settings_file().parent)
-    same = [is_same(package_path(entry), path) for entry in entries]
-    if True not in same:
-        return [*entries, new]
-    index = same.index(True)
-    if package_path(entries[index]) == path:
         return entries
-    return [*entries[:index], new, *entries[index + 1 :]]
+
+    with _lock():
+        old = _current_record()
+        before = list(map(_version, old["packages"])) if old else []
+        record = _change(keep, package, is_update=True)
+    after = [
+        version
+        for version in map(_version, record["packages"])
+        if version not in before
+    ]
+    if not after:
+        return "No package has a newer version, but their dependencies may have."
+    return f"Updated to {', '.join(after)}."
+
+
+def _remove(package: Package) -> str:
+    def drop(entries: list[str]) -> list[str]:
+        _installed(entries, package)
+        return [entry for entry in entries if not is_same(package_of(entry), package)]
+
+    done = f"Removed {package.source}."
+    with _lock():
+        entries = package_entries(read_settings())
+        problem = None
+        if packages_of(drop(entries)):
+            try:
+                _change(drop)
+                return done
+            except (PackageError, OSError) as error:
+                if _can_start(packages_of(entries)):
+                    raise
+                # Nothing works anyway. If two packages do not fit any more, only this way
+                # the user can remove one after the other.
+                problem = error
+        _check_writable()
+        with _on_signals(signal.SIG_IGN):
+            settings = read_settings()
+            settings["packages"] = drop(package_entries(settings))
+            with _draft(settings) as draft:
+                draft.replace(settings_file().resolve())
+            if problem:
+                _say(f"{problem}\nThe other packages do not work yet, see above.")
+            else:
+                (packages_folder() / "current").unlink(missing_ok=True)
+                _delete_unused()
+    return done
+
+
+def _can_start(packages: list[Package]) -> bool:
+    try:
+        check_directories(packages)
+    except PackageError:
+        return False
+    return current_environment(packages) is not None
+
+
+def _installed(entries: list[str], package: Package | None) -> list[Package]:
+    """The packages, or those that are the same as this one. Raises if there are none."""
+    packages = packages_of(entries)
+    if not packages:
+        raise PackageError("No packages are installed.")
+    found = [one for one in packages if not package or is_same(package, one)]
+    if package and not found:
+        listed = "\n".join(f"  {other.source}" for other in packages)
+        raise PackageError(f"{package.source} is not installed. These are:\n{listed}")
+    return found
+
+
+def _entry(package: Package) -> str:
+    """As it is written in the settings."""
+    if package.kind != "path":
+        return package.source
+    # Relative, as in pi.
+    path = os.path.relpath(package.source, settings_file().parent)
+    return f"./{path}" if ":" in path.partition("/")[0] else path
+
+
+def _change(
+    edit: Callable[[list[str]], list[str]],
+    renewed: Package | None = None,
+    *,
+    is_update: bool = False,
+) -> Record:
+    """Switch to an environment for the edited list, and save that. The lock is held.
+
+    `renewed` gets its newest version, and with `is_update` all do if it is None. The
+    others stay as they are, if that is possible.
+    """
+    # Before the work, and because replacing the file would work all the same.
+    _check_writable()
+    packages = packages_of(edit(package_entries(read_settings())))
+    with _new_environment(packages, renewed, is_update=is_update) as new:
+        # The user may have edited the file in the meantime.
+        settings = read_settings()
+        old_entries = package_entries(settings)
+        settings["packages"] = edit(old_entries)
+        _switch(new, settings if settings["packages"] != old_entries else None)
+        _delete_unused()
+        record = read_record(new)
+    assert record
+    return record
+
+
+def _check_writable() -> None:
+    if settings_file().exists() and not os.access(settings_file(), os.W_OK):
+        raise PackageError(
+            f"{settings_file()} is read-only, so its list of packages cannot be changed."
+        )
+
+
+def _current_record() -> Record | None:
+    return read_record(packages_folder() / "current")
+
+
+def _delete_unused() -> None:
+    """Delete environments that are not finished or in which no ppi runs any more."""
+    with suppress(OSError):
+        link = packages_folder() / "current"
+        current = os.readlink(link) if link.is_symlink() else None
+        for environment in packages_folder().glob("env-*"):
+            if environment.name == current:
+                continue
+            with suppress(OSError), _unused(environment):
+                shutil.rmtree(environment, ignore_errors=True)
+
+
+@contextmanager
+def _unused(environment: Path) -> Generator[None]:
+    """Raises a BlockingIOError if a running ppi has locked the environment."""
+    path = environment / "ppi.json"
+    try:
+        file = open(path, "rb")
+    except FileNotFoundError:
+        yield
+        return
+    with file:
+        fcntl.flock(file, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        # First, so that nobody takes half of an environment for a whole one.
+        path.unlink()
+        yield
 
 
 @contextmanager
@@ -140,61 +353,164 @@ def _lock() -> Generator[None]:
 
 
 @contextmanager
-def _new_environment(paths: list[Path]) -> Generator[Path]:
+def _new_environment(
+    packages: list[Package], renewed: Package | None = None, *, is_update: bool = False
+) -> Generator[Path]:
     """Build and check an environment. It is deleted again if anything fails.
 
     It holds this same agent, so that packages cannot replace it, and all packages are
     resolved together, so that they cannot break each other. The caller switches to it,
     which no signal interrupts.
     """
-    check_directories(paths)
-    for path in paths:
-        if "#" in str(path):
+    check_directories(packages)
+    for package in packages:
+        if package.kind == "path" and "#" in package.source:
             raise PackageError(
-                f'uv cannot install from a path with a "#": {path}. Rename the directory.'
+                f'uv cannot install from a path with a "#": {package.source}. Rename the '
+                "directory."
             )
-    # shortcut: environments that were in use before stay on disk, because a running
-    # agent may need them, and so does one that SIGKILL left unfinished. Delete the
-    # unused ones when packages are managed (ticket 17).
+    # What SIGKILL has left behind can be the reason why the disk is full.
+    _delete_unused()
     environment = Path(tempfile.mkdtemp(prefix="env-", dir=packages_folder()))
     python = str(environment / "bin" / "python")
-    # Under nohup a signal is ignored, and has to stay so.
-    handlers = {
-        number: handler
-        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
-        if (handler := signal.getsignal(number)) != signal.SIG_IGN
-    }
     try:
-        for number in handlers:
-            signal.signal(number, _interrupt)
-        _uv("venv", "--quiet", "--python", sys.executable, str(environment))
-        with tempfile.TemporaryDirectory() as folder:
-            agent = _agent_wheel(Path(folder))
-            _uv(
-                *("pip", "install", "--python", python),
-                # A package under development may name another place to get it from.
-                *("--no-sources-package", "ppi-agent"),
-                f"ppi-agent @ {agent.as_uri()}",
-                # As addresses, because uv gives some characters of a path a meaning.
-                *(f"--editable={path.as_uri()}" for path in paths),
+        with _on_signals(_interrupt), tempfile.TemporaryDirectory() as folder:
+            _uv("venv", "--quiet", "--python", sys.executable, str(environment))
+            resolved = environment / "requirements.txt"
+            options = ["--python", python]
+            # A package under development may name another place to get it from.
+            options += ["--no-sources-package", "ppi-agent"]
+            _resolve(packages, renewed, is_update, Path(folder), resolved, options)
+            _uv("pip", "sync", *options, str(resolved))
+            # A package could bring a file of this name.
+            (environment / "ppi.json").unlink(missing_ok=True)
+            _run(
+                [
+                    *(python, "-I", "-m", "ppi_launcher._managed"),
+                    json.dumps(wanted(packages)),
+                ],
+                CHECK_SECONDS,
             )
-        _run(
-            [python, "-I", "-m", "ppi_launcher._managed", json.dumps(wanted(paths))],
-            "The new environment does not work, see above.",
-        )
-        # The code of a package can end the check early.
-        if not (environment / "ppi.json").exists():
-            raise PackageError("A package ended the process when it was imported.")
+            # The code of a package can end the check early.
+            if not read_record(environment):
+                raise PackageError("A package ended the process when it was imported.")
         # The rest takes no time, so it is too late to stop.
-        for number in handlers:
-            signal.signal(number, signal.SIG_IGN)
-        yield environment
+        with _on_signals(signal.SIG_IGN):
+            yield environment
     except BaseException:
         shutil.rmtree(environment, ignore_errors=True)
         raise
-    finally:
-        for number, handler in handlers.items():
+
+
+def _resolve(
+    packages: list[Package],
+    renewed: Package | None,
+    is_update: bool,
+    folder: Path,
+    resolved: Path,
+    options: list[str],
+) -> None:
+    """Write the exact versions of everything to the file `resolved`."""
+    old = packages_folder() / "current" / "requirements.txt"
+    record = _current_record()
+    pins: dict[str, str] = {}
+    if record and not (is_update and not renewed):
+        # uv prefers the versions that it finds in the file.
+        with suppress(OSError):
+            shutil.copyfile(old, resolved)
+        for source, installed in zip(
+            record["sources"], record["packages"], strict=True
+        ):
+            is_renewed = renewed and is_same(parse_package(source, Path()), renewed)
+            if installed["commit"] and not is_renewed:
+                pins[source] = installed["commit"]
+    if is_update and not renewed:
+        options = [*options, "--upgrade"]
+    elif renewed and renewed.kind == "pypi":
+        options = [*options, "--upgrade-package", renewed.identity]
+    agent = f"ppi-agent @ {_agent_wheel(folder).as_uri()}"
+    wishes = folder / "packages.in"
+
+    def compile_(packages: list[Package]) -> None:
+        lines = [agent, *(_requirement(one, pins.get(one.source)) for one in packages)]
+        wishes.write_text("\n".join(lines), encoding="utf-8")
+        output = ["--no-header", "--no-annotate", "--output-file", str(resolved)]
+        _uv("pip", "compile", *options, *output, str(wishes))
+
+    _say("Resolving the versions of all packages together.")
+    try:
+        compile_(packages)
+    except PackageError as error:
+        if _CONFLICT not in str(error):
+            raise
+        raise _explained(error, packages, compile_) from None
+
+
+def _requirement(package: Package, commit: str | None) -> str:
+    if package.kind == "path":
+        return f"--editable {Path(package.source).as_uri()}"
+    text = package.source.partition(":")[2]
+    if package.kind == "pypi":
+        return text
+    if commit:
+        # Not the @ of git@HOST.
+        scheme, host, path = re.split("(?<=://)([^/]*)", text, maxsplit=1)
+        text = f"{scheme}{host}{path.partition('@')[0]}@{commit}"
+    return f"git+{text}"
+
+
+_CONFLICT = "No solution found"
+
+
+def _explained(
+    error: PackageError,
+    packages: list[Package],
+    resolve: Callable[[list[Package]], None],
+) -> PackageError:
+    """Name only the packages that cannot be together, and what they need."""
+    left = packages
+    for package in packages:
+        others = [one for one in left if one != package]
+        try:
+            resolve(others)
+        except PackageError as smaller:
+            if _CONFLICT in str(smaller):
+                left, error = others, smaller
+    text = str(error)
+    names = [package.source for package in left]
+    if "ppi-agent==" in text:
+        names.append(f"ppi itself (ppi-agent {version('ppi-agent')})")
+    if len(names) < 2:
+        return PackageError(f"{''.join(names)} cannot be installed.\n{text}")
+    needs = [
+        (who, what.rstrip(","))
+        for who, what in re.findall(r"([\w.-]+)(?:[<>=!~]\S*)? depends? on (\S+)", text)
+    ]
+    # Sometimes uv lists what they need, and then its own words are clearer.
+    if needs and not {"one", "both", "all"} & {what for _, what in needs}:
+        lines = [f"  {who} needs {what}" for who, what in dict.fromkeys(needs)]
+        text = "\n".join(lines[:10])
+    listed = "\n".join(f"  {name}" for name in names)
+    return PackageError(f"These cannot be installed together:\n{listed}\n{text}")
+
+
+@contextmanager
+def _on_signals(
+    handler: Callable[[int, FrameType | None], None] | int,
+) -> Generator[None]:
+    # Under nohup a signal is ignored, and has to stay so.
+    before = {
+        number: old
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if (old := signal.getsignal(number)) != signal.SIG_IGN
+    }
+    try:
+        for number in before:
             signal.signal(number, handler)
+        yield
+    finally:
+        for number, old in before.items():
+            signal.signal(number, old)
 
 
 def _interrupt(number: int, _: FrameType | None) -> None:
@@ -230,26 +546,63 @@ def _uv(*arguments: str) -> None:
         found = []
     if not found:
         raise PackageError("uv is missing. Install ppi-agent again with uv or pip.")
-    _run([str(found[0].locate()), *arguments], "uv failed, see above.")
+    _run([str(found[0].locate()), "--color", "never", *arguments])
 
 
-def _run(command: list[str], failure: str) -> None:
+def _run(command: list[str], seconds: float | None = None) -> None:
+    """Show what the command reports, and raise with its error."""
     # Neither the current directory nor a project that these name may choose where
     # packages come from, with a uv.toml or pyproject.toml.
     projects = ("UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY")
     environment = {
         name: value for name, value in os.environ.items() if name not in projects
     }
-    result = subprocess.run(
+    process = subprocess.Popen(
         command,
         cwd=packages_folder(),
         env=environment,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
-        check=False,
+        stderr=subprocess.PIPE,
+        encoding="utf-8",
+        errors="replace",
+        # What builds a package must not reach the terminal or ask there, and we can only
+        # stop all of it as a group.
+        start_new_session=True,
     )
-    if result.returncode:
-        raise PackageError(failure)
+    assert process.stderr
+    problem: list[str] = []
+    reader = threading.Thread(
+        target=_relay, args=(process.stderr, problem), daemon=True
+    )
+    reader.start()
+    try:
+        status = process.wait(seconds)
+    except subprocess.TimeoutExpired as error:
+        raise PackageError(
+            f"This took longer than {seconds:g} seconds, see above. Does the package wait "
+            "for something when it is imported?"
+        ) from error
+    finally:
+        # What it started can also hold the pipe open.
+        with suppress(ProcessLookupError, PermissionError):
+            os.killpg(process.pid, signal.SIGKILL)
+        process.wait()
+        reader.join(2)
+    if status:
+        text = "".join(problem).strip().removeprefix("error: ")
+        raise PackageError(text or f"{Path(command[0]).name} failed, see above.")
+
+
+def _relay(lines: Iterable[str], problem: list[str]) -> None:
+    """Show the lines, but keep the last error of uv for the message."""
+    for line in lines:
+        if problem or line.startswith("error: "):
+            problem.append(line)
+        else:
+            # Even without a reader, we have to empty the pipe.
+            with suppress(OSError):
+                _say(line.rstrip("\n"))
 
 
 def _switch(environment: Path, settings: dict[str, object] | None) -> None:
@@ -257,29 +610,33 @@ def _switch(environment: Path, settings: dict[str, object] | None) -> None:
 
     If we are killed in between, the two do not fit, and the next start repairs that.
     """
-    # Through a link, because the file may be kept somewhere else.
-    path = settings_file().resolve()
     link = packages_folder() / "current"
     before = os.readlink(link) if link.is_symlink() else None
-    draft = _draft(path, settings) if settings else None
-    _point_to(environment.name)
-    if draft:
-        try:
-            draft.replace(path)
-        except OSError:
-            draft.unlink(missing_ok=True)
-            if before:
-                _point_to(before)
-            else:
-                link.unlink()
-            raise
+    with _draft(settings) if settings else nullcontext() as draft:
+        _point_to(environment.name)
+        if draft:
+            try:
+                draft.replace(settings_file().resolve())
+            except OSError:
+                if before:
+                    _point_to(before)
+                else:
+                    link.unlink()
+                raise
 
 
-def _draft(path: Path, settings: dict[str, object]) -> Path:
-    """The new content of the file, in a file next to it."""
+@contextmanager
+def _draft(settings: dict[str, object]) -> Generator[Path]:
+    """The new content of the file, in a file next to it that can replace it."""
     text = json.dumps(settings, indent=2, ensure_ascii=False) + "\n"
-    descriptor, name = tempfile.mkstemp(prefix=".settings-", dir=path.parent)
+    # Through a link, because the file may be kept somewhere else.
+    path = settings_file().resolve()
+    # The lock is held, so nobody else uses this name. One that a crash left is replaced.
+    draft = path.with_name(".settings.json.ppi-new")
+    draft.unlink(missing_ok=True)
     try:
+        # It can hold API keys. If there is no file yet, only the owner can read it.
+        descriptor = os.open(draft, os.O_WRONLY | os.O_CREAT | os.O_EXCL, 0o600)
         with open(descriptor, "wb") as file:
             if path.exists():
                 os.fchmod(descriptor, path.stat().st_mode & 0o7777)
@@ -287,10 +644,9 @@ def _draft(path: Path, settings: dict[str, object]) -> Path:
             file.write(text.encode("utf-8", "backslashreplace"))
             file.flush()
             os.fsync(descriptor)
-    except BaseException:
-        os.unlink(name)
-        raise
-    return Path(name)
+        yield draft
+    finally:
+        draft.unlink(missing_ok=True)
 
 
 def _point_to(name: str) -> None:
@@ -303,4 +659,11 @@ def _point_to(name: str) -> None:
 
 
 def _say(text: str) -> None:
-    print(text, file=sys.stderr, flush=True)
+    print(clean(text), file=sys.stderr, flush=True)
+
+
+def _tell(text: str) -> None:
+    # A change must not fail because stdout cannot show a path.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
+    print(clean(text))

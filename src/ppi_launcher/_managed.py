@@ -1,85 +1,152 @@
-"""Finds the extensions of the packages, inside of the environment that has them."""
+"""Checks a new environment from the inside, and tells later which packages it has."""
 
 import importlib
 import json
 import os
-import signal
 import sys
 import traceback
-from importlib.metadata import Distribution, EntryPoint, distribution, distributions
+from importlib.metadata import Distribution, distributions
 from pathlib import Path
+from typing import TypedDict
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
-from ppi_launcher import is_same
+from ppi_launcher import (
+    Installed,
+    Package,
+    PackageError,
+    Record,
+    is_same,
+    normal_name,
+    parse_package,
+    read_record,
+)
+from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder_of
 
-_RECORD = Path(sys.prefix, "ppi.json")
+_WHAT = {SKILLS: "skills", PROMPTS: "prompt templates"}
 
 
-def package_extensions() -> list[EntryPoint]:
-    """The extensions of the installed packages, in the order of the settings.
+def installed_packages() -> list[str]:
+    """The names of the user's packages, in the order of the settings.
 
     There are none outside of the managed environment, which may be that of a project.
-    Those of a dependency do not count, because the user did not choose it.
+    Their dependencies do not count, because the user did not choose them.
     """
+    record = read_record(Path(sys.prefix))
+    return [package["name"] for package in record["packages"]] if record else []
+
+
+class _Origin(TypedDict, total=False):
+    """The part that we need of the direct_url.json of a distribution."""
+
+    url: str
+    subdirectory: str
+    vcs_info: dict[str, str]
+
+
+def _origin(package: Distribution) -> _Origin:
+    text = package.read_text("direct_url.json")
+    return json.loads(text) if text else {}
+
+
+def _is_from(package: Distribution, wanted: Package) -> bool:
+    if wanted.kind == "pypi":
+        return normal_name(package.name) == wanted.identity
+    origin = _origin(package)
+    url = origin.get("url", "")
+    if wanted.kind == "path":
+        path = url2pathname(urlsplit(url).path)
+        return url.startswith("file:") and is_same(Package("path", path, path), wanted)
+    # A dependency can come from another directory of the same repository.
+    if "vcs_info" not in origin or "subdirectory" in origin:
+        return False
     try:
-        record = json.loads(_RECORD.read_text(encoding="utf-8"))
-    except FileNotFoundError:
-        return []
-    return [
-        extension
-        for name in record["packages"]
-        for extension in _extensions(distribution(name))
-    ]
+        return is_same(parse_package(f"git:{url}", Path()), wanted)
+    except PackageError:
+        # A dependency can have an address that we do not accept.
+        return False
 
 
-def _extensions(package: Distribution) -> list[EntryPoint]:
-    return list(package.entry_points.select(group="ppi.extensions"))
-
-
-def _check(record: dict[str, object], paths: list[str]) -> str | None:
+def _check(agent: list[list[str | None]], sources: list[str]) -> str | None:
     """Write the record if the agent and all extensions can be imported.
 
     Otherwise return what is wrong. The extensions are not started.
     """
     import ppi.cli  # noqa: F401
 
-    found: list[tuple[Path, Distribution]] = []
-    for package in distributions():
-        if text := package.read_text("direct_url.json"):
-            url = urlsplit(json.loads(text)["url"])
-            found.append((Path(url2pathname(url.path)), package))
-    packages, extensions = [], {}
-    for path in paths:
-        package = next(item for place, item in found if is_same(place, Path(path)))
-        packages.append(package.name)
-        extensions[path] = [extension.name for extension in _extensions(package)]
-        if not extensions[path]:
+    distributed = list(distributions())
+    packages: list[Installed] = []
+    for source in sources:
+        # A package that hangs is the last one that the user sees.
+        print(f"Checking {source}", file=sys.stderr, flush=True)
+        wanted = parse_package(source, Path())
+        package = next((one for one in distributed if _is_from(one, wanted)), None)
+        if not package:
+            return f"{source} was not installed, although uv reported no error."
+        if problem := _problem(package, wanted):
+            return problem
+        names = [one["name"] for one in packages]
+        if package.name in names:
+            other = sources[names.index(package.name)]
             return (
-                f"{path} has no extension. Declare one in its pyproject.toml, such as:\n"
-                '[project.entry-points."ppi.extensions"]\n'
-                'my-extension = "my_module:extension"'
+                f"{other} and {source} are both the package {package.name}. Remove one "
+                "of them before you install the other one."
             )
-        for extension in _extensions(package):
-            what = f'The extension "{extension.name}" of {path}'
-            try:
-                function = extension.load()
-            except (Exception, SystemExit) as error:  # noqa: BLE001, it can be anything
-                return (
-                    f"{what} cannot be imported: {type(error).__name__}: {error}"
-                    f"{_place(error, path)}"
-                )
-            if not callable(function):
-                return (
-                    f"{what} is not a function. In its pyproject.toml, name the "
-                    'function that takes the ExtensionAPI, as in "my_module:extension".'
-                )
-    record = {**record, "packages": packages, "extensions": extensions}
-    _RECORD.write_text(json.dumps(record), encoding="utf-8")
+        provides = [
+            _WHAT.get(entry.group, entry.name)
+            for entry in sorted(contents(package), key=lambda entry: entry.group)
+        ]
+        packages.append(
+            {
+                "name": package.name,
+                "version": package.version,
+                "commit": _origin(package).get("vcs_info", {}).get("commit_id"),
+                "provides": list(dict.fromkeys(provides)),
+            }
+        )
+    record: Record = {"agent": agent, "sources": sources, "packages": packages}
+    Path(sys.prefix, "ppi.json").write_text(json.dumps(record), encoding="utf-8")
     return None
 
 
-def _place(error: BaseException, path: str) -> str:
+def _problem(package: Distribution, wanted: Package) -> str | None:
+    is_path = wanted.kind == "path"
+    file = f"{wanted.source}/pyproject.toml" if is_path else "its pyproject.toml"
+    found = contents(package)
+    if not found:
+        return (
+            f"{wanted.source} provides nothing for ppi: no extension, no skill and no "
+            f"prompt template. A package declares them in {file}, such as:\n"
+            f'[project.entry-points."{EXTENSIONS}"]\n'
+            'my-extension = "my_module:extension"'
+        )
+    for entry in found:
+        if entry.group != EXTENSIONS:
+            folder = folder_of(entry)
+            if not folder or not next(folder.rglob("*.md"), None):
+                return (
+                    f"The {_WHAT[entry.group]} of {wanted.source} are missing: there is "
+                    f'no directory "{entry.value}" with Markdown files. Check the entry '
+                    f"point in {file}, and that the build includes the files."
+                )
+            continue
+        what = f'The extension "{entry.name}" of {wanted.source}'
+        try:
+            function = entry.load()
+        except (Exception, SystemExit) as error:  # noqa: BLE001, it can be anything
+            return (
+                f"{what} cannot be imported: {type(error).__name__}: {error}"
+                f"{_place(error, file)}"
+            )
+        if not callable(function):
+            return (
+                f"{what} is not a function. In {file}, name the function that takes the "
+                'ExtensionAPI, as in "my_module:extension".'
+            )
+    return None
+
+
+def _place(error: BaseException, file: str) -> str:
     """Where to look for the cause."""
     ours = (__file__, os.path.dirname(importlib.__file__), "<frozen importlib")
     for frame in reversed(traceback.extract_tb(error.__traceback__)):
@@ -87,12 +154,10 @@ def _place(error: BaseException, path: str) -> str:
             return f" ({frame.filename}, line {frame.lineno})"
     if isinstance(error, ImportError | AttributeError):
         # None of the package's code ran, so what the entry point names does not exist.
-        return f". Check the entry point in {path}/pyproject.toml."
+        return f". Check the entry point in {file}."
     return ""
 
 
 if __name__ == "__main__":
-    # Ctrl-C also reaches us, and ppi says what there is to say.
-    signal.signal(signal.SIGINT, signal.SIG_DFL)
-    wanted = json.loads(sys.argv[1])
-    sys.exit(_check(wanted, wanted["paths"]))
+    problem = _check(*json.loads(sys.argv[1]))
+    sys.exit(problem and f"error: {problem}")

@@ -21,10 +21,16 @@ def write_wheel(folder: Path, name: str, tag: str, files: Mapping[str, bytes]) -
 
 
 def simple_wheel(
-    folder: Path, name: str, version: str, code: str, entry_points: str = ""
+    folder: Path,
+    name: str,
+    version: str,
+    code: str,
+    entry_points: str = "",
+    needs: str = "",
 ) -> Path:
     info = f"{name}-{version}.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    metadata += f"Requires-Dist: {needs}\n" if needs else ""
     wheel = "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     files = {
         f"{name}.py": code,
@@ -57,7 +63,7 @@ def dependency_wheels(folder: Path) -> None:
         write_wheel(folder, name, tag[1], files)
 
 
-def agent_wheel(folder: Path, version: str) -> Path:
+def agent_wheel(folder: Path, version: str, needs: str = "") -> Path:
     """What a user of `ppi` installs, unlike the checkout that the tests run in."""
     dist = distribution("ppi-agent")
     old = _info(dist)
@@ -70,7 +76,8 @@ def agent_wheel(folder: Path, version: str) -> Path:
     for name in ("METADATA", "WHEEL", "entry_points.txt"):
         text = dist.read_text(name)
         assert text, f"{old} has no {name}"
-        text = re.sub(r"(?m)^Version: .+$", f"Version: {version}", text)
+        about = f"Version: {version}" + (f"\nRequires-Dist: {needs}" if needs else "")
+        text = re.sub(r"(?m)^Version: .+$", about, text)
         files[f"{new}/{name}"] = text.encode()
     return write_wheel(folder, f"ppi_agent-{version}", "py3-none-any", files)
 
