@@ -2,6 +2,7 @@
 
 import argparse
 import fcntl
+import io
 import json
 import os
 import shutil
@@ -11,8 +12,9 @@ import sys
 import tempfile
 from collections.abc import Generator
 from contextlib import contextmanager
-from importlib.metadata import files, version
+from importlib.metadata import PackageNotFoundError, files, version
 from pathlib import Path
+from types import FrameType
 from zipfile import ZipFile
 
 from ppi_launcher import (
@@ -20,8 +22,10 @@ from ppi_launcher import (
     agent_files,
     check_directories,
     current_environment,
+    is_same,
     package_entries,
     package_path,
+    package_paths,
     packages_folder,
     read_settings,
     settings_file,
@@ -58,6 +62,9 @@ def install_command(arguments: list[str]) -> int:
         raise PackageError(
             f"{error}\n{path} was not installed. Nothing was changed."
         ) from error
+    # The install must not fail because stdout cannot show the path.
+    if isinstance(sys.stdout, io.TextIOWrapper):
+        sys.stdout.reconfigure(errors="backslashreplace")
     print(
         f"Installed {path} with: {', '.join(names)}. "
         "Restart ppi where it is running to use it."
@@ -68,7 +75,7 @@ def install_command(arguments: list[str]) -> int:
 def renew_environment() -> Path:
     """For when the list of packages was edited, or the agent was updated."""
     with _lock():
-        paths = [package_path(entry) for entry in package_entries(read_settings())]
+        paths = package_paths(package_entries(read_settings()))
         # Another process may have done it while we waited.
         if environment := current_environment(paths):
             return environment
@@ -94,7 +101,7 @@ def _install(path: Path) -> list[str]:
             )
         settings = read_settings()
         entries = _with_package(package_entries(settings), path)
-        with _new_environment([package_path(entry) for entry in entries]) as new:
+        with _new_environment(package_paths(entries)) as new:
             # The user may have edited the file in the meantime.
             settings = read_settings()
             old_entries = package_entries(settings)
@@ -102,14 +109,14 @@ def _install(path: Path) -> list[str]:
             is_new = settings["packages"] != old_entries
             _switch(new, settings if is_new else None)
         record = json.loads((new / "ppi.json").read_text(encoding="utf-8"))
-        return record["extensions"][str(path)]
+        found = record["extensions"].items()
+        return next(names for place, names in found if is_same(Path(place), path))
 
 
 def _with_package(entries: list[str], path: Path) -> list[str]:
     # Relative, as in pi.
     new = os.path.relpath(path, settings_file().parent)
-    real = os.path.realpath(path)
-    same = [os.path.realpath(package_path(entry)) == real for entry in entries]
+    same = [is_same(package_path(entry), path) for entry in entries]
     if True not in same:
         return [*entries, new]
     index = same.index(True)
@@ -137,7 +144,8 @@ def _new_environment(paths: list[Path]) -> Generator[Path]:
     """Build and check an environment. It is deleted again if anything fails.
 
     It holds this same agent, so that packages cannot replace it, and all packages are
-    resolved together, so that they cannot break each other.
+    resolved together, so that they cannot break each other. The caller switches to it,
+    which no signal interrupts.
     """
     check_directories(paths)
     for path in paths:
@@ -146,10 +154,19 @@ def _new_environment(paths: list[Path]) -> Generator[Path]:
                 f'uv cannot install from a path with a "#": {path}. Rename the directory.'
             )
     # shortcut: environments that were in use before stay on disk, because a running
-    # agent may need them. Delete the unused ones when packages are managed (ticket 17).
+    # agent may need them, and so does one that SIGKILL left unfinished. Delete the
+    # unused ones when packages are managed (ticket 17).
     environment = Path(tempfile.mkdtemp(prefix="env-", dir=packages_folder()))
     python = str(environment / "bin" / "python")
+    # Under nohup a signal is ignored, and has to stay so.
+    handlers = {
+        number: handler
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if (handler := signal.getsignal(number)) != signal.SIG_IGN
+    }
     try:
+        for number in handlers:
+            signal.signal(number, _interrupt)
         _uv("venv", "--quiet", "--python", sys.executable, str(environment))
         with tempfile.TemporaryDirectory() as folder:
             agent = _agent_wheel(Path(folder))
@@ -168,10 +185,20 @@ def _new_environment(paths: list[Path]) -> Generator[Path]:
         # The code of a package can end the check early.
         if not (environment / "ppi.json").exists():
             raise PackageError("A package ended the process when it was imported.")
+        # The rest takes no time, so it is too late to stop.
+        for number in handlers:
+            signal.signal(number, signal.SIG_IGN)
         yield environment
     except BaseException:
         shutil.rmtree(environment, ignore_errors=True)
         raise
+    finally:
+        for number, handler in handlers.items():
+            signal.signal(number, handler)
+
+
+def _interrupt(number: int, _: FrameType | None) -> None:
+    raise KeyboardInterrupt(number)
 
 
 def _agent_wheel(folder: Path) -> Path:
@@ -197,18 +224,26 @@ def _agent_wheel(folder: Path) -> Path:
 
 def _uv(*arguments: str) -> None:
     # The one that ppi depends on. The PATH may have none, or an older one.
-    found = [file for file in files("uv") or () if file.name == "uv"]
+    try:
+        found = [file for file in files("uv") or () if file.name == "uv"]
+    except PackageNotFoundError:
+        found = []
     if not found:
         raise PackageError("uv is missing. Install ppi-agent again with uv or pip.")
     _run([str(found[0].locate()), *arguments], "uv failed, see above.")
 
 
 def _run(command: list[str], failure: str) -> None:
-    # Not in the current directory, whose uv.toml or pyproject.toml would change where
-    # packages come from.
+    # Neither the current directory nor a project that these name may choose where
+    # packages come from, with a uv.toml or pyproject.toml.
+    projects = ("UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY")
+    environment = {
+        name: value for name, value in os.environ.items() if name not in projects
+    }
     result = subprocess.run(
         command,
         cwd=packages_folder(),
+        env=environment,
         stdin=subprocess.DEVNULL,
         stdout=subprocess.DEVNULL,
         check=False,
@@ -226,23 +261,18 @@ def _switch(environment: Path, settings: dict[str, object] | None) -> None:
     path = settings_file().resolve()
     link = packages_folder() / "current"
     before = os.readlink(link) if link.is_symlink() else None
-    # It takes no time, so it is too late to stop.
-    handler = signal.signal(signal.SIGINT, signal.SIG_IGN)
-    try:
-        draft = _draft(path, settings) if settings else None
-        _point_to(environment.name)
-        if draft:
-            try:
-                draft.replace(path)
-            except OSError:
-                draft.unlink(missing_ok=True)
-                if before:
-                    _point_to(before)
-                else:
-                    link.unlink()
-                raise
-    finally:
-        signal.signal(signal.SIGINT, handler)
+    draft = _draft(path, settings) if settings else None
+    _point_to(environment.name)
+    if draft:
+        try:
+            draft.replace(path)
+        except OSError:
+            draft.unlink(missing_ok=True)
+            if before:
+                _point_to(before)
+            else:
+                link.unlink()
+            raise
 
 
 def _draft(path: Path, settings: dict[str, object]) -> Path:

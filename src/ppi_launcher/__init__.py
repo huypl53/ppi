@@ -22,7 +22,10 @@ def main() -> int:
             from ppi_launcher._install import install_command
 
             return install_command(sys.argv[2:])
-        if paths := _configured_packages():
+        # Packages add nothing to these, and must not break them. As the only argument
+        # they cannot be a prompt or the value of an option.
+        is_help = sys.argv[1:] in (["--help"], ["-h"], ["--version"])
+        if not is_help and (paths := _configured_packages()):
             environment = current_environment(paths)
             if not environment:
                 from ppi_launcher._install import renew_environment
@@ -31,10 +34,12 @@ def main() -> int:
             python = str(environment / "bin" / "python")
             # Isolated, or it would import modules from the current directory.
             os.execv(python, [python, "-I", "-m", "ppi.cli", *sys.argv[1:]])
-    except KeyboardInterrupt:
+    except KeyboardInterrupt as error:
+        # The install raises it for other signals too, and says which one it was.
+        number = error.args[0] if error.args else signal.SIGINT
         # A shell script that runs us stops only if the signal ended us.
-        signal.signal(signal.SIGINT, signal.SIG_DFL)
-        signal.raise_signal(signal.SIGINT)
+        signal.signal(number, signal.SIG_DFL)
+        signal.raise_signal(number)
         return 1
     except (PackageError, OSError) as error:
         print(error, file=sys.stderr)
@@ -83,13 +88,30 @@ def package_path(entry: str) -> Path:
     return Path(os.path.normpath(path))
 
 
+def package_paths(entries: list[str]) -> list[Path]:
+    """The directories of the packages, each once, however often it is listed."""
+    paths: list[Path] = []
+    for path in map(package_path, entries):
+        if not any(is_same(path, other) for other in paths):
+            paths.append(path)
+    return paths
+
+
+def is_same(path: Path, other: Path) -> bool:
+    """Also through a link, or in another case on a disk that ignores it."""
+    try:
+        return path.samefile(other)
+    except OSError:
+        return False
+
+
 def _configured_packages() -> list[Path]:
     try:
         settings = read_settings()
     except PackageError:
         # The agent says so itself when it needs them, and `--help` works without.
         return []
-    paths = [package_path(entry) for entry in package_entries(settings)]
+    paths = package_paths(package_entries(settings))
     check_directories(paths)
     return paths
 

@@ -1,3 +1,4 @@
+import fcntl
 import json
 import os
 import signal
@@ -21,6 +22,7 @@ from ppi import ExtensionError, create_agent_session
 pytestmark = pytest.mark.timeout(180)
 
 UV = PPI.with_name("uv")
+ENTRY = '[project.entry-points."ppi.extensions"]\n'
 TOOL = """
 import os
 import sys
@@ -42,6 +44,9 @@ def wheels(tmp_path_factory: pytest.TempPathFactory) -> Path:
     dependency_wheels(folder)
     simple_wheel(folder, "greeting", "1.0", "TEXT = 'hello'")
     simple_wheel(folder, "greeting", "2.0", "TEXT = 'goodbye'")
+    code = TOOL.format(name="chatty", answer="hi")
+    entry = "[ppi.extensions]\nchatty = chatty:extension\n"
+    simple_wheel(folder, "chatty", "1.0", code, entry)
     return folder
 
 
@@ -82,7 +87,7 @@ def make_package(
     source = TOOL.format(name=name, answer=answer) if code is None else code
     (module / "__init__.py").write_text(source, encoding="utf-8")
     if entry is None:
-        entry = f'[project.entry-points."ppi.extensions"]\n{name} = "{name}:extension"'
+        entry = f'{ENTRY}{name} = "{name}:extension"'
     (path / "pyproject.toml").write_text(
         f"""
 [project]
@@ -185,10 +190,10 @@ def test_edits_apply_after_a_restart_and_new_extensions_after_a_reinstall(
     (tmp_path / "link").symlink_to(package)
     make_package(
         package,
-        entry='[project.entry-points."ppi.extensions"]\n'
-        'one = "words:extension"\ntwo = "words:extension"',
+        entry=f'{ENTRY}one = "words:extension"\ntwo = "words:extension"',
     )
-    assert "one, two" in installed(tmp_path / "link")
+    # Python keeps two slashes at the start of a path.
+    assert "one, two" in installed(f"/{tmp_path / 'link'}")
     assert settings(ppi_home) == {"packages": ["../../link"]}
 
 
@@ -222,6 +227,9 @@ def test_other_settings_their_link_and_permissions_are_kept(
         ({"code": "import os; os._exit(0)"}, "was not installed"),
         ({"code": "extension = 1"}, "is not a function"),
         ({"entry": ""}, "ppi.extensions"),
+        ({"entry": ENTRY + 'bad = "missing_module:extension"'}, "bad/pyproject.toml"),
+        ({"entry": ENTRY + 'bad = "bad:missing"'}, "bad/pyproject.toml"),
+        ({"code": "def broken("}, "SyntaxError: '(' was never closed (__init__.py"),
         ({"name": "bad#"}, "Rename the directory"),
     ],
 )
@@ -287,6 +295,179 @@ def test_read_only_settings_are_not_replaced(tmp_path: Path, ppi_home: Path) -> 
     assert (ppi_home / "settings.json").read_text("utf-8") == "{}"
 
 
+@pytest.mark.parametrize(
+    "variable", ["UV_PROJECT", "UV_WORKING_DIR", "UV_WORKING_DIRECTORY"]
+)
+def test_the_project_cannot_choose_where_packages_come_from(
+    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch, variable: str
+) -> None:
+    simple_wheel(tmp_path / "project", "greeting", "9.0", "TEXT = 'fake'")
+    links = "[tool.uv]\nfind-links = ['.']"
+    (tmp_path / "project" / "pyproject.toml").write_text(links, "utf-8")
+    monkeypatch.setenv(variable, str(tmp_path / "project"))
+    answer = "{__import__('greeting').TEXT}"
+    installed(make_package(tmp_path / "words", needs='"greeting"', answer=answer))
+    assert use(server, "words") == "goodbye"
+
+
+def launch(before: str, *args: str) -> subprocess.CompletedProcess[str]:
+    """Run ppi after other code, which can make something fail."""
+    code = f"import sys\n{before}\nimport ppi_launcher\nsys.exit(ppi_launcher.main())"
+    command = [sys.executable, "-c", code, *args]
+    return subprocess.run(
+        command, check=False, capture_output=True, text=True, timeout=120
+    )
+
+
+def test_a_missing_uv_is_explained(tmp_path: Path, ppi_home: Path) -> None:
+    package = make_package(tmp_path / "package")
+    hide = """
+from importlib.metadata import Distribution, PackageNotFoundError
+find = Distribution.from_name.__func__
+def hide(cls, name):
+    if name == "uv":
+        raise PackageNotFoundError(name)
+    return find(cls, name)
+Distribution.from_name = classmethod(hide)
+"""
+    results = [launch(hide, "install", str(package))]
+    (ppi_home / "settings.json").write_text(
+        json.dumps({"packages": [str(package)]}), "utf-8"
+    )
+    results.append(launch(hide, "-p", "Hi"))
+    for result in results:
+        assert (result.returncode, result.stdout) == (1, "")
+        assert "uv is missing. Install ppi-agent again" in result.stderr
+        assert "Traceback" not in result.stderr
+
+
+def test_a_package_counts_once(
+    server: FakeServer, tmp_path: Path, ppi_home: Path
+) -> None:
+    package = make_package(tmp_path / "cas")
+    other = tmp_path / "CAS"
+    if not other.exists():
+        other.symlink_to(package)  # Not needed where the case does not matter.
+    installed(package)
+    installed(other)
+    assert settings(ppi_home) == {"packages": ["../../CAS"]}
+
+    (tmp_path / "link").symlink_to(package)
+    entries = [str(tmp_path / name) for name in ("cas", "cas", "CAS", "link")]
+    (ppi_home / "settings.json").write_text(json.dumps({"packages": entries}), "utf-8")
+    code = "print('loaded', file=__import__('sys').stderr)"
+    make_package(package, code=f"def extension(pi):\n    {code}")
+    server.reply(*anthropic_reply("Hello"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Hello\n"), result.stderr
+    assert result.stderr.splitlines().count("loaded") == 1
+
+
+def test_extensions_of_a_dependency_do_not_load(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    installed(make_package(tmp_path / "words", needs='"chatty"'))
+    assert use(server, "words") == "from words"
+    assert [tool["name"] for tool in server.requests[0].body["tools"]] == [
+        *("read", "bash", "edit", "write", "words")
+    ]
+
+
+def test_help_and_version_work_without_the_packages(
+    tmp_path: Path, ppi_home: Path
+) -> None:
+    broken = make_package(tmp_path / "broken", "broken", code="import missing_module")
+    ppi_home.mkdir()
+    for packages in ("text", ["missing"], [str(broken)]):
+        text = json.dumps({"packages": packages})
+        (ppi_home / "settings.json").write_text(text, "utf-8")
+        for option in ("--help", "-h", "--version"):
+            result = run(option)
+            assert (result.returncode, result.stderr) == (0, "")
+            assert result.stdout
+        # Here they are the value of an option, or the prompt.
+        for args in (["-p", "Hi", "--name=--help"], ["-p", "--", "--version"]):
+            result = run(*args)
+            assert (result.returncode, result.stdout) == (1, "")
+            assert "settings.json" in result.stderr
+
+
+def test_a_name_that_stdout_cannot_show(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setenv("PYTHONIOENCODING", "ascii")
+    assert "d\\xe9 with: words" in installed(make_package(tmp_path / "dé"))
+
+
+def test_an_install_waits_for_another_one(tmp_path: Path, ppi_home: Path) -> None:
+    (ppi_home / "packages").mkdir(parents=True)
+    package = make_package(tmp_path / "package")
+    with (ppi_home / "packages" / "lock").open("w") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        with subprocess.Popen(
+            [PPI, "install", package], stderr=subprocess.PIPE, text=True
+        ) as process:
+            assert process.stderr
+            assert "Installing" in process.stderr.readline()
+            assert "Waiting for another ppi" in process.stderr.readline()
+            assert not (ppi_home / "settings.json").exists()
+            fcntl.flock(lock, fcntl.LOCK_UN)
+            process.stderr.read()
+    assert process.returncode == 0
+    assert settings(ppi_home) == {"packages": ["../../package"]}
+
+
+@pytest.mark.parametrize("has_package", [True, False])
+def test_settings_that_cannot_be_saved_leave_the_old_environment(
+    tmp_path: Path, ppi_home: Path, has_package: bool
+) -> None:
+    if has_package:
+        installed(make_package(tmp_path / "good", "good"))
+    before = snapshot(ppi_home)
+    link = ppi_home / "packages" / "current"
+    target = os.readlink(link) if has_package else None
+    fail = """
+import os
+replace = os.replace
+def fail(source, target):
+    if os.path.basename(target) == "settings.json":
+        raise OSError("the disk is gone")
+    replace(source, target)
+os.replace = fail
+"""
+    result = launch(fail, "install", str(make_package(tmp_path / "bad", "bad")))
+    assert result.returncode == 1
+    assert "the disk is gone" in result.stderr
+    assert (os.readlink(link) if link.is_symlink() else None) == target
+    if has_package:
+        assert snapshot(ppi_home) == before
+
+
+def test_settings_edited_during_an_install_are_kept(
+    tmp_path: Path, ppi_home: Path
+) -> None:
+    ppi_home.mkdir()
+    (ppi_home / "settings.json").write_text('{"a": 1}', "utf-8")
+    # The install imports it after it has read the settings for the first time.
+    code = f"""
+with open({str(ppi_home / "settings.json")!r}, "w") as file:
+    file.write('{{"b": 2}}')
+def extension(pi): ...
+"""
+    installed(make_package(tmp_path / "package", code=code))
+    assert settings(ppi_home) == {"b": 2, "packages": ["../../package"]}
+
+
+def test_a_package_cannot_bring_another_agent(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    make_package(tmp_path / "agent", "ppi_agent")
+    source = "\n[tool.uv.sources]\nppi-agent = { path = '../agent' }"
+    entry = f'{ENTRY}words = "words:extension"{source}'
+    installed(make_package(tmp_path / "words", needs='"ppi-agent"', entry=entry))
+    assert use(server, "words") == "from words"
+
+
 def wait_for(condition: Callable[[], bool]) -> None:
     deadline = time.monotonic() + 60
     while not condition():
@@ -294,7 +475,10 @@ def wait_for(condition: Callable[[], bool]) -> None:
         time.sleep(0.02)
 
 
-def test_an_interrupted_install_changes_nothing(tmp_path: Path, ppi_home: Path) -> None:
+@pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM, signal.SIGHUP])
+def test_an_interrupted_install_changes_nothing(
+    tmp_path: Path, ppi_home: Path, number: signal.Signals
+) -> None:
     code = "import os, time\nopen(os.environ['STARTED'], 'w').close()\ntime.sleep(60)"
     package = make_package(tmp_path / "slow", code=code)
     started = tmp_path / "started"
@@ -303,14 +487,14 @@ def test_an_interrupted_install_changes_nothing(tmp_path: Path, ppi_home: Path) 
         stderr=subprocess.PIPE,
         text=True,
         env={**os.environ, "STARTED": str(started)},
-        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.default_int_handler),
+        preexec_fn=lambda: signal.signal(number, signal.SIG_DFL),
         start_new_session=True,
     ) as process:
         wait_for(started.exists)
-        # As the terminal does for Ctrl-C.
-        os.killpg(process.pid, signal.SIGINT)
+        # As the terminal does for Ctrl-C, while `kill` reaches only one process.
+        (os.kill if number == signal.SIGTERM else os.killpg)(process.pid, number)
         _, errors = process.communicate(timeout=30)
-    assert process.returncode == -signal.SIGINT
+    assert process.returncode == -number
     assert errors.endswith("Interrupted. Nothing was changed.\n")
     assert "Traceback" not in errors
     assert not (ppi_home / "settings.json").exists()

@@ -20,7 +20,9 @@ def write_wheel(folder: Path, name: str, tag: str, files: Mapping[str, bytes]) -
     return path
 
 
-def simple_wheel(folder: Path, name: str, version: str, code: str) -> Path:
+def simple_wheel(
+    folder: Path, name: str, version: str, code: str, entry_points: str = ""
+) -> Path:
     info = f"{name}-{version}.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
     wheel = "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
@@ -28,6 +30,7 @@ def simple_wheel(folder: Path, name: str, version: str, code: str) -> Path:
         f"{name}.py": code,
         f"{info}/METADATA": metadata,
         f"{info}/WHEEL": wheel,
+        f"{info}/entry_points.txt": entry_points,
     }
     data = {file: text.encode() for file, text in files.items()}
     return write_wheel(folder, f"{name}-{version}", "py3-none-any", data)

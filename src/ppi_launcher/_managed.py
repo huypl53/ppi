@@ -1,5 +1,6 @@
 """Finds the extensions of the packages, inside of the environment that has them."""
 
+import importlib
 import json
 import os
 import signal
@@ -9,6 +10,8 @@ from importlib.metadata import Distribution, EntryPoint, distribution, distribut
 from pathlib import Path
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
+
+from ppi_launcher import is_same
 
 _RECORD = Path(sys.prefix, "ppi.json")
 
@@ -41,14 +44,14 @@ def _check(record: dict[str, object], paths: list[str]) -> str | None:
     """
     import ppi.cli  # noqa: F401
 
-    found: dict[str, Distribution] = {}
+    found: list[tuple[Path, Distribution]] = []
     for package in distributions():
         if text := package.read_text("direct_url.json"):
             url = urlsplit(json.loads(text)["url"])
-            found[os.path.realpath(url2pathname(url.path))] = package
+            found.append((Path(url2pathname(url.path)), package))
     packages, extensions = [], {}
     for path in paths:
-        package = found[os.path.realpath(path)]
+        package = next(item for place, item in found if is_same(place, Path(path)))
         packages.append(package.name)
         extensions[path] = [extension.name for extension in _extensions(package)]
         if not extensions[path]:
@@ -62,10 +65,9 @@ def _check(record: dict[str, object], paths: list[str]) -> str | None:
             try:
                 function = extension.load()
             except (Exception, SystemExit) as error:  # noqa: BLE001, it can be anything
-                frame = traceback.extract_tb(error.__traceback__)[-1]
                 return (
-                    f"{what} cannot be imported: {type(error).__name__}: {error} "
-                    f"({frame.filename}, line {frame.lineno})"
+                    f"{what} cannot be imported: {type(error).__name__}: {error}"
+                    f"{_place(error, path)}"
                 )
             if not callable(function):
                 return (
@@ -75,6 +77,18 @@ def _check(record: dict[str, object], paths: list[str]) -> str | None:
     record = {**record, "packages": packages, "extensions": extensions}
     _RECORD.write_text(json.dumps(record), encoding="utf-8")
     return None
+
+
+def _place(error: BaseException, path: str) -> str:
+    """Where to look for the cause."""
+    ours = (__file__, os.path.dirname(importlib.__file__), "<frozen importlib")
+    for frame in reversed(traceback.extract_tb(error.__traceback__)):
+        if not frame.filename.startswith(ours):
+            return f" ({frame.filename}, line {frame.lineno})"
+    if isinstance(error, ImportError | AttributeError):
+        # None of the package's code ran, so what the entry point names does not exist.
+        return f". Check the entry point in {path}/pyproject.toml."
+    return ""
 
 
 if __name__ == "__main__":
