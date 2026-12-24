@@ -8,7 +8,7 @@ from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _tools
+from ppi import _anthropic, _openai, _responses, _tools
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
@@ -25,6 +25,12 @@ from ppi._types import (
     Usage,
     UserMessage,
 )
+
+PROVIDERS = {
+    "anthropic-messages": _anthropic,
+    "openai-completions": _openai,
+    "openai-responses": _responses,
+}
 
 type Listener = Callable[[AgentEvent], None]
 
@@ -234,7 +240,7 @@ class AgentSession:
         while True:
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
-            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            provider = PROVIDERS[model.api]
             messages = for_model(_tools.with_missing_results(self._messages), model)
             stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):

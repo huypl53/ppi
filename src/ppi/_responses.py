@@ -1,0 +1,355 @@
+"""OpenAI's Responses API, streamed over plain HTTP. OpenAI stores nothing."""
+
+import json
+import time
+from collections.abc import AsyncGenerator
+from contextlib import aclosing
+from typing import Any, Literal
+
+import httpx
+
+from ppi._http import FAILURES, ProviderError, events, explain, with_arguments
+from ppi._models import Model, cost, output_limit
+from ppi._types import (
+    AssistantMessage,
+    Message,
+    MessageEnd,
+    MessageStart,
+    MessageUpdate,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+    Usage,
+)
+
+TIER_PRICES = {"flex": 0.5, "priority": 2, "fast": 2}
+"""What the service tiers cost, compared with the normal price. Copied from pi."""
+
+type _Block = TextContent | ThinkingContent | ToolCall
+
+
+async def stream(
+    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
+    """Stream one reply. As in pi, a failure ends it with an "error" message."""
+    message: AssistantMessage = {
+        "role": "assistant",
+        "content": [],
+        "api": model.api,
+        "provider": model.provider,
+        "model": model.id,
+        "usage": _usage({}, model),
+        "stopReason": "pending",
+        "timestamp": time.time_ns() // 1_000_000,
+    }
+    started = False
+    positions: dict[int, int] = {}
+    """Where the content has each output item that is not done yet."""
+    arguments: dict[int, str] = {}
+    """The JSON text of each tool call, by its position in the content."""
+    try:
+        async with aclosing(_events(client, key, model, messages)) as replies:
+            # Read past the last event to the end, so that the connection is reused.
+            async for event in replies:
+                kind = event.get("type")
+                response = event.get("response") or {}
+                if kind == "error" or event.get("error"):
+                    raise _failure(model, event.get("error") or event)
+                if response.get("id"):
+                    message = {**message, "responseId": response["id"]}
+                if not started:
+                    started = True
+                    yield {"type": "message_start", "message": message}
+                index = event.get("output_index", -1)
+                if kind in ("response.output_item.added", "response.output_item.done"):
+                    item = event["item"]
+                    block = _from_item(item)
+                    if block is None:
+                        continue
+                    position = positions.get(index, len(message["content"]))
+                    positions[index] = position
+                    if block["type"] == "toolCall" and (
+                        item.get("arguments") or position not in arguments
+                    ):
+                        arguments[position] = item.get("arguments") or ""
+                    if kind == "response.output_item.done":
+                        del positions[index]
+                        if block["type"] == "thinking":
+                            # The summary is not always repeated at the end.
+                            block["thinking"] = block["thinking"] or _thinking(
+                                message, position
+                            )
+                            block["thinkingSignature"] = _compact(item)
+                        elif block["type"] == "text":
+                            block["textSignature"] = _text_signature(item)
+                    message = _with_block(message, position, block)
+                elif index in positions:
+                    position = positions[index]
+                    block = message["content"][position]
+                    if block["type"] == "toolCall":
+                        if kind == "response.function_call_arguments.delta":
+                            arguments[position] += event["delta"]
+                        elif kind == "response.function_call_arguments.done":
+                            arguments[position] = event["arguments"]
+                    elif block["type"] == "thinking":
+                        text = ""
+                        if kind in (
+                            "response.reasoning_summary_text.delta",
+                            "response.reasoning_text.delta",
+                        ):
+                            text = event["delta"]
+                        elif kind == "response.reasoning_summary_part.done":
+                            text = "\n\n"
+                        block = block.copy()
+                        block["thinking"] += text
+                        message = _with_block(message, position, block)
+                    elif kind in (
+                        "response.output_text.delta",
+                        "response.refusal.delta",
+                    ):
+                        block = block.copy()
+                        block["text"] += event["delta"]
+                        message = _with_block(message, position, block)
+                        yield {
+                            "type": "message_update",
+                            "message": message,
+                            "assistantMessageEvent": {
+                                "type": "text_delta",
+                                "contentIndex": position,
+                                "delta": event["delta"],
+                            },
+                        }
+                elif kind in (
+                    "response.completed",
+                    "response.incomplete",
+                    "response.failed",
+                ):
+                    usage = _usage(
+                        response.get("usage") or {}, model, response.get("service_tier")
+                    )
+                    message = {**message, "usage": usage}
+                    message = {
+                        **message,
+                        "stopReason": _stop_reason(kind, response, message, model),
+                    }
+        if message["stopReason"] == "pending":
+            raise ProviderError(
+                f"The {model.provider} stream ended before the reply did. Try again."
+            )
+        for position in positions.values():
+            block = message["content"][position]
+            if message["stopReason"] == "toolUse" and block["type"] == "toolCall":
+                raise ProviderError(
+                    f"{model.provider} ended the reply, but did not finish the call of ",
+                    block["name"],
+                )
+    except FAILURES as error:
+        failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
+        message = {**message, "stopReason": "error", "errorMessage": failure}
+    for position, text in arguments.items():
+        block = message["content"][position]
+        if block["type"] == "toolCall":
+            message = _with_block(message, position, with_arguments(block, text))
+    if not started:
+        yield {"type": "message_start", "message": message}
+    yield {"type": "message_end", "message": message}
+
+
+def _events(
+    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+) -> AsyncGenerator[dict[str, Any]]:
+    # shortcut: no prompt_cache_key, which could find more of the input in the cache, add
+    # it when the cache is missed too often: a provider does not know the session ID.
+    request: dict[str, object] = {
+        "model": model.id,
+        "stream": True,
+        "store": False,
+        "input": _to_input(messages),
+    }
+    if tools := [
+        tool
+        for message in messages
+        if message["role"] == "system"
+        for tool in message.get("toolsAdded", [])
+    ]:
+        # If it is left out, the API makes the schema strict: no argument is optional.
+        request["tools"] = [
+            {"type": "function", **tool, "strict": False} for tool in tools
+        ]
+    if model.max_tokens:
+        limit = output_limit(model.max_tokens, model.context_window, messages)
+        # The API refuses less.
+        request["max_output_tokens"] = max(16, limit)
+    if model.has_reasoning_summary:
+        request["reasoning"] = {"summary": "auto"}
+        request["include"] = ["reasoning.encrypted_content"]
+    return events(
+        client,
+        model.provider,
+        key,
+        f"{model.base_url}/responses",
+        {"Authorization": f"Bearer {key}"} if key else {},
+        request,
+    )
+
+
+def _from_item(item: dict[str, Any]) -> _Block | None:
+    match item["type"]:
+        case "message":
+            parts = item.get("content") or []
+            text = "".join(
+                part.get("text") or part.get("refusal") or "" for part in parts
+            )
+            return {"type": "text", "text": text}
+        case "reasoning":
+            parts = item.get("summary") or item.get("content") or []
+            thinking = "\n\n".join(part["text"] for part in parts)
+            return {"type": "thinking", "thinking": thinking}
+        case "function_call":
+            # As in pi, both IDs are kept: one for the result, one for the item itself.
+            ids = [str(item[name]) for name in ("call_id", "id") if item.get(name)]
+            return {
+                "type": "toolCall",
+                "id": "|".join(ids),
+                "name": str(item["name"]),
+                "arguments": {},
+            }
+    return None
+
+
+def _with_block(
+    message: AssistantMessage, position: int, block: _Block
+) -> AssistantMessage:
+    # Replace, never mutate: subscribers may keep earlier messages.
+    content = list(message["content"])
+    content[position : position + 1] = [block]
+    return {**message, "content": content}
+
+
+def _thinking(message: AssistantMessage, position: int) -> str:
+    blocks = message["content"][position : position + 1]
+    return "".join(b["thinking"] for b in blocks if b["type"] == "thinking")
+
+
+def _text_signature(item: dict[str, Any]) -> str:
+    signature = {"v": 1, "id": item["id"]}
+    if item.get("phase"):
+        signature["phase"] = item["phase"]
+    return _compact(signature)
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
+
+
+def _failure(model: Model, error: object) -> ProviderError:
+    if isinstance(error, dict):
+        parts = [str(error[name]) for name in ("code", "message") if error.get(name)]
+        error = ": ".join(parts) or error
+    return ProviderError(f"{model.provider} error: ", error)
+
+
+def _stop_reason(
+    kind: str, response: dict[str, Any], message: AssistantMessage, model: Model
+) -> Literal["stop", "length", "toolUse"]:
+    if error := response.get("error"):
+        raise _failure(model, error)
+    reason = (response.get("incomplete_details") or {}).get("reason")
+    if reason == "max_output_tokens":
+        return "length"
+    if kind != "response.completed":
+        status = reason or kind.removeprefix("response.")
+        raise ProviderError(f"{model.provider} ended the reply with: ", status)
+    has_calls = any(block["type"] == "toolCall" for block in message["content"])
+    return "toolUse" if has_calls else "stop"
+
+
+def _to_input(messages: list[Message]) -> list[dict[str, Any]]:
+    result: list[dict[str, Any]] = []
+    for message in messages:
+        if message["role"] == "system":
+            text = "\n\n".join(message["sections"].values())
+            result.append({"role": "system", "content": text})
+        elif message["role"] == "user":
+            texts = [block["text"] for block in message["content"]]
+            content = [{"type": "input_text", "text": text} for text in texts]
+            result.append({"role": "user", "content": content})
+        elif message["role"] == "toolResult":
+            text = "\n".join(block["text"] for block in message["content"])
+            result.append(
+                {
+                    "type": "function_call_output",
+                    "call_id": message["toolCallId"].split("|")[0],
+                    "output": text or "(no tool output)",
+                }
+            )
+        elif message["stopReason"] != "error":
+            items = [item for b in message["content"] if (item := _to_item(b))]
+            # The API refuses reasoning without the item it led to, which is missing if
+            # the reply reached its limit.
+            while items and items[-1].get("type") == "reasoning":
+                items.pop()
+            result += items
+    return result
+
+
+def _to_item(block: _Block) -> dict[str, Any] | None:
+    if block["type"] == "thinking":
+        signature = block.get("thinkingSignature")
+        return json.loads(signature) if signature else None
+    if block["type"] == "toolCall":
+        call_id, _, id_ = block["id"].partition("|")
+        item = {
+            "type": "function_call",
+            "call_id": call_id,
+            "name": block["name"],
+            "arguments": json.dumps(block["arguments"], ensure_ascii=False),
+            "status": "completed",
+        }
+        return item | ({"id": id_} if _is_item_id(id_, "fc_") else {})
+    if not block["text"].strip():
+        return None
+    signature = json.loads(block.get("textSignature", "{}"))
+    phase = {"phase": signature["phase"]} if "phase" in signature else {}
+    if not _is_item_id(signature.get("id"), "msg_"):
+        return {"role": "assistant", "content": block["text"], **phase}
+    return {
+        "type": "message",
+        "id": signature["id"],
+        "role": "assistant",
+        "status": "completed",
+        "content": [{"type": "output_text", "text": block["text"], "annotations": []}],
+        **phase,
+    }
+
+
+def _is_item_id(id_: object, prefix: str) -> bool:
+    """Whether the API takes it. Compatible servers have IDs of their own."""
+    return isinstance(id_, str) and id_.startswith(prefix) and len(id_) <= 64
+
+
+def _usage(raw: dict[str, Any], model: Model, tier: str | None = None) -> Usage:
+    details = raw.get("input_tokens_details") or {}
+    cache_read = details.get("cached_tokens") or 0
+    cache_write = details.get("cache_write_tokens") or 0
+    # As in chat completions, this count includes the cached tokens.
+    input_ = max(0, (raw.get("input_tokens") or 0) - cache_read - cache_write)
+    output = raw.get("output_tokens") or 0
+    prices = cost(model, input_, output, cache_read, cache_write)
+    factor = TIER_PRICES.get(tier or "", 1)
+    return {
+        "input": input_,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+        "reasoning": (raw.get("output_tokens_details") or {}).get("reasoning_tokens")
+        or 0,
+        "totalTokens": raw.get("total_tokens") or 0,
+        "cost": {
+            "input": prices["input"] * factor,
+            "output": prices["output"] * factor,
+            "cacheRead": prices["cacheRead"] * factor,
+            "cacheWrite": prices["cacheWrite"] * factor,
+            "total": prices["total"] * factor,
+        },
+    }
