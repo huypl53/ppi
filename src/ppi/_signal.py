@@ -1,6 +1,7 @@
 """Tells tools and extensions that the user wants them to stop."""
 
 import asyncio
+from collections.abc import Callable
 
 
 class CancelSignal:
@@ -9,7 +10,8 @@ class CancelSignal:
     Only ppi sets it, once, when the user interrupts the run.
     """
 
-    def __init__(self) -> None:
+    def __init__(self, on_set: Callable[[], None] = lambda: None) -> None:
+        self._on_set = on_set
         self._event = asyncio.Event()
         self._ended = asyncio.Event()
         """Set also when the run is simply over. No dialog waits after that."""
@@ -22,7 +24,9 @@ class CancelSignal:
         await self._event.wait()
 
     def _set(self) -> None:
-        self._event.set()
+        if not self._event.is_set():
+            self._event.set()
+            self._on_set()
         self._end()
 
     def _end(self) -> None:
