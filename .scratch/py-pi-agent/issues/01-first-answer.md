@@ -1,6 +1,6 @@
 # 01: First answer through the SDK and print mode
 
-**What to build:** An application can create an unsaved session from Python, send a prompt, subscribe to streamed events and receive the final answer from an Anthropic model. `ppi -p` does the same from a shell, built on that SDK. This ticket also sets up the project and the scripted fake HTTP server that every later test uses.
+**What to build:** An application can create an unsaved session from Python, send a prompt, subscribe to streamed events and receive the final answer from an Anthropic model. `ppi -p` does the same from a shell, built on that SDK. This ticket also sets up the scripted fake HTTP server that every later test uses.
 
 **Blocked by:** None (can start immediately)
 

@@ -241,10 +241,10 @@ Semantics that must hold:
 
 ### Packages
 
-- A package is a standard Python distribution. Extensions are declared as entry points. Skills and prompt templates are data files inside the distribution.
+- A package is a standard Python distribution. Extensions are declared as entry points in the `py_pi_agent.extensions` group. Skills and prompt templates are data files inside the distribution.
 - All packages resolve together into one environment managed by the agent, using `uv` (ADR-0003). The agent's own dependencies take part in the resolution, so a package cannot break the agent.
 - Every change resolves the full set of packages together, builds a new versioned environment, checks that it imports, and only then switches a pointer to it along with the configuration. Installing packages one at a time is not acceptable: it can break an earlier package without reporting an error. Running sessions keep the environment they started with.
-- The `ppi` command is a small launcher that uses only the standard library. It replaces itself with the managed environment's Python, in a mode that never imports modules from the current directory. Adding the environment to the import path is not acceptable: it mixes library versions and lets project code run before trust.
+- The `ppi` command is a small launcher that uses only the standard library. It lives in its own top-level module, because importing the SDK package would load the SDK's dependencies. It replaces itself with the managed environment's Python, in a mode that never imports modules from the current directory. Adding the environment to the import path is not acceptable: it mixes library versions and lets project code run before trust.
 - When the launcher and the environment disagree on the agent version, the environment is resolved again.
 - The command-line interface uses one global set of packages. A project carries local extensions instead.
 - An application that uses the SDK installs packages as ordinary dependencies in its own environment, and opts in to discovering them. It never uses the managed environment.
