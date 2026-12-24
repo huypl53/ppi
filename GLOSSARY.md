@@ -48,6 +48,10 @@ _Avoid_: Event, line
 Sending a request again because the provider failed for now. The failed answer stays in the **Session** as an **Entry**, and is left out of the context.
 _Avoid_: Resend, reconnect
 
+**Compaction**:
+Replacing the older part of a conversation with a summary in what the model gets. The **Session** keeps all **Entries**, and a new one holds the summary and names the first that is kept.
+_Avoid_: Truncation, pruning, compression
+
 **Fork**:
 A new **Session** that starts with a copy of another one, whole or up to a chosen message of the user, and names it as its parent.
 _Avoid_: Branch, clone

@@ -36,6 +36,8 @@ class ReplyEnd(MessageEnd):
 
     transient: bool
     """Whether it failed in a way that may be over soon."""
+    overflow: bool
+    """Whether it failed because the conversation is too long for the model."""
 
 
 FAILURES = (
@@ -273,6 +275,10 @@ def stream_error(provider: str, error: object) -> ProviderError:
     """The error that a server sent instead of the rest of its reply."""
     detail = error.get("message") if isinstance(error, dict) else error
     return ProviderError(f"{provider} error: ", detail or error, failure_kind(error))
+
+
+def is_overflow(error: Exception) -> bool:
+    return isinstance(error, ProviderError) and error.kind == "overflow"
 
 
 def is_transient(error: Exception) -> bool:

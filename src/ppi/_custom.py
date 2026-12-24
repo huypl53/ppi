@@ -19,6 +19,7 @@ from ppi._http import (
     ReplyEnd,
     explain,
     failure_kind,
+    is_overflow,
     is_transient,
     with_arguments,
 )
@@ -146,7 +147,7 @@ async def stream(
         on_payload=on_payload,
     )
     producer: asyncio.Task[None] | None = None
-    started = transient = is_cancelled = False
+    started = transient = overflow = is_cancelled = False
     try:
         # A run that has been cancelled ends here, before anything is sent.
         await asyncio.sleep(0)
@@ -172,7 +173,7 @@ async def stream(
         is_cancelled = True
     except Exception as error:  # noqa: BLE001, extensions raise what they want
         failure = _failure(error, model)
-        transient = is_transient(failure)
+        transient, overflow = is_transient(failure), is_overflow(failure)
         text = explain(
             *(failure, model.provider, model.api),
             *(model.address_setting if model.base_url else "", key),
@@ -190,11 +191,16 @@ async def stream(
                 is_cancelled = True
             producer.cancel()
     if is_cancelled:
-        transient = False
+        transient = overflow = False
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message, "transient": transient}
+    yield {
+        "type": "message_end",
+        "message": message,
+        "transient": transient,
+        "overflow": overflow,
+    }
 
 
 async def _produce(

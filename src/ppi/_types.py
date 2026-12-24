@@ -332,6 +332,41 @@ class AutoRetryEnd(TypedDict):
     finalError: NotRequired[str]
 
 
+type CompactionReason = Literal["manual", "threshold", "overflow"]
+"""Asked for, or the context is almost full, or the provider said that it is."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class CompactionResult(TypedDict):
+    """A summary, and where the part begins that the model still gets word for word."""
+
+    summary: str
+    firstKeptEntryId: str
+    tokensBefore: int
+    estimatedTokensAfter: NotRequired[int]
+    usage: NotRequired[Usage]
+    """What it cost to write the summary."""
+    details: NotRequired[object]
+    """Those of ppi are the `readFiles` and `modifiedFiles` that were summarized."""
+
+
+class CompactionStart(TypedDict):
+    type: Literal["compaction_start"]
+    reason: CompactionReason
+
+
+class CompactionEnd(TypedDict):
+    type: Literal["compaction_end"]
+    reason: CompactionReason
+    result: NotRequired[CompactionResult]
+    """Missing if the conversation stays as it was."""
+    aborted: bool
+    """Whether the user or an extension cancelled it."""
+    willRetry: bool
+    """Whether the request that did not fit is sent again."""
+    errorMessage: NotRequired[str]
+
+
 class AgentSettled(TypedDict):
     type: Literal["agent_settled"]
     aborted: bool
@@ -363,6 +398,8 @@ type AgentEvent = (
     | AgentEnd
     | AutoRetryStart
     | AutoRetryEnd
+    | CompactionStart
+    | CompactionEnd
     | AgentSettled
     | QueueUpdate
 )
@@ -376,6 +413,69 @@ class SessionStartEvent(TypedDict):
 class SessionShutdownEvent(TypedDict):
     type: Literal["session_shutdown"]
     reason: Literal["quit"]
+
+
+class FileOperations(TypedDict):
+    """The paths that the built-in tools got in the messages to summarize."""
+
+    read: list[str]
+    written: list[str]
+    edited: list[str]
+
+
+class CompactionSettings(TypedDict):
+    enabled: bool
+    reserveTokens: int
+    """The conversation is compacted when less than this is left of the context."""
+    keepRecentTokens: int
+    """About how much of the end of the conversation is kept."""
+
+
+class CompactionPreparation(TypedDict):
+    """What a compaction will do."""
+
+    firstKeptEntryId: str
+    messagesToSummarize: list[AgentMessage]
+    turnPrefixMessages: list[AgentMessage]
+    """The beginning of a long turn whose end is kept. It is summarized on its own."""
+    isSplitTurn: bool
+    tokensBefore: int
+    previousSummary: NotRequired[str]
+    """That of the last compaction, which the new one replaces."""
+    fileOps: FileOperations
+    settings: CompactionSettings
+
+
+class SessionBeforeCompactEvent(TypedDict):
+    """Sent to extensions before the conversation is compacted."""
+
+    type: Literal["session_before_compact"]
+    preparation: CompactionPreparation
+    branchEntries: list[dict[str, Any]]
+    """All entries that lead to the present, as in the session file."""
+    customInstructions: NotRequired[str]
+    reason: CompactionReason
+    willRetry: bool
+
+
+@with_config(ConfigDict(extra="forbid"))
+class SessionBeforeCompactResult(TypedDict, total=False):
+    """What a `session_before_compact` handler returns."""
+
+    cancel: bool
+    compaction: CompactionResult
+    """Saved instead of the summary that ppi would write."""
+
+
+class SessionCompactEvent(TypedDict):
+    """Sent to extensions after a compaction was saved."""
+
+    type: Literal["session_compact"]
+    compactionEntry: dict[str, Any]
+    """As in the session file."""
+    fromExtension: bool
+    reason: CompactionReason
+    willRetry: bool
 
 
 class InputEvent(TypedDict):
@@ -519,6 +619,10 @@ class SessionBusyError(PpiError):
 
 class SessionFileError(PpiError):
     """A session file could not be written, or cannot be read or continued."""
+
+
+class CompactionError(PpiError):
+    """The conversation was not compacted, and is as it was before."""
 
 
 class SessionClosedError(PpiError):

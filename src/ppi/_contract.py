@@ -23,13 +23,23 @@ from referencing import Registry
 from ppi._models import Model
 from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
-from ppi._types import Tool, ToolResult, describe
+from ppi._types import CompactionResult, PpiError, Tool, ToolResult, describe
 from ppi._ui import UserInterface
 
 if TYPE_CHECKING:
     from ppi._providers import ModelRegistry
 
 MAX_ERRORS = 10
+
+
+class Compact(typing.Protocol):
+    def __call__(
+        self,
+        custom_instructions: str | None = None,
+        *,
+        on_complete: Callable[[CompactionResult], object] | None = None,
+        on_error: Callable[[PpiError], object] | None = None,
+    ) -> None: ...
 
 
 @dataclass(frozen=True)
@@ -56,6 +66,15 @@ class ExtensionContext:
 
     It works in threads too. Once the run is over, it does nothing. In a command, it stops
     whatever run there is.
+    """
+    compact: Compact
+    """Summarize the older part of the conversation, like `AgentSession.compact()`.
+
+    It returns at once. As in pi, it first stops the run, and the agent does not go on by
+    itself: to make it, call `send_user_message` in `on_complete`, which gets the result.
+    `on_error` gets the reason if the conversation stays as it is. Both may be `async`,
+    but must not wait for the session. In `turn_end` it is better not to use this: the
+    prompt then ends as aborted, also after a last answer. It works in threads too, and in `session_start`, where the session is ready once it is over.
     """
     ui: UserInterface
     """Shows messages to the user, and asks questions. Read there about "no answer".

@@ -8,6 +8,7 @@ from pathlib import Path
 import pytest
 from fake_server import Barrier, FakeServer, anthropic_reply, anthropic_tools
 from test_cli import PPI
+from test_compaction import history, prompt_of
 from test_interactive import (
     CTRL_C,
     CTRL_D,
@@ -18,6 +19,7 @@ from test_interactive import (
     opened,
     started,
 )
+from test_sessions import read
 
 ASKS = """
 import asyncio
@@ -322,3 +324,71 @@ def test_the_end_does_not_wait_for_an_answer(
     if when == "during":
         roles = [message["role"] for message in messages(tmp_path)]
         assert roles[:3] == ["user", "assistant", "toolResult"]
+
+
+SHRINKS = """
+def extension(pi):
+    @pi.on("session_before_compact")
+    async def gate(event, ctx):
+        if await ctx.ui.confirm("Compact?") is not True:
+            return {"cancel": True}
+
+    @pi.register_command("shrink")
+    def shrink(args, ctx):
+        def done(result):
+            ctx.ui.notify("shrunk")
+        ctx.compact(args, on_complete=done)
+"""
+
+
+def test_command_and_dialog_during_a_compaction(
+    server: FakeServer, tmp_path: Path, asks: str
+) -> None:
+    path = history(tmp_path)
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Sum", barrier, "mary"))
+    with opened("-e", asks, "--session", path) as window:
+        window.send("/compact")
+        window.wait("… Summarizing the older part")
+        window.send("/one")
+        window.wait("Enter to answer")
+        barrier.release()
+        # It is shown once the dialog is closed.
+        time.sleep(0.5)
+        window.type("x")
+        assert "Summarized the" not in window.wait("> x")
+        # Only the dialog is closed.
+        window.type(CTRL_C)
+        window.wait("got None")
+        window.wait("Summarized the older part")
+        assert "cancelled" not in window.wait_until_idle()
+        assert "… Summarizing" not in window.text
+    assert [entry["type"] for entry in read(path)].count("compaction") == 1
+
+
+def test_extension_asks_before_a_compaction(server: FakeServer, tmp_path: Path) -> None:
+    Path("shrinks.py").write_text(SHRINKS, encoding="utf-8")
+    path = history(tmp_path)
+    server.reply(*anthropic_reply("Summary"))
+    with opened("-e", "shrinks.py", "--session", path) as window:
+        window.send("/compact")
+        window.wait("Compact?")
+        window.wait("Enter to answer")
+        window.type(CTRL_C)
+        window.wait("The compaction was cancelled.")
+        window.wait_until_idle()
+        assert not server.requests
+        window.send("/shrink Keep the names")
+        window.wait(lambda text: text.count("Compact?") == 2)
+        window.wait("Enter to answer")
+        window.send("yes")
+        window.wait("Summarized the older part")
+        window.wait("shrunk")
+        window.wait_until_idle()
+        # Tab does not take away what follows a command.
+        window.type("/shrink Keep\t")
+        window.wait("> /shrink Keep")
+        window.type("!")
+        window.wait("> /shrink Keep!")
+    assert prompt_of(server.requests[0].body).endswith("focus: Keep the names")
+    assert [entry["type"] for entry in read(path)].count("compaction") == 1

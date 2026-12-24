@@ -11,7 +11,7 @@ import termios
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Sequence
+from collections.abc import Callable, Coroutine, Sequence
 from contextlib import suppress
 from importlib.metadata import version
 from typing import Literal, NamedTuple, TextIO
@@ -48,7 +48,14 @@ from prompt_toolkit.renderer import Renderer, print_formatted_text
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
-from ppi import AgentEvent, AgentSession, PpiError, TextContent, UserInterface
+from ppi import (
+    AgentEvent,
+    AgentSession,
+    CompactionError,
+    PpiError,
+    TextContent,
+    UserInterface,
+)
 from ppi.cli import printable
 
 DOUBLE_PRESS_SECONDS = 0.5
@@ -489,7 +496,8 @@ def _leave(app: Application[None]) -> None:
 
 class Command(NamedTuple):
     description: str
-    run: Callable[[], None]
+    run: Callable[[str], None]
+    """Gets what follows the name."""
 
 
 class Conversation:
@@ -497,8 +505,12 @@ class Conversation:
 
     def __init__(self, dialogs: Dialogs, session: AgentSession) -> None:
         self.commands = {
-            "/help": Command("Show the commands and keys", self._help),
-            "/quit": Command("Leave", self._quit),
+            "/compact": Command(
+                "Summarize the older part. What follows says what matters",
+                self._compact,
+            ),
+            "/help": Command("Show the commands and keys", lambda _: self._help()),
+            "/quit": Command("Leave", lambda _: self._quit()),
         }
         self._dialogs = dialogs
         self._terminal = terminal = dialogs.terminal
@@ -522,6 +534,7 @@ class Conversation:
         self._tools: dict[str, str] = {}
         """What each tool that runs now does, by the ID of the call."""
         self._progress: dict[str, str] = {}
+        self._is_compacting = False
         self._cost = ""
 
         self._editor = TextArea(
@@ -626,7 +639,11 @@ class Conversation:
         def _(_: object) -> None:
             if buffer.complete_state:
                 buffer.complete_next()
-            elif buffer.text and (name := self._command(buffer.text)):
+            elif (
+                buffer.text.strip()
+                and (name := self._command(buffer.text))
+                and name.startswith(buffer.text)
+            ):
                 # The menu is not there yet.
                 buffer.text = name
                 buffer.cursor_position = len(name)
@@ -646,10 +663,14 @@ class Conversation:
         return keys
 
     def _command(self, text: str) -> str | None:
-        """The command that it names. As in pi, the start of the name is enough."""
+        """The command that it names. As in pi, the start of the name is enough.
+
+        Not if more follows, because that can also be a message about a path.
+        """
         names = self._descriptions()
-        if text in names:
-            return text
+        first = text.split(maxsplit=1)[0]
+        if first in names:
+            return first
         return next((name for name in names if name.startswith(text)), None)
 
     def _descriptions(self) -> dict[str, str]:
@@ -665,16 +686,25 @@ class Conversation:
             return
         buffer.append_to_history()
         buffer.reset()
-        name = self._command(text)
-        if name in self.commands:
-            self.commands[name].run()
-            return
-        text = name or text
+        if name := self._command(text):
+            rest = text.partition(name)[2]
+            if name in self.commands:
+                self.commands[name].run(rest.strip())
+                return
+            text = name + rest
+        is_command = text.partition(" ")[0] in {
+            f"/{command.name}" for command in self._session.commands
+        }
+        self._start(self._session.prompt(text, streaming_behavior=behavior), is_command)
+
+    def _start(
+        self, work: Coroutine[None, None, object], is_command: bool = False
+    ) -> None:
         # At once, because Ctrl-C can come before the event loop would start it.
         loop = asyncio.get_running_loop()
-        task = asyncio.Task(self._prompt(text, behavior), loop=loop, eager_start=True)
+        task = asyncio.Task(self._finish(work), loop=loop, eager_start=True)
         if not task.done():
-            if text.partition(" ")[0] in {f"/{c.name}" for c in self._session.commands}:
+            if is_command:
                 self._running_commands.add(task)
                 task.add_done_callback(self._end_command)
             else:
@@ -682,11 +712,11 @@ class Conversation:
                 task.add_done_callback(self._settle)
         self._app.invalidate()
 
-    async def _prompt(self, text: str, behavior: Literal["steer", "followUp"]) -> None:
+    async def _finish(self, work: Coroutine[None, None, object]) -> None:
         try:
-            await self._session.prompt(text, streaming_behavior=behavior)
-        except asyncio.CancelledError:
-            # The answer says that it was interrupted.
+            await work
+        except (asyncio.CancelledError, CompactionError):
+            # An event has told of it.
             pass
         except Exception as error:  # noqa: BLE001, the conversation goes on
             self._finish_line()
@@ -716,6 +746,7 @@ class Conversation:
 
     def _end_run(self) -> None:
         self._is_stopping = False
+        self._is_compacting = False
         if not self._session.is_idle:
             # An extension, or the user, has already started another one.
             self._wait_for_extension()
@@ -767,6 +798,9 @@ class Conversation:
     def _quit(self) -> None:
         _leave(self._app)
 
+    def _compact(self, instructions: str) -> None:
+        self._start(self._session.compact(instructions or None))
+
     def _help(self) -> None:
         commands = self._descriptions()
         width = max(map(len, (commands | KEYS))) + 1
@@ -805,6 +839,24 @@ class Conversation:
                 f"{event['maxAttempts']})",
                 "ansired",
             )
+        elif event["type"] == "compaction_start":
+            self._is_compacting = True
+            self._wait_for_extension()
+        elif event["type"] == "compaction_end":
+            self._is_compacting = False
+            self._count()
+            if result := event.get("result"):
+                after = result.get("estimatedTokensAfter", 0)
+                again = ". Sending the request again" if event["willRetry"] else ""
+                self._terminal.show(
+                    f"\nSummarized the older part of the conversation: about "
+                    f"{result['tokensBefore']:,} → {after:,} tokens{again}.",
+                    "dim",
+                )
+            else:
+                self._show_error(
+                    event.get("errorMessage", "The compaction was cancelled.")
+                )
         elif event["type"] == "agent_start":
             self._wait_for_extension()
         elif event["type"] == "tool_execution_start":
@@ -905,6 +957,8 @@ class Conversation:
         for call, what in self._tools.items():
             progress = self._progress.get(call)
             notes.append(f"… {what}" + (f": {progress}" if progress else ""))
+        if self._is_compacting:
+            notes.append("… Summarizing the older part of the conversation")
         for note in notes[-max(1, size.rows // 3) :]:
             lines.append(("dim", _shorten(_flat(note), size.columns - 1) + "\n"))
         if lines:

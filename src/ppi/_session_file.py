@@ -8,7 +8,8 @@ import re
 import stat
 import tempfile
 import uuid
-from collections.abc import Iterator
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
 from itertools import takewhile
@@ -282,6 +283,20 @@ class SessionFile:
         self._ids.add(entry_id)
         self._leaf = entry_id
         return entry_id
+
+    @contextmanager
+    def together(self) -> Generator[None]:
+        """Take back all entries of the block if one of them cannot be saved.
+
+        Those that come before the last one must not be saved on their own.
+        """
+        leaf, length, unsaved = self._leaf, len(self.branch), self._unsaved
+        try:
+            yield
+        except SessionFileError:
+            self._leaf, self._unsaved = leaf, unsaved
+            del self.branch[length:]
+            raise
 
     def _write(self, data: bytes) -> None:
         descriptor = self._descriptor
