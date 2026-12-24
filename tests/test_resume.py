@@ -10,6 +10,7 @@ from typing import Any
 
 import pytest
 from fake_server import (
+    MESSAGE_START,
     Barrier,
     FakeServer,
     anthropic_reply,
@@ -20,7 +21,7 @@ from fake_server import (
     responses_reasoning,
     responses_reply,
 )
-from real_pi import FIXTURES, VERSION, run_pi
+from real_pi import FIXTURES, run_pi
 from test_cli import PPI, run
 from test_sessions import Entry, read
 
@@ -244,6 +245,102 @@ def test_command_explains_a_missing_session(args: list[str], reason: str) -> Non
     assert "Traceback" not in failed.stderr
 
 
+@pytest.mark.parametrize("how", ["closed", "bytes", "huge"])
+def test_command_survives_an_answer_that_is_none(server: FakeServer, how: str) -> None:
+    server.reply(*anthropic_reply("A"))
+    assert run("-p", "one").returncode == 0
+    (info,) = list_sessions()
+    typed = {"closed": b"", "bytes": b"\xff\n", "huge": b"1" * 5000 + b"\n"}[how]
+    close = "<&-" if how == "closed" else ""
+    for args in (["-r"], ["--fork", info.id]):
+        done = subprocess.run(
+            ["sh", "-c", f'exec "$@" {close}', "sh", PPI, *args, "-p", "two"],
+            # Whatever the machine uses, so that the bytes cannot be decoded.
+            env={**os.environ, "LC_ALL": "en_US.UTF-8", "PYTHONUTF8": "0"},
+            input=typed,
+            check=False,
+            capture_output=True,
+            timeout=30,
+        )
+        assert done.returncode == 1
+        assert b"was chosen. Enter a number" in done.stderr
+        assert b"Traceback" not in done.stderr
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("option", ["--session", "--fork", "--import"])
+def test_command_refuses_an_empty_name(server: FakeServer, option: str) -> None:
+    server.reply(*anthropic_reply("A"))
+    assert run("-p", "one").returncode == 0
+    refused = run(option, "", "-p", "two", typed="1\n")
+    assert refused.returncode == 2
+    assert f"{option}: must not be empty" in refused.stderr
+    assert len(server.requests) == 1
+
+
+def test_text_of_an_import_cannot_control_the_terminal(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    evil = "m\x1b]0;title\x07\x9b2J"
+    known = {"provider": "openai", "model": evil}
+    entry = answer(text("Hello"), **known)
+    source = write(tmp_path / "a\x1b[2Jb.jsonl", user("Hi"), entry)
+    address = {"openai": {"baseUrl": f"{server.url}/v1"}}
+    settings = tmp_path / "home" / ".ppi" / "settings.json"
+    settings.parent.mkdir()
+    settings.write_text(json.dumps({"providers": address}), encoding="utf-8")
+    server.reply(*responses_reply(responses_message("msg_1", "Sure")))
+    warned = run("--import", str(source), "-p", "Go on")
+    assert (warned.returncode, warned.stdout) == (0, "Sure\n")
+    assert "prices of openai/m?]0;title??2J are" in warned.stderr
+    import_session(source)
+    several = run("--session", "abc", "-p", "Hi")
+    assert "a?[2Jb-1.jsonl\n" in several.stderr
+    entry["message"]["provider"] = evil
+    other = write(tmp_path / "c.jsonl", user("Hi"), entry)
+    unknown = run("--import", str(other), "-p", "Hi")
+    broken = write(tmp_path / "d.jsonl", user("Hi"), id="x", cwd="/gone\x1b[2J")
+    broken.write_text('{"type":"session","id":"\x1b"}', encoding="utf-8")
+    missing = run("--import", str(broken), "-p", "Hi")
+    for done in (warned, several, unknown, missing):
+        assert not {"\x1b", "\x07", "\x9b"} & set(done.stderr)
+        assert "Traceback" not in done.stderr
+
+
+async def test_path_with_a_nul_byte_is_explained() -> None:
+    for use in (session_info, fork_session, import_session):
+        with pytest.raises(SessionFileError, match="Could not open"):
+            use("a\0b.jsonl")
+    with pytest.raises(SessionFileError, match="Could not open"):
+        await create_agent_session(session_file="a\0b.jsonl")
+
+
+async def test_listing_skips_what_is_not_a_file(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    os.mkfifo(path.with_name("pipe.jsonl"))
+    # Such as import leaves behind if it is killed.
+    path.with_name("empty.jsonl").touch()
+    server.reply(*anthropic_reply("Two"))
+    assert run("-c", "-p", "b").stdout == "Two\n"
+    assert [info.path for info in list_sessions()] == [path]
+
+
+async def test_unreadable_latest_session_is_not_passed_over(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    before = path.read_bytes()
+    latest = path.with_name("latest.jsonl")
+    latest.write_text('{"type":"sess', encoding="utf-8")
+    failed = run("-c", "-p", "b")
+    assert (failed.returncode, failed.stdout) == (1, "")
+    assert f"{latest} is not a session" in failed.stderr
+    assert "--resume" in failed.stderr
+    assert path.read_bytes() == before
+    server.reply(*anthropic_reply("Two"))
+    assert run("--resume", "-p", "b", typed="1\n").stdout == "Two\n"
+
+
 async def test_name_is_stored_as_in_pi(server: FakeServer) -> None:
     server.reply(*anthropic_reply("Hello"))
     async with await create_agent_session() as session:
@@ -328,6 +425,91 @@ async def test_only_the_users_messages_can_be_forked(server: FakeServer) -> None
     assert [info.path for info in list_sessions()] == [source]
 
 
+@pytest.mark.parametrize("cut", [b"", b"\n", b'\n{"type":"mess'])
+async def test_whole_session_can_be_forked(
+    server: FakeServer, tmp_path: Path, cut: bytes
+) -> None:
+    """Also with other branches, and with what ppi cannot read."""
+    source = write(
+        tmp_path / "pi.jsonl",
+        user("Hi"),
+        answer(text("Hello")),
+        user("Other branch"),
+        {"parentId": "e2", **user("More")},
+        answer(text("Sure")),
+        cwd="/gone/away",
+    )
+    source.write_bytes(source.read_bytes().removesuffix(b"\n") + cut)
+    before = source.read_bytes()
+    fork = fork_session(source)
+    header, *lines = fork.read_bytes().split(b"\n")
+    assert lines == before.split(b"\n")[1:]
+    assert json.loads(header)["parentSession"] == str(source)
+    assert json.loads(header)["cwd"] == os.getcwd()
+    server.reply(*anthropic_reply("Yes"))
+    await talk("Go on", file=fork)
+    assert [turn[1] for turn in conversation(server)] == [
+        *("Hi", "Hello", "More", "Sure", "Go on")
+    ]
+    assert source.read_bytes() == before
+
+
+def test_command_forks_the_whole_session(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    run("-p", "a")
+    (source,) = list_sessions()
+    server.reply(*anthropic_reply("Two"))
+    forked = run("--fork", source.id, "-p", "b", typed="2\n")
+    assert (forked.returncode, forked.stdout) == (0, "Two\n")
+    assert "   2  (the whole session)\n" in forked.stderr
+    assert conversation(server) == [("user", "a"), ("assistant", "One"), ("user", "b")]
+
+
+@pytest.mark.parametrize(
+    "why", ["unknown model", "no key", "settings", "own model", "no key, but a name"]
+)
+@pytest.mark.parametrize("option", ["--fork", "--import"])
+def test_failed_command_leaves_no_copy(
+    server: FakeServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    option: str,
+    why: str,
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    assert run("-p", "a").returncode == 0
+    (latest,) = list_sessions()
+    folder = latest.path.parent
+    author = {"provider": "gone"} if why == "own model" else {}
+    entries = [user("Hi"), answer(text("Hello"), **author), user("More")]
+    source = write(tmp_path / "pi.jsonl", *entries)
+    args = ["--model", "nope"] if why == "unknown model" else []
+    if why.startswith("no key"):
+        monkeypatch.delenv("ANTHROPIC_API_KEY")
+    if "name" in why:
+        args = ["--name", "x"]
+    if why == "settings":
+        (tmp_path / "home" / ".ppi" / "settings.json").write_text("{", "utf-8")
+    before = {path: path.read_bytes() for path in folder.iterdir()}
+    for _ in range(2):
+        failed = run(option, str(source), *args, "-p", "x", typed="2\n")
+        assert (failed.returncode, failed.stdout) == (1, "")
+        assert "Traceback" not in failed.stderr
+        assert {path: path.read_bytes() for path in folder.iterdir()} == before
+    assert source.exists()
+
+
+def test_copy_stays_once_the_prompt_is_part_of_it(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    source = write(tmp_path / "pi.jsonl", user("Hi"), answer(text("Hello")))
+    server.reply(MESSAGE_START)
+    failed = run("--import", str(source), "-p", "Go on")
+    assert failed.returncode == 1
+    (info,) = list_sessions()
+    assert list(info.user_messages.values()) == ["Hi", "Go on"]
+
+
 def test_command_forks_from_a_chosen_message(server: FakeServer) -> None:
     for reply in ("One", "Two", "Three"):
         server.reply(*anthropic_reply(reply))
@@ -337,7 +519,9 @@ def test_command_forks_from_a_chosen_message(server: FakeServer) -> None:
     before = source.path.read_bytes()
     forked = run("--fork", source.id, "-p", "c", typed="2\n")
     assert (forked.returncode, forked.stdout) == (0, "Three\n")
-    assert forked.stderr == "   1  a\n   2  b\nNumber of the message: "
+    assert forked.stderr == (
+        "   1  a\n   2  b\n   3  (the whole session)\nNumber of the message: "
+    )
     assert conversation(server) == [("user", "a"), ("assistant", "One"), ("user", "c")]
     assert source.path.read_bytes() == before
 
@@ -399,6 +583,42 @@ async def test_import_converts_the_copy_only(
             if original.get("message") == custom:
                 original = {"type": "message", "message": {**custom, "role": "custom"}}
             assert original.items() <= entry.items()
+
+
+@pytest.mark.parametrize("version", [1, 2])
+async def test_number_that_json_cannot_hold_becomes_null(
+    server: FakeServer, tmp_path: Path, version: int
+) -> None:
+    source = write(tmp_path / "old.jsonl", user("Hi", big=7), version=version)
+    if version == 2:
+        source = write(
+            source, {"id": "e1", "parentId": None, **user("Hi", big=7)}, version=2
+        )
+    data = source.read_text("utf-8").replace("7}", "[1e999, -1e999, 1.5]}")
+    source.write_text(data, encoding="utf-8")
+    copy = import_session(source)
+    assert '"big":[null,null,1.5]' in copy.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("change", ["{}/", "{}/../{name}", "/{}", "{}/./"])
+async def test_directory_of_an_import_is_normalized(
+    server: FakeServer, tmp_path: Path, change: str
+) -> None:
+    cwd = change.format(os.getcwd(), name=Path.cwd().name)
+    source = write(tmp_path / "pi.jsonl", user("Hi"), cwd=cwd)
+    await ask(server, source)
+    (info,) = list_sessions()
+    assert info.cwd == os.getcwd()
+    assert f"<cwd>\n{os.getcwd()}\n</cwd>" in server.requests[-1].body["system"]
+
+
+async def test_directory_of_an_import_may_be_a_link(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    link = tmp_path / "link"
+    link.symlink_to(os.getcwd())
+    source = write(tmp_path / "pi.jsonl", user("Hi"), cwd=f"{link}/")
+    assert session_info(import_session(source)).cwd == str(link)
 
 
 async def test_second_import_does_not_replace_the_first(tmp_path: Path) -> None:
@@ -578,6 +798,18 @@ async def test_changes_of_the_prompt_add_up(server: FakeServer, tmp_path: Path) 
         assert message["content"] == "Extra"
         assert message["sections"] == {"two": "2", "three": "3"}
         assert message.get("toolsAdded") == []
+
+
+@pytest.mark.parametrize("blank", ["", " \n", None])
+async def test_user_speaks_first_also_after_a_blank_message(
+    server: FakeServer, tmp_path: Path, blank: str | None
+) -> None:
+    source = write(tmp_path / "pi.jsonl", user(blank), answer(text("Hello")))
+    messages = await ask(server, source)
+    assert messages == [
+        ("user", "(The start of this conversation is not available.)"),
+        *(("assistant", "Hello"), ("user", "Go on")),
+    ]
 
 
 async def test_images_become_a_note(server: FakeServer, tmp_path: Path) -> None:
@@ -930,6 +1162,38 @@ async def test_half_written_last_line_stays_and_harms_nothing(
     ]
 
 
+@pytest.mark.parametrize(
+    ("end", "lost"),
+    [
+        *((b"", 0), (b'{"type":"me', 0), (b'{"type":"me\n', 1)),
+        *((b'{"type":"me\n{"ty', 2), (b'{"type":"me\n\n{"ty\n', 2)),
+    ],
+)
+@pytest.mark.parametrize("option", ["-c", "--import"])
+async def test_unreadable_end_is_reported(
+    server: FakeServer, tmp_path: Path, end: bytes, lost: int, option: str
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    with path.open("ab") as file:
+        file.write(end)
+    args = [option]
+    if option == "--import":
+        path = path.rename(tmp_path / "moved.jsonl")
+        args.append(str(path))
+    before = path.read_bytes()
+    server.reply(*anthropic_reply("Two"))
+    done = run(*args, "-p", "b")
+    assert (done.returncode, done.stdout) == (0, "Two\n")
+    assert ("cannot be read" in done.stderr) == bool(lost)
+    if lost:
+        assert f"the last {lost} " in done.stderr
+    assert path.read_bytes().startswith(before)
+    # It is said once: from now on something readable follows.
+    server.reply(*anthropic_reply("Three"))
+    assert run("-c", "-p", "c").stderr == ""
+
+
 async def test_missing_last_newline_is_added(server: FakeServer) -> None:
     server.reply(*anthropic_reply("One"))
     path = await talk("a")
@@ -952,6 +1216,8 @@ async def test_damage_in_the_middle_is_not_passed_over(server: FakeServer) -> No
         await create_agent_session(session_file=path)
     with pytest.raises(SessionFileError, match="damaged"):
         import_session(path)
+    with pytest.raises(SessionFileError, match="damaged"):
+        fork_session(path)
     first, last = session_info(path).user_messages
     with pytest.raises(SessionFileError, match="damaged"):
         fork_session(path, last)
@@ -1082,22 +1348,9 @@ async def test_resumed_session_must_be_saved(server: FakeServer) -> None:
 # The real pi
 
 
-@pytest.fixture
-def pi(server: FakeServer, tmp_path: Path) -> tuple[str, Path]:
-    found = shutil.which("pi")
-    if not found:
-        pytest.skip(f"pi {VERSION} is not installed")
-    home = tmp_path / "pi"
-    home.mkdir()
-    version = run_pi(found, home, home, server, "--version").strip()
-    if version != VERSION:
-        pytest.skip(f"needs pi {VERSION}, found {version}")
-    return found, home
-
-
 @pytest.mark.parametrize("fixture", ["text", "tool"])
 async def test_pi_and_ppi_take_turns(
-    server: FakeServer, tmp_path: Path, pi: tuple[str, Path], fixture: str
+    server: FakeServer, tmp_path: Path, pi: tuple[Path, Path], fixture: str
 ) -> None:
     project = tmp_path / "project"
     recorded = (FIXTURES / f"{fixture}.jsonl").read_text(encoding="utf-8")

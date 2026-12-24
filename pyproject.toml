@@ -27,7 +27,7 @@ ignore = ["E501"]  # the formatter handles line length
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
-addopts = ["--strict-config", "--strict-markers"]
+addopts = ["--strict-config", "--strict-markers", "-rs"]
 filterwarnings = ["error"]
 strict_xfail = true
 timeout = 60

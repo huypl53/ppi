@@ -477,7 +477,7 @@ def output_limit(limit: int, window: int | None, messages: list[Message]) -> int
                 input_ += (len(_compact(tools)) + 3) // 4
         elif message["role"] == "assistant":
             # What the provider counted last includes everything before it.
-            if message["stopReason"] != "error" and message["usage"]["totalTokens"]:
+            if message["usage"]["totalTokens"]:
                 input_ = message["usage"]["totalTokens"]
                 continue
             texts = [

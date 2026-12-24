@@ -298,24 +298,31 @@ def _valid(messages: list[Message]) -> list[Message]:
             calls = [] if failed else list(zip(before, _call_ids(message), strict=True))
             place = len(result) + 1
         result.append(message)
-    sent = (m for m in result if m["role"] == "user" or not _failed(m))
-    if (first := next(sent, None)) and first["role"] == "assistant":
-        # Anthropic wants the user to speak first.
-        note = "(The start of this conversation is not available.)"
-        result.insert(0, _user([_block(note)], first["timestamp"]))
     if any(message["role"] == "system" for message in messages):
         result.insert(0, current_system_message(messages))
     return result
 
 
+def with_user_first(messages: list[Message]) -> list[Message]:
+    """The conversation with a note at its start if the assistant would speak first.
+
+    Anthropic refuses that. Blank messages do not count, because they are not sent.
+    """
+    for message in messages:
+        if message["role"] == "assistant":
+            system = [
+                message for message in messages[:1] if message["role"] == "system"
+            ]
+            note = _block("(The start of this conversation is not available.)")
+            user = _user([note], message["timestamp"])
+            return [*system, user, *messages[len(system) :]]
+        if message["role"] == "user" and content_text(message["content"]).strip():
+            break
+    return messages
+
+
 def _call_ids(answer: AssistantMessage) -> list[str]:
     return [block["id"] for block in answer["content"] if block["type"] == "toolCall"]
-
-
-def _failed(message: Message) -> bool:
-    return message["role"] == "assistant" and (
-        message["stopReason"] in ("error", "aborted")
-    )
 
 
 def _answer_block(raw: Entry) -> Entry | None:

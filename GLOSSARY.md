@@ -33,7 +33,7 @@ One immutable record in a **Session**, linked to its parent **Entry**. A message
 _Avoid_: Event, line
 
 **Fork**:
-A new **Session** that starts with a copy of another one, up to a chosen message of the user, and names it as its parent.
+A new **Session** that starts with a copy of another one, whole or up to a chosen message of the user, and names it as its parent.
 _Avoid_: Branch, clone
 
 **Import**:

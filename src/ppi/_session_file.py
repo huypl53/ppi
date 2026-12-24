@@ -2,13 +2,16 @@
 
 import fcntl
 import json
+import math
 import os
 import re
+import stat
 import tempfile
 import uuid
 from collections.abc import Iterator
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from itertools import takewhile
 from pathlib import Path
 from typing import NoReturn
 
@@ -28,7 +31,11 @@ class SessionInfo:
     name: str | None
     modified: datetime
     user_messages: dict[str, str]
-    """The text of the user's messages, by entry ID. `fork_session` takes such an ID."""
+    """The text of the user's messages, by entry ID. `fork_session` takes such an ID.
+
+    They are of all branches, so not all of them need to be part of the conversation
+    that goes on.
+    """
 
 
 def list_sessions() -> Iterator[SessionInfo]:
@@ -37,13 +44,7 @@ def list_sessions() -> Iterator[SessionInfo]:
     Each file is read when it is its turn. One that is not a session is left out.
     """
     cwd = current_directory()
-    found: list[tuple[int, Path]] = []
-    for path in _folder(cwd).glob("*.jsonl"):
-        try:
-            found.append((path.stat().st_mtime_ns, path))
-        except OSError:
-            continue
-    for _, path in sorted(found, reverse=True):
+    for path in _files(cwd):
         try:
             info = session_info(path)
         except SessionFileError:
@@ -51,6 +52,41 @@ def list_sessions() -> Iterator[SessionInfo]:
         # Different directories can share a folder: pi's name for it is not unique.
         if info.cwd == cwd:
             yield info
+
+
+def latest_session() -> SessionInfo | None:
+    """The first of `list_sessions`, but one that cannot be read is an error.
+
+    Otherwise an older conversation would go on, and nobody would know.
+    """
+    cwd = current_directory()
+    for path in _files(cwd):
+        try:
+            info = session_info(path)
+        except SessionFileError as error:
+            raise SessionFileError(
+                f"The latest session of this directory cannot be used. {error} Move "
+                "the file away, or choose another session: use --resume, or "
+                "list_sessions() in the SDK."
+            ) from error
+        if info.cwd == cwd:
+            return info
+    return None
+
+
+def _files(cwd: str) -> list[Path]:
+    """What can be a session of the directory, latest first."""
+    found: list[tuple[int, Path]] = []
+    for path in _folder(cwd).glob("*.jsonl"):
+        try:
+            status = path.stat()
+        except OSError:
+            continue
+        # Reading a pipe would wait forever. An empty file is all that is left if ppi
+        # is killed while it creates one.
+        if stat.S_ISREG(status.st_mode) and status.st_size:
+            found.append((status.st_mtime_ns, path))
+    return [path for _, path in sorted(found, reverse=True)]
 
 
 def session_info(path: str | os.PathLike[str]) -> SessionInfo:
@@ -67,7 +103,7 @@ def session_info(path: str | os.PathLike[str]) -> SessionInfo:
     return SessionInfo(
         path=path,
         id=str(stored.header["id"]),
-        cwd=str(stored.header.get("cwd", "")),
+        cwd=_normalized(str(stored.header.get("cwd", ""))),
         name=session_name(entries),
         modified=datetime.fromtimestamp(stored.modified, UTC),
         user_messages={
@@ -78,8 +114,8 @@ def session_info(path: str | os.PathLike[str]) -> SessionInfo:
     )
 
 
-def fork_session(source: str | os.PathLike[str], entry_id: str) -> Path:
-    """Copy a session up to one of the user's messages, and return the new file.
+def fork_session(source: str | os.PathLike[str], entry_id: str | None = None) -> Path:
+    """Copy a session, whole or up to a message of the user, and return the new file.
 
     As in pi, the message itself is left out, so that another one can take its place.
     The copy belongs to the current directory and names its parent. The source, which
@@ -88,17 +124,25 @@ def fork_session(source: str | os.PathLike[str], entry_id: str) -> Path:
     source = Path(source).absolute()
     stored = _read(source)
     _migrate(stored)
-    by_id = stored.by_id()
-    if entry_id not in by_id or not _is_user_message(by_id[entry_id][1]):
-        raise SessionFileError(
-            f"{source} has no user message with the ID {entry_id!r}. "
-            "session_info() lists them."
-        )
     # The entries stay as they are, with their IDs and with fields ppi does not know.
-    kept = [line + b"\n" for line, _ in stored.branch(entry_id)[:-1]]
-    cwd = current_directory()
-    path, header = _new_session(cwd, parentSession=str(source))
-    return _create(path, header + b"".join(kept))
+    if entry_id is None:
+        stored.branch(stored.leaf())
+        stored.lines = [
+            (line, entry)
+            for line, entry in stored.lines
+            if not (entry and entry.get("type") == "session")
+        ]
+        kept = stored.data() if stored.lines else b""
+    else:
+        by_id = stored.by_id()
+        if entry_id not in by_id or not _is_user_message(by_id[entry_id][1]):
+            raise SessionFileError(
+                f"{source} has no user message with the ID {entry_id!r}. "
+                "session_info() lists them."
+            )
+        kept = b"".join(line + b"\n" for line, _ in stored.branch(entry_id)[:-1])
+    path, header = _new_session(current_directory(), parentSession=str(source))
+    return _create(path, header + kept)
 
 
 def import_session(source: str | os.PathLike[str]) -> Path:
@@ -124,6 +168,7 @@ class SessionFile:
     def __init__(self, path: Path, cwd: str) -> None:
         self.path = path
         self.cwd = cwd
+        self.lost_lines = 0
         self._descriptor: int | None = None
         self._size = 0
         self._ids: set[str] = set()
@@ -147,7 +192,7 @@ class SessionFile:
         """
         try:
             path = Path(path).resolve(strict=True)
-        except OSError as error:
+        except (OSError, ValueError) as error:
             _cannot_read(Path(path), error)
         own = _sessions().resolve()
         if not path.is_relative_to(own):
@@ -178,6 +223,7 @@ class SessionFile:
             raise
         file._descriptor = descriptor
         file._size = stored.size
+        file.lost_lines = stored.lost_lines()
         if not stored.ends_with_newline:
             # A crash can leave half a line. It stays, and the next entry gets its own.
             file._unsaved = b"\n"
@@ -324,8 +370,18 @@ class _Stored:
             leaf = str(parent) if parent else None
         return found[::-1]
 
+    def lost_lines(self) -> int:
+        """How many lines at the end cannot be read, apart from what a crash leaves.
+
+        That is a single line without its line break.
+        """
+        lost = sum(1 for _ in takewhile(lambda line: not line[1], reversed(self.lines)))
+        return lost if lost > 1 or self.ends_with_newline else 0
+
     def data(self) -> bytes:
-        return b"\n".join([*(line for line, _ in self.lines), b""])
+        # Without its line break, half a line is still known as what a crash left.
+        end = b"\n" if self.ends_with_newline else b""
+        return b"\n".join(line for line, _ in self.lines) + end
 
 
 def _read(path: Path) -> _Stored:
@@ -333,7 +389,7 @@ def _read(path: Path) -> _Stored:
         with path.open("rb") as file:
             modified = os.fstat(file.fileno()).st_mtime
             data = file.read()
-    except OSError as error:
+    except (OSError, ValueError) as error:
         _cannot_read(path, error)
     lines = [(line, _parse(line)) for line in data.split(b"\n") if line.strip()]
     header = next((entry for _, entry in lines if entry), {})
@@ -347,18 +403,27 @@ def _read(path: Path) -> _Stored:
     )
 
 
-def _cannot_read(path: Path, error: OSError) -> NoReturn:
-    raise SessionFileError(
-        f"Could not open the session {path}: {error.strerror or error}."
-    ) from error
+def _cannot_read(path: Path, error: OSError | ValueError) -> NoReturn:
+    # A ValueError is about a NUL byte in the path.
+    reason = getattr(error, "strerror", None) or error
+    raise SessionFileError(f"Could not open the session {path}: {reason}.") from error
 
 
 def _parse(line: bytes) -> Entry | None:
     try:
-        entry = json.loads(line.decode("utf-8", "replace"), parse_constant=_not_json)
+        entry = json.loads(
+            line.decode("utf-8", "replace"),
+            parse_float=_number,
+            parse_constant=_not_json,
+        )
     except (ValueError, RecursionError):
         return None
     return entry if isinstance(entry, dict) else None
+
+
+def _number(text: str) -> float | None:
+    """As in pi, null for a number like 1e999, which is Infinity and cannot be saved."""
+    return number if math.isfinite(number := float(text)) else None
 
 
 def _not_json(name: str) -> NoReturn:
@@ -399,12 +464,21 @@ def _migrate(stored: _Stored) -> None:
 
 def _directory(stored: _Stored) -> str:
     cwd = stored.header.get("cwd")
-    if isinstance(cwd, str) and os.path.isabs(cwd) and os.path.isdir(cwd):
-        return cwd
+    if isinstance(cwd, str) and os.path.isabs(cwd):
+        if os.path.isdir(normalized := _normalized(cwd)):
+            return normalized
     raise SessionFileError(
         f"The directory of the session {stored.path} does not exist: {cwd!r}. Create it, "
         "or fork the session, which moves it to the current directory."
     )
+
+
+def _normalized(cwd: str) -> str:
+    """As in pi, without "..", and with links left as they are."""
+    if not os.path.isabs(cwd):
+        return cwd
+    # Two slashes at the start would stay.
+    return "/" + os.path.normpath(cwd).lstrip("/")
 
 
 def current_directory() -> str:

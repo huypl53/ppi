@@ -315,7 +315,7 @@ def _to_input(messages: list[Message], model: Model) -> list[dict[str, Any]]:
                     "output": text or "(no tool output)",
                 }
             )
-        elif message["stopReason"] != "error":
+        else:
             result += _to_items(message["content"], model, sent)
     return result
 

@@ -4,6 +4,7 @@ import io
 import os
 import signal
 import sys
+from contextlib import suppress
 from importlib.metadata import version
 from pathlib import Path
 
@@ -15,6 +16,7 @@ from ppi import (
     create_agent_session,
     fork_session,
     import_session,
+    latest_session,
     list_sessions,
     load_settings,
     session_info,
@@ -49,17 +51,21 @@ def main() -> int:
     sessions.add_argument(
         "--session",
         metavar="PATH|ID",
+        type=_not_empty,
         help="continue this session, where the start of an ID is enough",
     )
     sessions.add_argument(
         "--fork",
         metavar="PATH|ID",
-        help="choose a message of this session, and go on in a new one from before it",
+        type=_not_empty,
+        help="choose a message of this session, and go on in a new one from before it, "
+        "or copy the whole session",
     )
     sessions.add_argument(
         "--import",
         dest="source",
         metavar="PATH",
+        type=_not_empty,
         help="copy a session of pi, and continue the copy",
     )
     parser.add_argument("-n", "--name", help="name the session, to find it later")
@@ -86,6 +92,7 @@ def main() -> int:
             _print_answer(
                 args.prompt,
                 session_file=_session_file(args),
+                is_copy=args.source is not None or args.fork is not None,
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
@@ -93,26 +100,31 @@ def main() -> int:
             )
         )
     except PpiError as error:
-        print(error, file=sys.stderr)
+        _report(str(error))
     except BrokenPipeError:
         # The reader has gone. Python would fail again when it flushes stdout at exit.
         os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
     return 1
 
 
+def _not_empty(value: str) -> str:
+    # An empty variable in a script must not start a new session without a word.
+    if not value:
+        raise argparse.ArgumentTypeError("must not be empty")
+    return value
+
+
 def _session_file(args: argparse.Namespace) -> Path | None:
     """The session to continue, or None for a new one."""
-    if args.source:
+    if args.source is not None:
         return import_session(args.source)
-    if args.session:
+    if args.session is not None:
         return _find_session(args.session)
-    if args.fork:
+    if args.fork is not None:
         info = session_info(_find_session(args.fork))
-        messages = list(info.user_messages.items())
-        if not messages:
-            raise PpiError(f"{info.path} has no message to fork from.")
-        index = _choose("message", [_one_line(text) for _, text in messages])
-        return fork_session(info.path, messages[index][0])
+        options = [_one_line(text) for text in info.user_messages.values()]
+        index = _choose("message", [*options, "(the whole session)"])
+        return fork_session(info.path, [*info.user_messages, None][index])
     if args.resume:
         found = list(list_sessions())
         if not found:
@@ -120,7 +132,7 @@ def _session_file(args: argparse.Namespace) -> Path | None:
         # The latest one last, where the user is looking.
         found.reverse()
         return found[_choose("session", [_title(info) for info in found])].path
-    if args.latest and (latest := next(list_sessions(), None)):
+    if args.latest and (latest := latest_session()):
         return latest.path
     return None
 
@@ -150,8 +162,16 @@ def _title(info: SessionInfo) -> str:
 
 def _one_line(text: str) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    line = " ".join(text[:500].split())[:80]
-    return "".join(char if char.isprintable() else "?" for char in line)
+    return _printable(" ".join(text[:500].split())[:80])
+
+
+def _printable(text: str) -> str:
+    return "".join(char if char.isprintable() else "?" for char in text)
+
+
+def _report(text: str) -> None:
+    """Show an error or a warning, which can quote a server or an imported file."""
+    print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
 
 
 def _choose(what: str, options: list[str]) -> int:
@@ -160,11 +180,12 @@ def _choose(what: str, options: list[str]) -> int:
         print(f"{number:4}  {option}", file=sys.stderr)
     print(f"Number of the {what}: ", end="", file=sys.stderr, flush=True)
     try:
-        answer = sys.stdin.readline().strip()
-    except KeyboardInterrupt:
-        answer = ""
-    if answer.isdecimal() and 1 <= int(answer) <= len(options):
-        return int(answer) - 1
+        # It is None if it was closed.
+        chosen = int(sys.stdin.readline()) if sys.stdin else 0
+    except (KeyboardInterrupt, OSError, ValueError):
+        chosen = 0
+    if 1 <= chosen <= len(options):
+        return chosen - 1
     raise PpiError(f"No {what} was chosen. Enter a number from 1 to {len(options)}.")
 
 
@@ -172,6 +193,7 @@ async def _print_answer(
     prompt: str,
     *,
     session_file: Path | None,
+    is_copy: bool,
     name: str | None,
     model: str | None,
     persist: bool,
@@ -194,6 +216,7 @@ async def _print_answer(
         return await _run_prompt(
             prompt,
             session_file=session_file,
+            is_copy=is_copy,
             name=name,
             model=model,
             persist=persist,
@@ -209,37 +232,57 @@ async def _run_prompt(
     prompt: str,
     *,
     session_file: Path | None,
+    is_copy: bool,
     name: str | None,
     model: str | None,
     persist: bool,
     show_usage: bool,
 ) -> int:
-    async with await create_agent_session(
-        model=model,
-        settings=load_settings(),
-        persist=persist,
-        session_file=session_file,
-    ) as session:
-        if name is not None:
-            session.set_name(name)
-        if session.model.cost is None:
-            print(
-                f"Warning: the prices of {session.model.provider}/{session.model.id} "
-                "are not known, so its cost is recorded as zero. Set them in "
-                "~/.ppi/settings.json.",
-                file=sys.stderr,
-            )
-        session.subscribe(_print_event)
-        await session.prompt(prompt)
-        answer = session.messages[-1]
-        if show_usage:
-            print(
-                _describe(session.usage, session.model.cost is not None),
-                file=sys.stderr,
-            )
+    has_started = False
+
+    def note_start(event: AgentEvent) -> None:
+        nonlocal has_started
+        if event["type"] == "message_end" and event["message"]["role"] == "user":
+            has_started = True
+
+    try:
+        async with await create_agent_session(
+            model=model,
+            settings=load_settings(),
+            persist=persist,
+            session_file=session_file,
+        ) as session:
+            if name is not None:
+                session.set_name(name)
+            if session.model.cost is None:
+                _report(
+                    f"Warning: the prices of {session.model.provider}/{session.model.id} "
+                    "are not known, so its cost is recorded as zero. Set them in "
+                    "~/.ppi/settings.json."
+                )
+            if session.lost_lines:
+                _report(
+                    f"Warning: the last {session.lost_lines} line(s) of "
+                    f"{session.session_file} cannot be read. They stay there, but the "
+                    "conversation goes on without them."
+                )
+            session.subscribe(_print_event)
+            session.subscribe(note_start)
+            await session.prompt(prompt)
+            answer = session.messages[-1]
+            if show_usage:
+                print(
+                    _describe(session.usage, session.model.cost is not None),
+                    file=sys.stderr,
+                )
+    finally:
+        if is_copy and session_file and not has_started:
+            # It would be the latest session, and hold nothing that its source lacks.
+            with suppress(OSError):
+                os.unlink(session_file)
     if answer["role"] == "assistant":
         if answer["stopReason"] == "error":
-            print(answer.get("errorMessage"), file=sys.stderr)
+            _report(answer.get("errorMessage", ""))
             return 1
         if answer["stopReason"] == "length":
             print(

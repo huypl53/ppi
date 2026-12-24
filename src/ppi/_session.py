@@ -15,6 +15,7 @@ from ppi._context import (
     restore,
     system_change,
     with_one_system_message,
+    with_user_first,
 )
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
@@ -178,6 +179,15 @@ class AgentSession:
         return self._file.path if self._file else None
 
     @property
+    def lost_lines(self) -> int:
+        """How many lines at the end of the file could not be read when it was opened.
+
+        They stay in the file, but the conversation goes on without them, so warn your
+        users. Half a line at the very end is not counted: a crash can leave one.
+        """
+        return self._file.lost_lines if self._file else 0
+
+    @property
     def last_assistant_text(self) -> str | None:
         """The text of the latest answer, or None if there is no answer yet."""
         for message in reversed(self._messages):
@@ -298,7 +308,8 @@ class AgentSession:
             model, key = self._model, self._key
             provider = PROVIDERS[model.api]
             messages = with_one_system_message(self._messages)
-            messages = for_model(_tools.with_missing_results(messages), model)
+            messages = with_user_first(_tools.with_missing_results(messages))
+            messages = for_model(messages, model)
             stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):
                 async for event in stream:

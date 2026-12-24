@@ -239,8 +239,6 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     for message in messages:
         if message["role"] == "system":
             continue
-        if message["role"] == "assistant" and message["stopReason"] == "error":
-            continue
         if message["role"] == "toolResult":
             # The results of one reply belong in one message.
             if not tool_results:

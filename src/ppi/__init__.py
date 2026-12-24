@@ -6,6 +6,7 @@ from ppi._session_file import (
     SessionInfo,
     fork_session,
     import_session,
+    latest_session,
     list_sessions,
     session_info,
 )
@@ -58,6 +59,7 @@ __all__ = [
     "create_agent_session",
     "fork_session",
     "import_session",
+    "latest_session",
     "list_sessions",
     "load_settings",
     "session_info",

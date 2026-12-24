@@ -8,5 +8,5 @@ Sessions use pi's JSONL v3 format as written by pi 1.11.0, so pi can open files 
 - We cannot add new entry types freely. Extension data goes in `custom` entries.
 - Sessions live in our own directory, `~/.ppi/sessions/`, with pi's folder and file names. Unlike pi, we let only the owner read them. Pi's sessions are imported as copies, never modified in place.
 - We only append to files in that directory, one process at a time, under a lock. Pi does not know the lock, so we also refuse to append to a file that has changed since we opened it.
-- Where pi quietly loses the beginning of a conversation because an entry in the middle is damaged, we refuse to continue the file. It can still be forked from before the damage.
+- Where pi quietly loses the beginning of a conversation because an entry in the middle is damaged, we refuse to continue the file. It can still be forked from before the damage. Unreadable lines at the end only cause a warning, and none if it is the one half line that a crash leaves.
 - Pi's format does not show what extensions changed: a rewritten tool input runs while the session keeps the model's original. We record such changes in `custom` entries of type `ppi.audit`, which pi ignores. They explain what happened but do not prove it, because an extension can edit the file.

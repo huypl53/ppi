@@ -305,7 +305,7 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
                     "content": text or "(no tool output)",
                 }
             )
-        elif message["stopReason"] != "error":
+        else:
             text = "".join(
                 block["text"] for block in message["content"] if block["type"] == "text"
             )

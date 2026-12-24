@@ -2,6 +2,8 @@
 
 `uv run python tests/real_pi.py` installs it from npm in a temporary directory and
 generates the files in `tests/fixtures/pi-1.11.0/` again. No test needs that.
+
+The tests that run pi look for it with `find_pi`, and are skipped without it.
 """
 
 import json
@@ -22,9 +24,23 @@ VERSION = "1.11.0"
 FIXTURES = Path(__file__).parent / "fixtures" / f"pi-{VERSION}"
 
 
-def run_pi(
-    pi: str | Path, home: Path, project: Path, server: FakeServer, *args: str
-) -> str:
+def find_pi() -> Path | None:
+    """The file to run with Node.js, if there is one.
+
+    Never the `pi` of the PATH, which can be a launcher inside the real `~/.pi`.
+    """
+    if chosen := os.environ.get("PPI_TEST_PI"):
+        return Path(chosen)
+    git = ["git", "rev-parse", "--path-format=absolute", "--git-common-dir"]
+    found = subprocess.run(
+        git, cwd=Path(__file__).parent, capture_output=True, check=False, text=True
+    )
+    package = Path(f"../../pi-dev/pi-{VERSION}-npm/pi-coding-agent/dist/bundle/cli.js")
+    path = Path(found.stdout.strip(), package)
+    return path if found.returncode == 0 and path.exists() else None
+
+
+def run_pi(pi: Path, home: Path, project: Path, server: FakeServer, *args: str) -> str:
     """Run pi with a temporary home, and check that it only talked to the server."""
     agent = home / "pi-agent"
     agent.mkdir(exist_ok=True)
@@ -34,7 +50,7 @@ def run_pi(
     )
     before = len(server.requests)
     result = subprocess.run(
-        [pi, *args],
+        ["node", pi, *args],
         cwd=project,
         # Nothing is inherited, so that no real key or setting can reach pi. Any other
         # address would go through the proxy, which records the attempt and refuses.
