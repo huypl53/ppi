@@ -2,14 +2,16 @@ import argparse
 import asyncio
 import io
 import os
+import re
 import signal
 import sys
+import threading
 from collections.abc import Callable
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import version
 from pathlib import Path
-from typing import NoReturn, TextIO
+from typing import TYPE_CHECKING, NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
@@ -26,8 +28,15 @@ from ppi import (
     session_info,
 )
 
+if TYPE_CHECKING:
+    from ppi.interactive import Terminal
+
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
+
+_CONTROL = re.compile(
+    r"\x1b\[[0-9;:]*m|[\x00-\x08\x0b-\x1f\x7f-\x9f\u2028-\u202e\u2066-\u2069]"
+)
 
 
 def main() -> int:
@@ -97,21 +106,32 @@ def main() -> int:
     )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
-    if len(sys.argv) == 1:
-        parser.print_help()
-        return 0
-    if not (args.print and args.prompt):
+    interactive = not args.print and args.prompt is None
+    if not interactive and not (args.print and args.prompt):
         parser.error("-p and a prompt must be given together")
+    if interactive and not _has_terminal():
+        parser.error(
+            "a conversation needs a terminal for its input and output. Without one, "
+            'ask a single question: ppi -p "..."'
+        )
     # A character that stdout cannot show must not end the run and lose the answer.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
+    terminal = None
     try:
+        source = _session(args)
+        if interactive and answer:
+            # Here, because `ppi -p` does not need it and should start fast.
+            from ppi.interactive import Terminal
+
+            terminal = Terminal(answer)
         return asyncio.run(
             _print_answer(
-                args.prompt,
+                args.prompt or "",
                 answer,
-                source=_session(args),
+                terminal,
+                source=source,
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
@@ -126,6 +146,12 @@ def main() -> int:
         if answer:
             os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
     return 1
+
+
+def _has_terminal() -> bool:
+    streams = (sys.stdin, sys.stdout)
+    can_move_cursor = os.environ.get("TERM") != "dumb"
+    return can_move_cursor and all(stream and stream.isatty() for stream in streams)
 
 
 def _reserve_stdout() -> TextIO | None:
@@ -209,16 +235,22 @@ def _title(info: SessionInfo) -> str:
 
 def _one_line(text: str) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    return _printable(" ".join(text[:500].split())[:80])
+    return printable(" ".join(text[:500].split())[:80])
 
 
-def _printable(text: str) -> str:
-    return "".join(char if char.isprintable() else "?" for char in text)
+def printable(text: str) -> str:
+    """The text without anything that could control the terminal.
+
+    Colours are dropped. All else becomes visible, also what would show the text in
+    another order than it has.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL.sub(lambda match: "" if len(match[0]) > 1 else "?", text)
 
 
 def _report(text: str) -> None:
     """Show an error or a warning, which can quote a server or an imported file."""
-    print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+    print(printable(text), file=sys.stderr)
 
 
 def _choose(what: str, options: list[str]) -> int:
@@ -239,6 +271,7 @@ def _choose(what: str, options: list[str]) -> int:
 async def _print_answer(
     prompt: str,
     answer: TextIO | None,
+    terminal: "Terminal | None",
     *,
     source: Path | Callable[[], Path] | None,
     name: str | None,
@@ -270,7 +303,15 @@ async def _print_answer(
 
     def force(*_: object) -> None:
         discard()
-        _die(received[0])
+        signal.signal(signal.SIGALRM, lambda *_: _die(received[0]))
+        if terminal:
+            # Nobody may read what it writes.
+            signal.setitimer(signal.ITIMER_REAL, STUCK_SECONDS)
+        try:
+            if terminal:
+                terminal.close()
+        finally:
+            _die(received[0])
 
     def stop() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -292,9 +333,10 @@ async def _print_answer(
         loop.add_signal_handler(number, stop)
         signal.signal(number, receive)
     try:
-        return await _run_prompt(
+        status = await _run_prompt(
             prompt,
             answer,
+            terminal,
             source=source,
             unused=unused,
             name=name,
@@ -303,11 +345,19 @@ async def _print_answer(
             show_usage=show_usage,
             extensions=extensions,
         )
+        if terminal:
+            # Python would wait for the thread of a tool that hangs and was given up.
+            end = threading.Timer(STUCK_SECONDS, os._exit, [status])
+            end.daemon = True
+            end.start()
+        return status
     except asyncio.CancelledError:
         if not received:
             raise
     finally:
         discard()
+        if terminal:
+            terminal.close()
         signal.setitimer(signal.ITIMER_REAL, 0)
         for number in numbers:
             loop.remove_signal_handler(number)
@@ -327,6 +377,7 @@ def _die(number: int) -> NoReturn:
 async def _run_prompt(
     prompt: str,
     answer: TextIO | None,
+    terminal: "Terminal | None",
     *,
     source: Path | Callable[[], Path] | None,
     unused: list[Path],
@@ -378,8 +429,12 @@ async def _run_prompt(
                 f"{session.session_file} cannot be read. They stay there, but the "
                 "conversation goes on without them."
             )
-        session.subscribe(partial(_print_event, answer))
         session.subscribe(note_start)
+        if terminal:
+            from ppi.interactive import Conversation
+
+            return await Conversation(terminal, session).run()
+        session.subscribe(partial(_print_event, answer))
         await session.prompt(prompt)
         last = session.messages[-1]
         if show_usage:
