@@ -29,7 +29,7 @@ from ppi._contract import (
 from ppi._signal import CancelSignal
 from ppi._tools import ExecResult
 from ppi._types import (
-    AgentEnd,
+    AgentEndEvent,
     AgentSettled,
     AgentStart,
     AssistantMessage,
@@ -73,7 +73,7 @@ type Notice = (
     SessionStartEvent
     | SessionShutdownEvent
     | AgentStart
-    | AgentEnd
+    | AgentEndEvent
     | AgentSettled
     | TurnStartEvent
     | TurnEndEvent
@@ -287,7 +287,7 @@ class ExtensionAPI:
     @overload
     def on(
         self, event: Literal["agent_end"], /
-    ) -> Callable[[Handler[AgentEnd, None]], Handler[AgentEnd, None]]: ...
+    ) -> Callable[[Handler[AgentEndEvent, None]], Handler[AgentEndEvent, None]]: ...
 
     @overload
     def on(
@@ -392,7 +392,9 @@ class ExtensionAPI:
         - `before_agent_start`: return a `message` to add, a `systemPrompt` to use until
           the agent settles, or both.
         - `agent_start`, `agent_end`: only for information. They come again if queued
-          messages go on after `agent_end`. `agent_settled` comes once, at the very end.
+          messages go on after `agent_end`, or if the request is sent again because the
+          provider failed for now. `input` and `before_agent_start` do not come again
+          then. `agent_settled` comes once, at the very end.
         - `turn_start`, `turn_end`: only for information. A turn is one answer and its
           tools.
         - `message_start`, `message_update`: only for information. `message_end`: return

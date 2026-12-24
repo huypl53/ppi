@@ -219,9 +219,35 @@ class TurnEnd(TypedDict):
     toolResults: list[ToolResultMessage]
 
 
-class AgentEnd(TypedDict):
+class AgentEndEvent(TypedDict):
+    """`agent_end` as extensions get it."""
+
     type: Literal["agent_end"]
     messages: list[AgentMessage]
+
+
+class AgentEnd(AgentEndEvent):
+    """`agent_end` as subscribers get it."""
+
+    willRetry: bool
+    """Whether another run follows, because the provider failed only for now."""
+
+
+class AutoRetryStart(TypedDict):
+    """The provider failed, and the request is sent again after a wait."""
+
+    type: Literal["auto_retry_start"]
+    attempt: int
+    maxAttempts: int
+    delayMs: int
+    errorMessage: str
+
+
+class AutoRetryEnd(TypedDict):
+    type: Literal["auto_retry_end"]
+    success: bool
+    attempt: int
+    finalError: NotRequired[str]
 
 
 class AgentSettled(TypedDict):
@@ -253,6 +279,8 @@ type AgentEvent = (
     | ToolExecutionEnd
     | TurnEnd
     | AgentEnd
+    | AutoRetryStart
+    | AutoRetryEnd
     | AgentSettled
     | QueueUpdate
 )
