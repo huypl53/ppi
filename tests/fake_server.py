@@ -77,7 +77,7 @@ class ResponsesHistory:
     def learn(self, model: str, reply: Reply) -> None:
         text = "".join(part for part in reply.parts if isinstance(part, str))
         previous: dict[str, Any] = {}
-        for line in text.splitlines():
+        for line in text.split("\n"):
             if not line.startswith('data: {"type": "response.'):
                 continue
             event = json.loads(line.removeprefix("data: "))

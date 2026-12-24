@@ -52,6 +52,10 @@ _Avoid_: Open, convert
 The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
 _Avoid_: Permission, sandbox
 
+**Thinking Level**:
+How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
+_Avoid_: Effort, reasoning level, budget
+
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.
 _Avoid_: Interrupt, interjection

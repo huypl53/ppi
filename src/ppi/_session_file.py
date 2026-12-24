@@ -141,7 +141,7 @@ def fork_session(source: str | os.PathLike[str], entry_id: str | None = None) ->
                 "session_info() lists them."
             )
         kept = b"".join(line + b"\n" for line, _ in stored.branch(entry_id)[:-1])
-    _, path, header = _new_session(current_directory(), parentSession=str(source))
+    path, header = _new_session(current_directory(), parentSession=str(source))
     return _create(path, header + kept)
 
 
@@ -167,9 +167,10 @@ class SessionFile:
     """
 
     def __init__(
-        self, session_id: str, path: Path, cwd: str, *, persist: bool = True
+        self, header: Entry, path: Path, cwd: str, *, persist: bool = True
     ) -> None:
-        self.id = session_id
+        self.header = header
+        self.id = str(header["id"])
         self.path = path
         self.cwd = cwd
         self.persist = persist
@@ -185,8 +186,8 @@ class SessionFile:
 
     @classmethod
     def new(cls, cwd: str, *, persist: bool = True) -> "SessionFile":
-        session_id, path, header = _new_session(cwd)
-        file = cls(session_id, path, cwd, persist=persist)
+        path, header = _new_session(cwd)
+        file = cls(json.loads(header), path, cwd, persist=persist)
         file._unsaved = header
         return file
 
@@ -220,7 +221,7 @@ class SessionFile:
                     f"{path} has version {stored.version} of the format, and ppi never "
                     "rewrites a session. Import it, and continue the copy."
                 )
-            file = cls(str(stored.header["id"]), path, _directory(stored))
+            file = cls(stored.header, path, _directory(stored))
             file._ids = set(stored.by_id())
             file._leaf = stored.leaf()
             file.branch = [entry for _, entry in stored.branch(file._leaf)]
@@ -543,8 +544,8 @@ def _folder(cwd: str) -> Path:
     return _sessions() / f"--{name}--"
 
 
-def _new_session(cwd: str, **fields: object) -> tuple[str, Path, bytes]:
-    """The ID, the path and the header of a session that starts now."""
+def _new_session(cwd: str, **fields: object) -> tuple[Path, bytes]:
+    """The path and the header of a session that starts now."""
     session_id, timestamp = str(uuid.uuid4()), _now()
     header = {
         "type": "session",
@@ -555,7 +556,7 @@ def _new_session(cwd: str, **fields: object) -> tuple[str, Path, bytes]:
         **fields,
     }
     name = f"{re.sub('[:.]', '-', timestamp)}_{session_id}.jsonl"
-    return session_id, _folder(cwd) / name, _line(header)
+    return _folder(cwd) / name, _line(header)
 
 
 def _make_folder(path: Path) -> None:
