@@ -8,7 +8,7 @@ import sys
 from collections.abc import Callable, Mapping
 from contextlib import suppress
 from functools import partial
-from importlib.metadata import version
+from importlib.metadata import EntryPoint, version
 from pathlib import Path
 from typing import NoReturn, TextIO, get_args
 
@@ -28,6 +28,7 @@ from ppi import (
     load_settings,
     session_info,
 )
+from ppi_launcher._managed import package_extensions
 
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
@@ -38,7 +39,9 @@ def main() -> int:
         # Until there is something to save, Ctrl-C ends us without a traceback.
         signal.signal(signal.SIGINT, signal.SIG_DFL)
     parser = argparse.ArgumentParser(
-        description="A small coding agent for the terminal."
+        prog="ppi",
+        description="A small coding agent for the terminal.",
+        epilog="`ppi install PATH` installs a package. See `ppi install --help`.",
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('ppi-agent')}"
@@ -154,7 +157,7 @@ def main() -> int:
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
-                extensions=args.extensions,
+                extensions=[*args.extensions, *package_extensions()],
                 as_json=args.mode == "json",
                 tools=args.tools,
                 thinking_level=args.thinking,
@@ -299,7 +302,7 @@ async def _print_answer(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str],
+    extensions: list[str | EntryPoint],
     as_json: bool,
     tools: list[str] | None,
     thinking_level: ThinkingLevel | None,
@@ -396,7 +399,7 @@ async def _run_prompt(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str],
+    extensions: list[str | EntryPoint],
     as_json: bool,
     tools: list[str] | None,
     thinking_level: ThinkingLevel | None,
@@ -545,3 +548,7 @@ def _describe(usage: Usage, prices_known: bool) -> str:
         f"Tokens: {read:,} input ({usage['cacheRead']:,} cached), "
         f"{usage['output']:,} output. Cost: {cost}"
     )
+
+
+if __name__ == "__main__":
+    sys.exit(main())

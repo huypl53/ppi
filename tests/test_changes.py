@@ -15,7 +15,13 @@ import pytest
 from fake_server import FakeServer, anthropic_reply, anthropic_tools
 from test_tools import call, project, text
 
-from ppi import create_agent_session
+from ppi import (
+    AgentEvent,
+    ExtensionAPI,
+    ExtensionContext,
+    ToolResultEvent,
+    create_agent_session,
+)
 
 __all__ = ["project"]
 
@@ -225,7 +231,7 @@ async def test_only_the_users_own_home_is_expanded(
 
 FORK = """
 import asyncio, os
-from ppi import create_agent_session
+from ppi import AgentEvent, ExtensionAPI, ExtensionContext, ToolResultEvent, create_agent_session
 
 async def main():
     async with await create_agent_session(persist=False) as session:
@@ -367,3 +373,155 @@ async def test_model_is_told_how_to_change_files(server: FakeServer) -> None:
     assert "- write: Create or overwrite files" in prompt
     assert "- Use edit for targeted changes." in prompt
     assert "- Use write only for new files or complete rewrites." in prompt
+
+
+# What pi 1.11.0 gives for the same file and edits.
+DIFF = """\
+  1 line 1
+  2 line 2
+- 3 line 3
+  4 line 4
+  5 line 5
+  6 line 6
+  7 line 7
+  8 line 8
+- 9 line 9
++ 8 nine
++ 9 ten
+ 10 line 10
+ 11 line 11
+ 12 line 12
+ 13 line 13
+    ...
+ 27 line 27
+ 28 line 28
+ 29 line 29
+ 30 line 30
+-31 “end”
++31 end"""
+PATCH = """\
+--- f.txt
++++ f.txt
+@@ -1,13 +1,13 @@
+ line 1
+ line 2
+-line 3
+ line 4
+ line 5
+ line 6
+ line 7
+ line 8
+-line 9
++nine
++ten
+ line 10
+ line 11
+ line 12
+ line 13
+@@ -27,5 +27,5 @@
+ line 27
+ line 28
+ line 29
+ line 30
+-“end”
+\\ No newline at end of file
++end
+"""
+
+
+async def test_result_of_an_edit_shows_what_changed_but_not_to_the_model(
+    server: FakeServer, project: Path
+) -> None:
+    lines = "".join(f"line {number}\r\n" for number in range(1, 31))
+    (project / "f.txt").write_bytes(f"\ufeff{lines}“end”".encode())
+    edits = [
+        {"oldText": "line 3\n", "newText": ""},
+        {"oldText": "line 9", "newText": "nine\nten"},
+        {"oldText": '"end"', "newText": "end\n"},
+    ]
+    calls: list[tuple[str, dict[str, object] | str]] = [
+        ("edit", {"path": "f.txt", "edits": edits}),
+        ("edit", {"path": "f.txt", "edits": edits}),
+        ("write", {"path": "f.txt", "content": "new"}),
+    ]
+    server.reply(*anthropic_tools(*calls))
+    server.reply(*anthropic_reply("Done"))
+    events: list[object] = []
+    handled: list[object] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        def remember(event: ToolResultEvent, ctx: ExtensionContext) -> None:
+            handled.append(event.get("details"))
+
+    def listener(event: AgentEvent) -> None:
+        if event["type"] == "tool_execution_end":
+            events.append(event["result"].get("details"))
+
+    async with await create_agent_session(extensions=[extension]) as session:
+        session.subscribe(listener)
+        await session.prompt("Go")
+    assert session.session_file
+    entries = map(json.loads, session.session_file.read_text("utf-8").splitlines())
+    messages = [entry["message"] for entry in entries if entry["type"] == "message"]
+    results = [message for message in messages if message["role"] == "toolResult"]
+    # The second edit fails, and pi has no details for a write either.
+    details = {"diff": DIFF, "patch": PATCH, "firstChangedLine": 3}
+    assert [result.get("details") for result in results] == [details, None, None]
+    assert [result["isError"] for result in results] == [False, True, False]
+    assert events == handled == [details, None, None]
+    sent = json.dumps(server.requests[1].body)
+    assert "Successfully replaced 3 block(s)" in sent
+    assert "firstChangedLine" not in sent
+    assert "@@" not in sent
+
+
+@pytest.mark.timeout(10)
+async def test_very_large_edits_are_described_quickly(
+    server: FakeServer, project: Path
+) -> None:
+    old = [f"old {number}" for number in range(20_000)]
+    new = [f"new {number}" for number in range(20_000)]
+    (project / "f.txt").write_text("\n".join(["top", *old, "end"]), encoding="utf-8")
+    edits = [
+        {"oldText": "\n".join(old), "newText": "\n".join(new)},
+        {"oldText": "top\n", "newText": "TOP "},
+    ]
+    (result,) = await call(server, ("edit", {"path": "f.txt", "edits": edits}))
+    details = result.get("details")
+    assert isinstance(details, dict)
+    assert details["firstChangedLine"] == 1
+    # Without a search for the shortest way, both edits together are one change.
+    lines = details["patch"].splitlines()
+    assert lines[2:5] == ["@@ -1,20002 +1,20001 @@", "-top", "-old 0"]
+    assert lines[20_002:20_006] == ["-old 19998", "-old 19999", "+TOP new 0", "+new 1"]
+    assert lines[-3:] == ["+new 19999", " end", "\\ No newline at end of file"]
+
+
+async def test_edit_aborted_before_it_writes_claims_nothing(
+    server: FakeServer, project: Path
+) -> None:
+    old, new = (
+        "".join(f"{name} {n}\n" for n in range(1500)) for name in ("old", "new")
+    )
+    (project / "f.txt").write_text(old, encoding="utf-8")
+    edits = [{"oldText": old, "newText": new}]
+    server.reply(*anthropic_tools(("edit", {"path": "f.txt", "edits": edits})))
+    async with await create_agent_session(persist=False) as session:
+        started = asyncio.Event()
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "tool_execution_start":
+                started.set()
+
+        session.subscribe(listener)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await started.wait()
+        # Most likely while the change is being described, but any moment will do.
+        await asyncio.sleep(0.1)
+        await session.abort()
+        await prompt
+        (result,) = [m for m in session.messages if m["role"] == "toolResult"]
+    assert (text(result), result["isError"]) == ("Operation aborted", True)
+    assert "details" not in result
+    assert (project / "f.txt").read_text(encoding="utf-8") == old
