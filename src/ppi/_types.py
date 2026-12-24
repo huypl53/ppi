@@ -53,6 +53,8 @@ class AssistantMessage(TypedDict):
     api: str
     provider: str
     model: str
+    responseModel: NotRequired[str]
+    """The model that answered, if the provider names another one than was asked for."""
     responseId: NotRequired[str]
     usage: Usage
     stopReason: Literal["pending", "stop", "length", "error"]

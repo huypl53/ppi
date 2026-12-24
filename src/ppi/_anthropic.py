@@ -55,6 +55,9 @@ async def stream(
                         "responseId": event["message"]["id"],
                         "usage": _usage(usage, model),
                     }
+                    if event["message"].get("model", model.id) != model.id:
+                        answered = event["message"]["model"]
+                        message = {**message, "responseModel": answered}
                     started = True
                     yield {"type": "message_start", "message": message}
                 elif kind == "content_block_start":

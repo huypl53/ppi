@@ -18,6 +18,11 @@ from ppi._types import (
     Usage,
 )
 
+# shortcut: OpenRouter's reasoning_details and other opaque reasoning are not kept, add
+# them when a provider needs them back, which matters most between tool calls.
+REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
+"""Where servers put the reasoning, which the API itself does not define."""
+
 
 async def stream(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
@@ -43,6 +48,8 @@ async def stream(
                     raise ProviderError(f"{model.provider} error: {detail or error}")
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
+                if chunk.get("model") and chunk["model"] != model.id:
+                    message = {**message, "responseModel": chunk["model"]}
                 if not started:
                     started = True
                     yield {"type": "message_start", "message": message}
@@ -51,6 +58,10 @@ async def stream(
                 # The chunk with the usage has no choices.
                 for choice in chunk.get("choices") or []:
                     delta = choice.get("delta") or {}
+                    for field in REASONING_FIELDS:
+                        if text := delta.get(field):
+                            message = _append_thinking(message, text, field)
+                            break
                     if text := delta.get("content"):
                         message, index = _append_text(message, text)
                         yield {
@@ -111,6 +122,20 @@ def _append_text(message: AssistantMessage, text: str) -> tuple[AssistantMessage
     return {**message, "content": content}, len(content) - 1
 
 
+def _append_thinking(
+    message: AssistantMessage, text: str, field: str
+) -> AssistantMessage:
+    content = list(message["content"])
+    if content and content[-1]["type"] == "thinking":
+        content[-1] = {**content[-1], "thinking": content[-1]["thinking"] + text}
+    else:
+        # As in pi, the signature is the field in which the reasoning goes back.
+        content.append(
+            {"type": "thinking", "thinking": text, "thinkingSignature": field}
+        )
+    return {**message, "content": content}
+
+
 def _stop_reason(reason: str, model: Model) -> Literal["stop", "length"]:
     match reason:
         case "stop" | "end":
@@ -133,7 +158,13 @@ def _to_openai(messages: list[Message]) -> list[dict[str, object]]:
                 block["text"] for block in message["content"] if block["type"] == "text"
             )
             if text.strip():
-                result.append({"role": "assistant", "content": text})
+                reply: dict[str, object] = {"role": "assistant", "content": text}
+                thinking = [b for b in message["content"] if b["type"] == "thinking"]
+                if thinking:
+                    field = thinking[0].get("thinkingSignature")
+                    if field in REASONING_FIELDS:
+                        reply[field] = "\n".join(b["thinking"] for b in thinking)
+                result.append(reply)
     return result
 
 
