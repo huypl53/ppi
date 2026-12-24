@@ -73,7 +73,10 @@ async def _print_answer(
         await session.prompt(prompt)
         answer = session.messages[-1]
         if show_usage:
-            print(_describe(session.usage), file=sys.stderr)
+            print(
+                _describe(session.usage, session.model.cost is not None),
+                file=sys.stderr,
+            )
     if answer["role"] == "assistant":
         if answer["stopReason"] == "error":
             print(answer.get("errorMessage"), file=sys.stderr)
@@ -101,9 +104,18 @@ def _print_event(event: AgentEvent) -> None:
             print(flush=True)
 
 
-def _describe(usage: Usage) -> str:
+def _describe(usage: Usage, prices_known: bool) -> str:
+    if not usage["totalTokens"]:
+        return "Tokens and cost: unknown, because the provider did not report them."
+    total = usage["cost"]["total"]
+    if not prices_known:
+        cost = "unknown"
+    elif 0 < total < 0.0001:
+        cost = "less than $0.0001"
+    else:
+        cost = f"${total:.4f}"
     read = usage["input"] + usage["cacheRead"] + usage["cacheWrite"]
     return (
         f"Tokens: {read:,} input ({usage['cacheRead']:,} cached), "
-        f"{usage['output']:,} output. Cost: ${usage['cost']['total']:.4f}"
+        f"{usage['output']:,} output. Cost: {cost}"
     )

@@ -8,6 +8,7 @@ from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
+from ppi._http import check_address
 from ppi._types import Cost, Message, ModelNotFoundError, SettingsError, Usage
 
 
@@ -48,6 +49,14 @@ class Model:
         if self.provider == "anthropic":
             return "anthropic-messages"
         return "openai-completions"
+
+    @property
+    def address_setting(self) -> str:
+        """What to check if the address does not work."""
+        built_in = _PROVIDERS.get(self.provider)
+        if built_in and built_in.base_url == self.base_url:
+            return f"the address {self.base_url}"
+        return f"providers.{self.provider}.baseUrl"
 
 
 def _rates(
@@ -166,7 +175,12 @@ class Models:
             raise SettingsError("defaultProvider is set, so defaultModel must be too.")
         if not model:
             return self.find("anthropic/claude-opus-5-6")
-        return self.find(f"{provider}/{model}" if provider else model)
+        try:
+            return self.find(f"{provider}/{model}" if provider else model)
+        except ModelNotFoundError as error:
+            raise SettingsError(
+                f"The default model in the settings cannot be used. {error}"
+            ) from None
 
     def find(self, name: str) -> Model:
         """Find `provider/id`, or the ID alone of a model that is known.
@@ -200,10 +214,12 @@ def load_settings() -> dict[str, object]:
     path = Path.home() / ".ppi" / "settings.json"
     try:
         settings = json.loads(path.read_text(encoding="utf-8"))
-        Models(settings).default()
+        Models(settings)
     except (FileNotFoundError, NotADirectoryError):
         return {}
-    except (OSError, ValueError, SettingsError, ModelNotFoundError) as error:
+    except RecursionError:
+        raise SettingsError(f"Could not use {path}: it is nested too deeply.") from None
+    except (OSError, ValueError, SettingsError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
     return settings
 
@@ -218,12 +234,10 @@ def _provider(name: str, value: object) -> Model:
             f'{where}.api must be "{provider.api}", the only one that works here.'
         )
     base_url = settings.get("baseUrl", provider.base_url)
-    if isinstance(base_url, str) and base_url.startswith(("http://", "https://")):
-        provider = replace(provider, base_url=base_url.rstrip("/"))
-    else:
-        raise SettingsError(
-            f"{where}.baseUrl must be an address such as http://localhost:11434/v1."
-        )
+    if not isinstance(base_url, str):
+        raise SettingsError(f"{where}.baseUrl must be text.")
+    check_address(base_url, f"{where}.baseUrl")
+    provider = replace(provider, base_url=base_url.rstrip("/"))
     if "apiKey" in settings:
         key = settings["apiKey"]
         # Never quote the value: it may be a key.
@@ -277,10 +291,11 @@ def _prices(settings: dict[str, object], where: str) -> Rates:
     for name in ("input", "output", "cacheRead", "cacheWrite"):
         price = settings.get(name)
         if isinstance(price, bool) or not (
-            isinstance(price, int | float) and 0 <= price < math.inf
+            isinstance(price, int | float) and 0 <= price <= 1_000_000
         ):
             raise SettingsError(
-                f"{where}.{name} must be a price in USD per million tokens."
+                f"{where}.{name} must be a price in USD per million tokens, "
+                "from 0 to 1,000,000."
             )
         prices.append(price)
     return _rates(*prices)
@@ -346,3 +361,30 @@ def own_thinking(messages: list[Message], model: Model) -> list[Message]:
         else:
             result.append(message)
     return result
+
+
+def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
+    """Lower the limit to the room that the input leaves, by pi's rule."""
+    if window is None:
+        return limit
+    input_ = 0
+    for message in messages:
+        if message["role"] == "system":
+            texts = list(message["sections"].values())
+        elif message["role"] == "assistant":
+            # What the provider counted last includes everything before it.
+            if message["stopReason"] != "error" and message["usage"]["totalTokens"]:
+                input_ = message["usage"]["totalTokens"]
+                continue
+            texts = [
+                block["thinking"] if block["type"] == "thinking" else block["text"]
+                for block in message["content"]
+            ]
+        else:
+            texts = [block["text"] for block in message["content"]]
+        # An estimate: four characters are about one token.
+        input_ += (sum(map(len, texts)) + 3) // 4
+    room = window - input_ - max(4096, math.ceil(input_ * 0.15))
+    if room < 32_768:
+        room = min(32_768, window - input_ - 4096)
+    return min(limit, max(1, room))

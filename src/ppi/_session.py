@@ -243,6 +243,9 @@ class AgentSession:
 
 
 def _key(model: Model) -> str:
+    """Get the API key, after checking all else that a request needs."""
+    if model.api == "anthropic-messages":
+        _anthropic.address(model)
     return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 

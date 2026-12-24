@@ -6,6 +6,7 @@ from typing import Any
 import pytest
 from fake_server import (
     MESSAGE_START,
+    OPENAI_USAGE,
     Barrier,
     FakeServer,
     anthropic_block,
@@ -119,7 +120,7 @@ async def test_openai_compatible_endpoint_streams_an_answer(
         "model": "local-1",
         "stream": True,
         "stream_options": {"include_usage": True},
-        "max_tokens": 4000,
+        "max_completion_tokens": 4000,
     }
 
 
@@ -200,8 +201,14 @@ async def test_reasoning_and_the_model_that_answered_are_recorded(
         (200, openai_reply("", finish_reason="content_filter"), "content_filter"),
         (200, openai_reply("", finish_reason="tool_calls"), "tool_calls"),
         (200, ["data: {oops\n\n"], "unexpected response"),
-        (200, ["data: []\n\n"], "unexpected response"),
-        (200, ['{"choices":[]}'], "ended before the reply"),
+        (200, ["data: []\n\n"], "ended before the reply"),
+        (200, ['{"choices":[]}'], "providers.local.baseUrl is an OpenAI-compatible"),
+        (200, ["<html>\n<p>Welcome"], "not a stream of events"),
+        (200, [": keep-alive\n\n"], "ended before the reply"),
+        (200, [openai_chunk({"content": "Half"}), 'data: {"cho'], "ended before"),
+        (200, [openai_chunk({"content": [{"type": "text"}]})], "not text"),
+        (200, ["data: " + "[" * 100_000 + "\n\n"], "unexpected response"),
+        (400, ["[" * 100_000], "error 400: [[["),
     ],
 )
 async def test_endpoint_failure_ends_as_an_error_message(
@@ -234,11 +241,10 @@ async def test_anthropic_key_is_not_quoted_from_an_error(server: FakeServer) -> 
 
 
 async def test_unreachable_endpoint_is_named(settings: dict[str, Any]) -> None:
-    settings["providers"]["local"]["baseUrl"] = "http://me:password@127.0.0.1:1/v1"
+    settings["providers"]["local"]["baseUrl"] = "http://127.0.0.1:1/v1"
     error = (await ask(settings)).get("errorMessage", "")
     assert "The request to local failed" in error
-    assert "baseUrl setting of local" in error
-    assert "password" not in error
+    assert "providers.local.baseUrl" in error
 
 
 def saved_entries(path: Path | None) -> list[dict[str, Any]]:
@@ -442,6 +448,15 @@ PRICES = {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}
         (("providers",), [], "providers must be a JSON object"),
         (("defaultModel",), 1, "defaultModel must be text"),
         (("defaultModel",), None, "defaultModel must be too"),
+        (("defaultProvider",), "typo", "default model in the settings"),
+        (("providers", "local", "baseUrl"), "http://me:hunter2/@host/v1", "login"),
+        (("providers", "local", "baseUrl"), "http://me:hunter2@host/v1", "login"),
+        (("providers", "local", "baseUrl"), "http://host:hunter2/v1", "baseUrl"),
+        (("providers", "local", "baseUrl"), "http://host:99999/v1", "baseUrl"),
+        (("providers", "local", "baseUrl"), "http://host/v1?key=hunter2", "baseUrl"),
+        (("providers", "local", "baseUrl"), "http:///v1", "baseUrl"),
+        (("providers", "local", "models", 0, "cost", "input"), 10**400, "cost.input"),
+        (("providers", "local", "models", 0, "cost", "input"), 1e300, "cost.input"),
         (("providers", "local"), {}, "providers.local.baseUrl"),
         (("providers", "local", "baseUrl"), "localhost", "http://localhost"),
         (("providers", "local", "api"), "openai-responses", '"openai-completions"'),
@@ -472,6 +487,7 @@ async def test_unusable_setting_is_named(
         await create_agent_session(settings=settings)
     assert expected in str(error.value)
     assert "sk-secret" not in str(error.value)
+    assert "hunter2" not in str(error.value)
 
 
 async def test_price_tiers_can_be_set(
@@ -519,7 +535,7 @@ def test_command_warns_that_an_unknown_model_has_no_cost(
     warning, usage = result.stderr.splitlines()
     assert "local/new" in warning
     assert "recorded as zero" in warning
-    assert usage == "Tokens: 1,000 input (600 cached), 200 output. Cost: $0.0000"
+    assert usage == "Tokens: 1,000 input (600 cached), 200 output. Cost: unknown"
     (path,) = settings_file.parent.glob("sessions/*/*.jsonl")
     answer = saved_entries(path)[-1]["message"]
     assert answer["usage"]["totalTokens"] == 1200
@@ -540,7 +556,7 @@ def test_command_shows_usage_and_cost(server: FakeServer, settings_file: Path) -
     [
         ("{oops", "line 1"),
         ("[]", "must be a JSON object"),
-        ('{"defaultModel": "typo"}', "'typo' is not known"),
+        ("[" * 100_000, "nested too deeply"),
     ],
 )
 def test_command_explains_a_broken_settings_file(
@@ -562,3 +578,261 @@ def test_command_explains_an_unknown_model_name() -> None:
 
 def test_missing_settings_file_is_fine() -> None:
     assert load_settings() == {}
+
+
+@pytest.mark.parametrize(
+    ("usage", "cached"),
+    [
+        ({"prompt_tokens_details": {"cached_tokens": 600}, "cached_tokens": 1}, 600),
+        ({"prompt_tokens_details": {"cached_tokens": 0}, "cached_tokens": 1}, 0),
+        ({"prompt_cache_hit_tokens": 600, "cached_tokens": 1}, 600),
+        ({"prompt_tokens_details": None, "cached_tokens": 600}, 600),
+        ({}, 0),
+    ],
+)
+async def test_cached_tokens_are_found_where_servers_put_them(
+    server: FakeServer, settings: dict[str, Any], usage: dict[str, Any], cached: int
+) -> None:
+    counts = {"prompt_tokens": 1000, "completion_tokens": 200, **usage}
+    server.reply(
+        openai_chunk({"content": "Hello"}, "stop"),
+        openai_chunk(choices=[], usage=counts),
+    )
+    found = (await ask(settings))["usage"]
+    assert (found["input"], found["cacheRead"]) == (1000 - cached, cached)
+
+
+async def test_usage_inside_a_choice_counts_if_there_is_no_other(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    choice = {"index": 0, "delta": {"content": "Hello"}, "finish_reason": "stop"}
+    inside = {"prompt_tokens": 10, "completion_tokens": 2}
+    server.reply(openai_chunk(choices=[choice | {"usage": inside}]))
+    server.reply(openai_chunk(choices=[choice | {"usage": inside}], usage=OPENAI_USAGE))
+    assert (await ask(settings))["usage"]["totalTokens"] == 12
+    assert (await ask(settings))["usage"]["totalTokens"] == 1200
+
+
+async def test_failed_answer_keeps_the_usage_that_follows_it(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    server.reply(*openai_reply("Half", finish_reason="content_filter"))
+    answer = await ask(settings)
+    assert answer["stopReason"] == "error"
+    assert "content_filter" in answer.get("errorMessage", "")
+    assert answer["usage"]["cost"]["total"] == pytest.approx(0.00256)
+
+
+@pytest.mark.parametrize(
+    ("window", "prompt", "expected"),
+    [
+        # Pi keeps 4,096 tokens free, or 15% of the input if that leaves enough room.
+        # A character counts as a quarter of a token.
+        (1_000_000, 4, 200_000),
+        (200_000, 400_000, 200_000 - 100_000 - 15_000),
+        (110_000, 400_000, 110_000 - 100_000 - 4_096),
+        (90_000, 400_000, 1),
+    ],
+)
+async def test_output_limit_leaves_room_for_the_input(
+    server: FakeServer,
+    settings: dict[str, Any],
+    window: int,
+    prompt: int,
+    expected: int,
+) -> None:
+    limits = {"contextWindow": window, "maxTokens": 200_000}
+    settings["providers"]["local"]["models"][0] |= limits
+    models = [{"id": "claude-opus-5-6"} | limits]
+    settings["providers"]["anthropic"] = {"models": models}
+    server.reply(*openai_reply("Hello"))
+    server.reply(*anthropic_reply("Hello"))
+    for model in ("local-1", "claude-opus-5-6"):
+        async with await create_agent_session(
+            model=model, settings=settings
+        ) as session:
+            await session.prompt("x" * prompt)
+    sent = (
+        server.requests[0].body["max_completion_tokens"],
+        server.requests[1].body["max_tokens"],
+    )
+    # The system prompt takes some of the room.
+    for limit in sent:
+        assert expected - 200 <= limit <= expected
+
+
+async def test_output_limit_counts_what_the_last_answer_reported(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    settings["providers"]["local"]["models"][0]["contextWindow"] = 7000
+    server.reply(*openai_reply("Hello"))
+    server.reply(*openai_reply("Bye"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Hi")
+        await session.prompt("x" * 400)
+    # 1,200 tokens were reported, 100 are new and 4,096 stay free.
+    limit = server.requests[1].body["max_completion_tokens"]
+    assert limit == 7000 - 1200 - 100 - 4096
+
+
+@pytest.mark.parametrize(
+    ("provider", "path", "field"),
+    [
+        ("local", "", "max_completion_tokens"),
+        ("deepseek", "", "max_tokens"),
+        # The rule looks for the address of a service anywhere in the base URL.
+        ("local", "/api.together.xyz", "max_tokens"),
+        ("local", "/api.moonshot.ai", "max_tokens"),
+    ],
+)
+async def test_output_limit_has_the_name_that_the_service_knows(
+    server: FakeServer, settings: dict[str, Any], provider: str, path: str, field: str
+) -> None:
+    local = settings["providers"].pop("local")
+    local["baseUrl"] = server.url + path
+    settings["providers"][provider] = local
+    server.reply(*openai_reply("Hello"))
+    await ask(settings, "local-1")
+    body = server.requests[0].body
+    assert {name for name in body if name.startswith("max_")} == {field}
+
+
+async def test_last_event_needs_no_line_break(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    server.reply(openai_chunk({"content": "Hello"}, "stop").rstrip())
+    assert (await ask(settings))["stopReason"] == "stop"
+    *start, stop = anthropic_reply("Hello")[:-1]
+    server.reply(*start, str(stop).rstrip())
+    assert (await ask({}, "claude-opus-5-6"))["stopReason"] == "stop"
+
+
+async def test_unknown_line_does_not_spoil_a_stream(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    server.reply("odd\n", *openai_reply("Hello"))
+    assert (await ask(settings))["stopReason"] == "stop"
+
+
+async def test_only_text_is_recorded(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    server.reply(
+        "data: null\n\n",
+        openai_chunk({"reasoning_content": {"a": 1}, "reasoning": "Hm"}),
+        openai_chunk({"reasoning": ["b"]}),
+        *openai_reply("Hello"),
+    )
+    assert (await ask(settings))["content"] == [
+        {"type": "thinking", "thinking": "Hm", "thinkingSignature": "reasoning"},
+        {"type": "text", "text": "Hello"},
+    ]
+
+
+async def test_wrong_anthropic_address_is_named_by_its_setting(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    page = "<html>Welcome</html>"
+    server.reply(page)
+    error = (await ask({}, "claude-opus-5-6")).get("errorMessage", "")
+    assert "not a stream of events" in error
+    assert "ANTHROPIC_BASE_URL" in error
+    monkeypatch.delenv("ANTHROPIC_BASE_URL")
+    server.reply(page)
+    settings = {"providers": {"anthropic": {"baseUrl": server.url}}}
+    error = (await ask(settings, "claude-opus-5-6")).get("errorMessage", "")
+    assert "providers.anthropic.baseUrl" in error
+    assert "ANTHROPIC_BASE_URL" not in error
+
+
+@pytest.mark.parametrize(
+    "address", ["http://me:hunter2/@host", "http://me:hunter2@host", "host:hunter2"]
+)
+def test_command_refuses_an_unusable_anthropic_address(
+    monkeypatch: pytest.MonkeyPatch, tmp_path: Path, address: str
+) -> None:
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", address)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "ANTHROPIC_BASE_URL" in result.stderr
+    assert "hunter2" not in result.stderr
+    assert "Traceback" not in result.stderr
+    assert list((tmp_path / "home").iterdir()) == []
+
+
+async def test_deeply_nested_anthropic_event_is_a_normal_error(
+    server: FakeServer,
+) -> None:
+    server.reply("data: " + "[" * 100_000 + "\n\n")
+    assert "unexpected response" in (await ask({})).get("errorMessage", "")
+
+
+def test_model_option_works_with_a_bad_default(
+    server: FakeServer, settings_file: Path
+) -> None:
+    settings_file.write_text('{"defaultModel": "typo"}', encoding="utf-8")
+    server.reply(*anthropic_reply("Hello"))
+    result = run("--model", "claude-opus-5-6", "-p", "Hi")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Hello\n", "")
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "default model in the settings" in result.stderr
+    assert "typo" in result.stderr
+
+
+def test_command_does_not_call_a_small_or_unknown_cost_zero(
+    server: FakeServer, settings_file: Path
+) -> None:
+    small = {"prompt_tokens": 10, "completion_tokens": 1}
+    answer = openai_chunk({"content": "Hello"}, "stop")
+    server.reply(answer, openai_chunk(choices=[], usage=small))
+    server.reply(answer)
+    assert run("--usage", "-p", "Hi").stderr == (
+        "Tokens: 10 input (0 cached), 1 output. Cost: less than $0.0001\n"
+    )
+    assert run("--usage", "-p", "Hi").stderr == (
+        "Tokens and cost: unknown, because the provider did not report them.\n"
+    )
+
+
+CATALOG = {
+    # From pi 1.11.0's catalog: context window, output limit, then the prices of input,
+    # output, cache reads and cache writes, and the same above a number of tokens.
+    "claude-fable-5-2": (1_000_000, 128_000, [8, 40, 0.2, 10], None),
+    "claude-opus-5-6": (1_000_000, 128_000, [4, 20, 0.2, 5], None),
+    "claude-opus-5-5": (1_000_000, 128_000, [4, 20, 0.2, 5], None),
+    "claude-sonnet-5-6": (1_000_000, 128_000, [2, 10, 0.1, 2.5], None),
+    "claude-sonnet-5-5": (1_000_000, 128_000, [2, 10, 0.1, 2.5], None),
+    "claude-haiku-5-5": (
+        *(1_000_000, 128_000, [0.1, 0.5, 0.01, 0.125]),
+        [100_000, 0.5, 2.5, 0.05, 0.625],
+    ),
+    "gpt-6.3-astra": (272_000, 128_000, [8, 40, 0.4, 10], [272_000, 16, 60, 0.8, 20]),
+    "gpt-6.2-sol": (272_000, 128_000, [2, 10, 0.1, 2.5], [272_000, 4, 15, 0.2, 5]),
+    "gpt-6.1-terra": (
+        272_000,
+        128_000,
+        [1, 5, 0.05, 1.25],
+        [272_000, 2, 7.5, 0.1, 2.5],
+    ),
+    "gpt-6-luna": (
+        *(272_000, 128_000, [0.1, 0.5, 0.01, 0.125]),
+        [272_000, 0.2, 0.75, 0.02, 0.25],
+    ),
+}
+
+
+@pytest.mark.parametrize("name", CATALOG)
+async def test_built_in_model_matches_pis_catalog(name: str) -> None:
+    async with await create_agent_session(model=name) as session:
+        model = session.model
+    assert model.cost
+    names = ("input", "output", "cacheRead", "cacheWrite")
+    tiers = [
+        [tier["inputTokensAbove"], *(tier[key] for key in names)]
+        for tier in model.cost.get("tiers", [])
+    ]
+    window, limit, prices, long = CATALOG[name]
+    assert (model.context_window, model.max_tokens) == (window, limit)
+    assert [model.cost[key] for key in names] == prices
+    assert tiers == ([long] if long else [])

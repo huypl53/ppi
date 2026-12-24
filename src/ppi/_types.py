@@ -142,7 +142,7 @@ class SessionClosedError(PpiError):
 
 
 class SettingsError(PpiError):
-    """The settings could not be read, or hold something that cannot be used."""
+    """A setting, or ANTHROPIC_BASE_URL, that cannot be read or used."""
 
 
 class ModelNotFoundError(PpiError):

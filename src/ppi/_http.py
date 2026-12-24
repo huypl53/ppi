@@ -6,12 +6,14 @@ these there once the tool loop (ticket 4) is merged.
 
 import json
 import os
+import re
 from collections.abc import AsyncGenerator
+from contextlib import suppress
 from typing import Any
 
 import httpx
 
-from ppi._types import APIKeyError
+from ppi._types import APIKeyError, SettingsError
 
 
 class ProviderError(Exception):
@@ -26,6 +28,8 @@ FAILURES = (
     LookupError,
     TypeError,
     AttributeError,
+    OverflowError,
+    RecursionError,
 )
 """What a request can raise. Pass it to `explain`."""
 
@@ -67,19 +71,69 @@ async def events(
             await response.aread()
             try:
                 detail = response.json()["error"]["message"]
-            except (ValueError, LookupError, TypeError):
+            except (ValueError, LookupError, TypeError, RecursionError):
                 text = without_key(response.text, key)
                 detail = text[:500] or response.reason_phrase
             raise ProviderError(f"{provider} error {response.status_code}: {detail}")
-        # Not aiter_lines(): it also splits at characters such as U+2028, which
-        # may appear unescaped inside the JSON.
-        buffer = b""
-        async for chunk in response.aiter_bytes():
-            *lines, buffer = (buffer + chunk).split(b"\n")
-            for line in lines:
-                data = line.removeprefix(b"data:").strip()
-                if line.startswith(b"data:") and data != b"[DONE]":
-                    yield json.loads(data)
+        async for event in read_events(response):
+            yield event
+
+
+async def read_events(response: httpx.Response) -> AsyncGenerator[dict[str, Any]]:
+    """Yield the data of each server-sent event, which both APIs send as an object."""
+    # Not aiter_lines(): it also splits at characters such as U+2028, which may appear
+    # unescaped inside the JSON.
+    is_stream, is_empty = False, True
+    buffer = b""
+    async for chunk in response.aiter_bytes():
+        *lines, buffer = (buffer + chunk).split(b"\n")
+        for line in lines:
+            is_empty = is_empty and not line.strip()
+            is_stream = is_stream or line.startswith(EVENT_FIELDS)
+            if (event := _data(line)) is not None:
+                yield event
+    is_empty = is_empty and not buffer.strip()
+    if not (is_empty or is_stream or buffer.startswith(EVENT_FIELDS)):
+        raise ValueError("it is not a stream of events")
+    # The last line may lack its line break. If it is cut off, the reply is too, which
+    # the caller reports.
+    with suppress(ValueError):
+        if (event := _data(buffer)) is not None:
+            yield event
+
+
+EVENT_FIELDS = (b"data:", b"event:", b"id:", b"retry:", b":")
+
+
+def _data(line: bytes) -> dict[str, Any] | None:
+    data = line.removeprefix(b"data:").strip()
+    if not line.startswith(b"data:") or data == b"[DONE]":
+        return None
+    event = json.loads(data)
+    # As in pi, anything else, such as null, is skipped.
+    return event if isinstance(event, dict) else None
+
+
+def check_address(address: str, setting: str) -> None:
+    """Refuse an address that cannot work, without quoting it: it may hold a password.
+
+    A login in it would also replace the API key.
+    """
+    if "@" in address:
+        raise SettingsError(
+            f"{setting} must not contain a login or an @. Use an API key instead."
+        )
+    try:
+        url = httpx.URL(address)
+        valid = url.scheme in ("http", "https") and url.host
+        valid = valid and (url.port or 0) < 65536 and not re.search("[?#]", address)
+    except httpx.InvalidURL:
+        valid = False
+    if not valid:
+        raise SettingsError(
+            f"{setting} must be an address such as http://localhost:11434/v1, without "
+            "a query."
+        )
 
 
 def explain(error: Exception, provider: str, address: str, key: str) -> str:

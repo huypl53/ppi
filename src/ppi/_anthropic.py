@@ -9,8 +9,8 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._http import without_key
-from ppi._models import Model, cost
+from ppi._http import check_address, read_events, without_key
+from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
@@ -109,12 +109,15 @@ async def stream(
         detail = str(error) or type(error).__name__
         failure = (
             f"The request to Anthropic failed: {detail}. "
-            "Check the network and ANTHROPIC_BASE_URL."
+            f"Check the network and {address(model)[1]}."
         )
-    except (ValueError, LookupError, TypeError, AttributeError) as error:
+    except (
+        *(ValueError, LookupError, TypeError, AttributeError),
+        *(OverflowError, RecursionError),
+    ) as error:
         failure = (
             f"Anthropic sent an unexpected response: {error!r}. "
-            "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
+            f"Check that {address(model)[1]} is an Anthropic-compatible API."
         )
     if failure:
         failure = without_key(failure, key)
@@ -136,7 +139,9 @@ async def _events(
     body = json.dumps(
         {
             "model": model.id,
-            "max_tokens": model.max_tokens or MAX_TOKENS,
+            "max_tokens": output_limit(
+                model.max_tokens or MAX_TOKENS, model.context_window, messages
+            ),
             "stream": True,
             "system": "\n\n".join(system),
             "messages": _to_anthropic(messages),
@@ -145,7 +150,7 @@ async def _events(
     )
     # As in pi, half a surrogate pair is left out, because it cannot be sent.
     body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
-    base_url = os.environ.get("ANTHROPIC_BASE_URL") or model.base_url
+    base_url, _ = address(model)
     async with client.stream(
         "POST",
         f"{base_url.rstrip('/')}/v1/messages",
@@ -160,17 +165,19 @@ async def _events(
             await response.aread()
             try:
                 detail = response.json()["error"]["message"]
-            except (ValueError, LookupError, TypeError):
+            except (ValueError, LookupError, TypeError, RecursionError):
                 detail = without_key(response.text, key)[:500] or response.reason_phrase
             raise _ProviderError(f"Anthropic error {response.status_code}: {detail}")
-        # Not aiter_lines(): it also splits at characters such as U+2028, which
-        # may appear unescaped inside the JSON.
-        buffer = b""
-        async for chunk in response.aiter_bytes():
-            *lines, buffer = (buffer + chunk).split(b"\n")
-            for line in lines:
-                if line.startswith(b"data:"):
-                    yield json.loads(line.removeprefix(b"data:"))
+        async for event in read_events(response):
+            yield event
+
+
+def address(model: Model) -> tuple[str, str]:
+    """The base URL, and what to call it in an error."""
+    if url := os.environ.get("ANTHROPIC_BASE_URL"):
+        check_address(url, "ANTHROPIC_BASE_URL")
+        return url, "ANTHROPIC_BASE_URL"
+    return model.base_url, model.address_setting
 
 
 def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:

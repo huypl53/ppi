@@ -8,7 +8,7 @@ from typing import Any, Literal
 import httpx
 
 from ppi._http import FAILURES, ProviderError, events, explain
-from ppi._models import Model, cost
+from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
@@ -22,6 +22,18 @@ from ppi._types import (
 # them when a provider needs them back, which matters most between tool calls.
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
 """Where servers put the reasoning, which the API itself does not define."""
+
+
+# Pi's list of services that only know the old name of the output limit.
+OLD_LIMIT_PROVIDERS = (
+    *("ant-ling", "cloudflare-ai-gateway", "deepseek", "moonshotai", "moonshotai-cn"),
+    *("nvidia", "together", "zai", "zai-coding-cn"),
+)
+OLD_LIMIT_HOSTS = (
+    *("api.ant-ling.com", "api.moonshot.", "api.together.ai", "api.together.xyz"),
+    *("api.z.ai", "chutes.ai", "deepseek.com", "gateway.ai.cloudflare.com"),
+    *("integrate.api.nvidia.com", "open.bigmodel.cn"),
+)
 
 
 async def stream(
@@ -39,6 +51,7 @@ async def stream(
         "timestamp": time.time_ns() // 1_000_000,
     }
     started = False
+    finish_reason = None
     try:
         async with aclosing(_chunks(client, key, model, messages)) as chunks:
             # Read past the finish reason to the end: the usage comes after it.
@@ -48,10 +61,9 @@ async def stream(
                     raise ProviderError(f"{model.provider} error: {detail or error}")
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
-                if (
-                    chunk.get("model") or model.id
-                ) != model.id and "responseModel" not in message:
-                    message = {**message, "responseModel": chunk["model"]}
+                answered = chunk.get("model") or model.id
+                if answered != model.id and "responseModel" not in message:
+                    message = {**message, "responseModel": answered}
                 if not started:
                     started = True
                     yield {"type": "message_start", "message": message}
@@ -59,12 +71,19 @@ async def stream(
                     message = {**message, "usage": _usage(chunk["usage"], model)}
                 # The chunk with the usage has no choices.
                 for choice in chunk.get("choices") or []:
+                    if choice.get("usage") and not chunk.get("usage"):
+                        message = {**message, "usage": _usage(choice["usage"], model)}
                     delta = choice.get("delta") or {}
                     for field in REASONING_FIELDS:
-                        if text := delta.get(field):
+                        text = delta.get(field)
+                        if text and isinstance(text, str):
                             message = _append_thinking(message, text, field)
                             break
                     if text := delta.get("content"):
+                        if not isinstance(text, str):
+                            raise ProviderError(
+                                f"{model.provider} sent content that is not text."
+                            )
                         message, index = _append_text(message, text)
                         yield {
                             "type": "message_update",
@@ -75,16 +94,14 @@ async def stream(
                                 "delta": text,
                             },
                         }
-                    if reason := choice.get("finish_reason"):
-                        message = {**message, "stopReason": _stop_reason(reason, model)}
-        if message["stopReason"] == "pending":
+                    finish_reason = choice.get("finish_reason") or finish_reason
+        if not finish_reason:
             raise ProviderError(
                 f"The {model.provider} stream ended before the reply did. Try again."
             )
+        message = {**message, "stopReason": _stop_reason(finish_reason, model)}
     except FAILURES as error:
-        # Not the address itself: it can hold a password, and sessions store the error.
-        address = f"the baseUrl setting of {model.provider}"
-        failure = explain(error, model.provider, address, key)
+        failure = explain(error, model.provider, model.address_setting, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
         yield {"type": "message_start", "message": message}
@@ -101,10 +118,11 @@ def _chunks(
         "messages": _to_openai(messages),
     }
     if model.max_tokens:
-        # OpenAI's newer models refuse the old name, which is the one that compatible
-        # servers have in common.
-        name = "max_completion_tokens" if model.provider == "openai" else "max_tokens"
-        request[name] = model.max_tokens
+        old_name = model.provider in OLD_LIMIT_PROVIDERS or any(
+            host in model.base_url.lower() for host in OLD_LIMIT_HOSTS
+        )
+        name = "max_tokens" if old_name else "max_completion_tokens"
+        request[name] = output_limit(model.max_tokens, model.context_window, messages)
     return events(
         client,
         model.provider,
@@ -173,7 +191,13 @@ def _to_openai(messages: list[Message]) -> list[dict[str, object]]:
 
 def _usage(raw: dict[str, Any], model: Model) -> Usage:
     details = raw.get("prompt_tokens_details") or {}
-    cache_read = details.get("cached_tokens") or 0
+    # DeepSeek and Moonshot, among others, have their own places for it.
+    places = (
+        details.get("cached_tokens"),
+        raw.get("prompt_cache_hit_tokens"),
+        raw.get("cached_tokens"),
+    )
+    cache_read = next((count for count in places if count is not None), 0)
     cache_write = details.get("cache_write_tokens") or 0
     # Unlike Anthropic's, this count includes the cached tokens.
     input_ = max(0, (raw.get("prompt_tokens") or 0) - cache_read - cache_write)
