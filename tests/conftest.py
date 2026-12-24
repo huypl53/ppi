@@ -17,5 +17,6 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeServ
     monkeypatch.setenv("NO_PROXY", "*")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", fake.url)
+    monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     yield fake
     fake.close()

@@ -10,7 +10,7 @@ import httpx
 
 from ppi import _anthropic, _openai
 from ppi._http import api_key
-from ppi._models import Model, Models
+from ppi._models import Model, Models, own_thinking, total_usage
 from ppi._session_file import SessionFile
 from ppi._types import (
     AgentEvent,
@@ -19,6 +19,7 @@ from ppi._types import (
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    Usage,
     UserMessage,
 )
 
@@ -67,7 +68,7 @@ class AgentSession:
                 modelId=model.id,
             )
             # shortcut: requests leave the level out, and "medium" is what the default
-            # model then uses, but not every older one. Record the level that is sent
+            # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._messages: list[Message] = []
@@ -82,6 +83,20 @@ class AgentSession:
 
     async def __aexit__(self, *_: object) -> None:
         await self.close()
+
+    @property
+    def model(self) -> Model:
+        """The model that the next prompt uses."""
+        return self._model
+
+    @property
+    def usage(self) -> Usage:
+        """Tokens and cost of the whole session, in USD."""
+        return total_usage(
+            message["usage"]
+            for message in self._messages
+            if message["role"] == "assistant"
+        )
 
     @property
     def messages(self) -> list[Message]:
@@ -135,8 +150,8 @@ class AgentSession:
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
-        model = self._model
-        key = api_key(model.provider, model.key_variable) if model.key_variable else ""
+        # A pair, even if the model is switched meanwhile: no other provider gets the key.
+        model, key = self._model, _key(self._model)
         # Its own task, so that close() can stop the run without cancelling the caller.
         self._run = asyncio.create_task(self._answer(text, model, key))
         try:
@@ -150,6 +165,27 @@ class AgentSession:
             raise
         finally:
             self._run = None
+
+    def set_model(self, name: str) -> None:
+        """Switch to another model, named as in `create_agent_session`.
+
+        As in pi, this is recorded at once. A running prompt keeps its model.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to choose a model."
+            )
+        model = self._models.find(name)
+        _key(model)
+        if self._file:
+            self._file.append(
+                "model_change",
+                # The file starts with the first user message.
+                save=any(message["role"] == "user" for message in self._messages),
+                provider=model.provider,
+                modelId=model.id,
+            )
+        self._model = model
 
     async def close(self) -> None:
         """Stop a running prompt and release the connections. Safe to repeat."""
@@ -188,7 +224,8 @@ class AgentSession:
         self._emit({"type": "message_start", "message": user})
         self._record(user)
         provider = _anthropic if model.api == "anthropic-messages" else _openai
-        stream = provider.stream(self._client, key, model, self._messages)
+        messages = own_thinking(self._messages, model)
+        stream = provider.stream(self._client, key, model, messages)
         async with aclosing(stream):
             async for event in stream:
                 if event["type"] == "message_end":
@@ -199,6 +236,10 @@ class AgentSession:
         self._emit({"type": "turn_end", "message": answer})
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
         self._emit({"type": "agent_settled"})
+
+
+def _key(model: Model) -> str:
+    return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
 def _system_message(cwd: str) -> SystemMessage:

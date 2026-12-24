@@ -3,12 +3,12 @@
 import json
 import math
 import re
-from collections.abc import Mapping
+from collections.abc import Iterable, Mapping
 from dataclasses import dataclass, replace
 from pathlib import Path
 from typing import NotRequired, TypedDict
 
-from ppi._types import Cost, ModelNotFoundError, SettingsError
+from ppi._types import Cost, Message, ModelNotFoundError, SettingsError, Usage
 
 
 class Rates(TypedDict):
@@ -201,7 +201,7 @@ def load_settings() -> dict[str, object]:
     try:
         settings = json.loads(path.read_text(encoding="utf-8"))
         Models(settings)
-    except FileNotFoundError:
+    except (FileNotFoundError, NotADirectoryError):
         return {}
     except (OSError, ValueError, SettingsError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
@@ -311,3 +311,38 @@ def cost(
         "cacheWrite": parts["cacheWrite"],
         "total": sum(parts.values()),
     }
+
+
+def total_usage(usages: Iterable[Usage]) -> Usage:
+    total: Usage = {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    }
+    for usage in usages:
+        for name in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
+            total[name] += usage[name]
+        for name in ("input", "output", "cacheRead", "cacheWrite", "total"):
+            total["cost"][name] += usage["cost"][name]
+    return total
+
+
+def own_thinking(messages: list[Message], model: Model) -> list[Message]:
+    """Leave out what other models thought. As in pi, only its author gets it back."""
+    result: list[Message] = []
+    for message in messages:
+        if message["role"] == "assistant" and (
+            (message["api"], message["provider"], message["model"])
+            != (model.api, model.provider, model.id)
+        ):
+            others = message.copy()
+            others["content"] = [
+                b for b in message["content"] if b["type"] != "thinking"
+            ]
+            result.append(others)
+        else:
+            result.append(message)
+    return result
