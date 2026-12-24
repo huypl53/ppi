@@ -62,7 +62,8 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
     """The conversation as providers accept it, with a result for every call.
 
     A call has none if its prompt ended before the tools did, as in a crash. As in pi,
-    a failed or aborted answer is left out, and so are its calls, which never ran.
+    a failed or aborted answer is left out, and so are its calls, which never ran, and
+    results that a session file has for them.
     """
     complete: list[Message] = []
     waiting: dict[str, ToolCall] = {}
@@ -83,7 +84,8 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
 
     for message in messages:
         if message["role"] == "toolResult":
-            waiting.pop(message["toolCallId"], None)
+            if not waiting.pop(message["toolCallId"], None):
+                continue
         else:
             fill()
         if message["role"] == "assistant":

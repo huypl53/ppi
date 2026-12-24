@@ -2,6 +2,7 @@
 
 import asyncio
 import json
+import re
 import time
 from collections.abc import AsyncGenerator
 from contextlib import aclosing
@@ -181,7 +182,7 @@ def _events(
         "model": model.id,
         "stream": True,
         "store": False,
-        "input": _to_input(messages),
+        "input": _to_input(messages, model),
     }
     if tools := [
         tool
@@ -306,11 +307,13 @@ def _stop_reason(
     return "toolUse" if has_calls else "stop"
 
 
-def _to_input(messages: list[Message]) -> list[dict[str, Any]]:
+def _to_input(messages: list[Message], model: Model) -> list[dict[str, Any]]:
     result: list[dict[str, Any]] = []
+    sent: set[str] = set()
+    """The IDs of the items so far. The API refuses to get one twice."""
     for message in messages:
         if message["role"] == "system":
-            text = "\n\n".join(message["sections"].values())
+            text = "\n\n".join(filter(None, message["sections"].values()))
             result.append({"role": "system", "content": text})
         elif message["role"] == "user":
             texts = [block["text"] for block in message["content"]]
@@ -326,19 +329,55 @@ def _to_input(messages: list[Message]) -> list[dict[str, Any]]:
                 }
             )
         else:
-            items = [item for b in message["content"] if (item := _to_item(b))]
-            # The API refuses reasoning without the item it led to, which is missing if
-            # the reply reached its limit.
-            while items and items[-1].get("type") == "reasoning":
-                items.pop()
-            result += items
+            result += _to_items(message["content"], model, sent)
     return result
 
 
-def _to_item(block: _Block) -> dict[str, Any] | None:
-    if block["type"] == "thinking":
-        signature = block.get("thinkingSignature")
-        return json.loads(signature) if signature else None
+def _to_items(
+    content: list[_Block], model: Model, sent: set[str]
+) -> list[dict[str, Any]]:
+    items: list[dict[str, Any]] = []
+    is_whole = True
+    for block in content:
+        if block["type"] == "thinking":
+            item = _reasoning(block.get("thinkingSignature"), model)
+            is_whole = is_whole and item is not None
+        else:
+            item = _to_item(block)
+        if item:
+            items.append(item)
+    ids = [item["id"] for item in items if "id" in item]
+    if not is_whole or len({*ids, *sent}) < len(ids) + len(sent):
+        # The API refuses an item without the reasoning that led to it, which it knows
+        # by the ID. So the answer goes back as one of another model would.
+        others = [block for block in content if block["type"] != "thinking"]
+        return [item for b in others if (item := _to_item(b, with_id=False))]
+    sent.update(ids)
+    # The API refuses reasoning without the item it led to, which is missing if the
+    # reply reached its limit.
+    while items and items[-1].get("type") == "reasoning":
+        items.pop()
+    return items
+
+
+def _reasoning(signature: str | None, model: Model) -> dict[str, Any] | None:
+    """The item in a signature, or None if the API would refuse it."""
+    item = _json_object(signature)
+    summary = item.get("summary")
+    is_valid = (
+        item.get("type") == "reasoning"
+        and isinstance(item.get("id"), str)
+        and isinstance(summary, list)
+        and all(isinstance(part, dict) for part in summary)
+        # OpenAI does not store the item. Compatible servers may not encrypt it.
+        and (item.get("encrypted_content") or not model.has_reasoning_summary)
+    )
+    return item if is_valid else None
+
+
+def _to_item(
+    block: TextContent | ToolCall, *, with_id: bool = True
+) -> dict[str, Any] | None:
     if block["type"] == "toolCall":
         call_id, _, id_ = block["id"].partition("|")
         item = {
@@ -348,12 +387,13 @@ def _to_item(block: _Block) -> dict[str, Any] | None:
             "arguments": json.dumps(block["arguments"], ensure_ascii=False),
             "status": "completed",
         }
-        return item | ({"id": id_} if _is_item_id(id_, "fc_") else {})
+        return item | ({"id": id_} if with_id and _is_item_id(id_, "fc_") else {})
     if not block["text"].strip():
         return None
-    signature = json.loads(block.get("textSignature", "{}"))
-    phase = {"phase": signature["phase"]} if "phase" in signature else {}
-    if not _is_item_id(signature.get("id"), "msg_"):
+    signature = _json_object(block.get("textSignature"))
+    phase = signature.get("phase")
+    phase = {"phase": phase} if phase in ("commentary", "final_answer") else {}
+    if not (with_id and _is_item_id(signature.get("id"), "msg_")):
         return {"role": "assistant", "content": block["text"], **phase}
     return {
         "type": "message",
@@ -365,12 +405,25 @@ def _to_item(block: _Block) -> dict[str, Any] | None:
     }
 
 
+def _json_object(text: str | None) -> dict[str, Any]:
+    """An empty one if it is something else, which a session file may hold."""
+    try:
+        value = json.loads(text or "{}")
+    except (ValueError, RecursionError):
+        return {}
+    return value if isinstance(value, dict) else {}
+
+
 def _is_item_id(id_: object, prefix: str) -> bool:
     """Whether the API takes it. Compatible servers have IDs of their own.
 
     OpenAI documents the length only for the ID of a call. As in pi, it holds for all.
     """
-    return isinstance(id_, str) and id_.startswith(prefix) and len(id_) <= 64
+    return (
+        isinstance(id_, str)
+        and id_.startswith(prefix)
+        and re.fullmatch("[a-zA-Z0-9_-]{1,64}", id_) is not None
+    )
 
 
 def _usage(raw: dict[str, Any], model: Model, tier: str | None = None) -> Usage:

@@ -574,12 +574,14 @@ def test_end_of_the_event_loop_leaves_no_process_that_just_started(
 
 
 @contextmanager
-def started(*command: str | Path) -> Generator[subprocess.Popen[bytes]]:
+def started(
+    *command: str | Path, stdin: int | None = None
+) -> Generator[subprocess.Popen[bytes]]:
     # Tests started in the background ignore SIGINT, and the command would inherit that.
     previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
     try:
         process = subprocess.Popen(
-            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+            command, stdin=stdin, stdout=subprocess.PIPE, stderr=subprocess.PIPE
         )
     finally:
         signal.signal(signal.SIGINT, previous)

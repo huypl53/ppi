@@ -4,6 +4,14 @@ from ppi._contract import ExtensionContext, ToolContext
 from ppi._extensions import Extension, ExtensionAPI
 from ppi._models import Model, ModelCost, load_settings
 from ppi._session import AgentSession, create_agent_session
+from ppi._session_file import (
+    SessionInfo,
+    fork_session,
+    import_session,
+    latest_session,
+    list_sessions,
+    session_info,
+)
 from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
@@ -53,6 +61,7 @@ __all__ = [
     "SessionBusyError",
     "SessionClosedError",
     "SessionFileError",
+    "SessionInfo",
     "SettingsError",
     "SystemMessage",
     "TextContent",
@@ -72,5 +81,10 @@ __all__ = [
     "Usage",
     "UserMessage",
     "create_agent_session",
+    "fork_session",
+    "import_session",
+    "latest_session",
+    "list_sessions",
     "load_settings",
+    "session_info",
 ]
