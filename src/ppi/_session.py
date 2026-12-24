@@ -1,5 +1,6 @@
 import asyncio
 import os
+import re
 import time
 from collections.abc import Callable, Mapping
 from contextlib import aclosing
@@ -9,13 +10,20 @@ from typing import Self
 import httpx
 
 from ppi import _anthropic, _openai, _tools
+from ppi._context import (
+    Restored,
+    restore,
+    system_change,
+    with_one_system_message,
+)
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
-from ppi._session_file import SessionFile
+from ppi._session_file import SessionFile, current_directory
 from ppi._types import (
     AgentEvent,
     AssistantMessage,
     Message,
+    ModelNotFoundError,
     PpiError,
     SessionBusyError,
     SessionClosedError,
@@ -34,6 +42,7 @@ async def create_agent_session(
     model: str | None = None,
     settings: Mapping[str, object] | None = None,
     persist: bool = True,
+    session_file: str | os.PathLike[str] | None = None,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -41,41 +50,70 @@ async def create_agent_session(
     as the ID alone if it is a known one, and overrides the default in `settings`.
     Nothing is discovered or trusted unless you ask for it: pass `load_settings()` to
     use the settings file of the user.
+
+    With `session_file` the session continues the one in that file, in the directory and
+    with the model of that session. `list_sessions`, `fork_session` and `import_session`
+    give such files. Until it is closed, nobody else can continue the same file.
     """
     models = Models(settings or {})
-    chosen = models.default() if model is None else models.find(model)
+    chosen = None if model is None else models.find(model)
+    if session_file is None:
+        cwd = current_directory()
+        file = SessionFile.new(cwd) if persist else None
+        return AgentSession(chosen or models.default(), models, cwd, file)
+    if not persist:
+        raise PpiError("A session that continues a file is saved: use persist=True.")
+    file, entries, branch = SessionFile.open(session_file)
     try:
-        cwd = os.getcwd()
-    except FileNotFoundError:
-        raise PpiError(
-            "The current directory no longer exists. Change to another one."
-        ) from None
-    return AgentSession(chosen, models, cwd, SessionFile(cwd) if persist else None)
+        restored = restore(entries, branch)
+        if not chosen and restored.model:
+            try:
+                chosen = models.find(restored.model)
+            except ModelNotFoundError as error:
+                raise ModelNotFoundError(
+                    f"The session cannot go on with its own model. {error} Or choose "
+                    "another model for the session: use --model, or model= in the SDK."
+                ) from None
+        return AgentSession(
+            chosen or models.default(), models, file.cwd, file, restored
+        )
+    except BaseException:
+        file.close()
+        raise
 
 
 class AgentSession:
     """One conversation. Get one from `create_agent_session`, and close it after use."""
 
     def __init__(
-        self, model: Model, models: Models, cwd: str, file: SessionFile | None
+        self,
+        model: Model,
+        models: Models,
+        cwd: str,
+        file: SessionFile | None,
+        restored: Restored | None = None,
     ) -> None:
+        restored = restored or Restored()
         self._model = model
         self._models = models
         self._key = ""
         self._cwd = cwd
         self._file = file
-        if file:
+        if file and restored.model != f"{model.provider}/{model.id}":
             file.append(
                 "model_change",
                 save=False,
                 provider=model.provider,
                 modelId=model.id,
             )
+        if file and restored.thinking_level != "medium":
             # shortcut: requests leave the level out, and "medium" is what the default
             # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
-        self._messages: list[Message] = []
+        self._messages = restored.messages
+        self._usage = restored.usage
+        self._name = restored.name
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
         self._closed = False
@@ -99,12 +137,27 @@ class AgentSession:
 
     @property
     def usage(self) -> Usage:
-        """Tokens and cost of the whole session, in USD."""
-        return total_usage(
-            message["usage"]
-            for message in self._messages
-            if message["role"] == "assistant"
-        )
+        """Tokens and cost of the whole session, in USD, with all that its file holds."""
+        return total_usage([self._usage])
+
+    @property
+    def name(self) -> str | None:
+        """What the user calls the session."""
+        return self._name
+
+    def set_name(self, name: str) -> None:
+        """Name the session, to find it later. An empty name takes the name away.
+
+        In a new session, the name is saved together with the first message.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Open it again to give it a name."
+            )
+        name = re.sub(r"[\r\n]+", " ", name).strip()
+        if self._file:
+            self._file.append("session_info", save=self._file.exists, name=name)
+        self._name = name or None
 
     @property
     def messages(self) -> list[Message]:
@@ -201,6 +254,8 @@ class AgentSession:
         if self._run:
             self._run.cancel()
             await asyncio.wait([self._run])
+        if self._file:
+            self._file.close()
         await self._client.aclose()
 
     def _emit(self, event: AgentEvent) -> None:
@@ -214,6 +269,8 @@ class AgentSession:
             save = message["role"] != "system"
             self._file.append("message", save=save, message=message)
         self._messages.append(message)
+        if message["role"] == "assistant":
+            self._usage = total_usage([self._usage, message["usage"]])
         self._emit({"type": "message_end", "message": message})
 
     async def _answer(self, text: str) -> None:
@@ -225,8 +282,7 @@ class AgentSession:
         }
         self._emit({"type": "agent_start"})
         self._emit({"type": "turn_start"})
-        if not self._messages:
-            system = _system_message(self._cwd)
+        if system := system_change(self._messages, _system_message(self._cwd)):
             self._emit({"type": "message_start", "message": system})
             self._record(system)
         self._emit({"type": "message_start", "message": user})
@@ -235,7 +291,8 @@ class AgentSession:
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
             provider = _anthropic if model.api == "anthropic-messages" else _openai
-            messages = for_model(_tools.with_missing_results(self._messages), model)
+            messages = with_one_system_message(self._messages)
+            messages = for_model(_tools.with_missing_results(messages), model)
             stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):
                 async for event in stream:

@@ -32,6 +32,14 @@ _Avoid_: Trace, log, history, transcript
 One immutable record in a **Session**, linked to its parent **Entry**. A message is one kind of **Entry**.
 _Avoid_: Event, line
 
+**Fork**:
+A new **Session** that starts with a copy of another one, up to a chosen message of the user, and names it as its parent.
+_Avoid_: Branch, clone
+
+**Import**:
+Copying a session file of **Pi** into the agent's own directory, to continue the copy.
+_Avoid_: Open, convert
+
 **Project Trust**:
 The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
 _Avoid_: Permission, sandbox

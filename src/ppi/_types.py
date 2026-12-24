@@ -49,13 +49,21 @@ class Usage(TypedDict):
     cost: Cost
 
 
+class ToolReference(TypedDict):
+    name: str
+
+
 class SystemMessage(TypedDict):
-    """The system prompt, in named sections that together are what the model gets."""
+    """The system prompt, in named sections that together are what the model gets.
+
+    A later one holds only the sections and tools that changed. None removes a section.
+    """
 
     role: Literal["system"]
     content: str
-    sections: dict[str, str]
+    sections: dict[str, str | None]
     toolsAdded: NotRequired[list[Tool]]
+    toolsRemoved: NotRequired[list[ToolReference]]
     timestamp: int
 
 
@@ -75,7 +83,7 @@ class AssistantMessage(TypedDict):
     """The model that answered, if the provider names another one than was asked for."""
     responseId: NotRequired[str]
     usage: Usage
-    stopReason: Literal["pending", "stop", "length", "toolUse", "error"]
+    stopReason: Literal["pending", "stop", "length", "toolUse", "error", "aborted"]
     errorMessage: NotRequired[str]
     timestamp: int
 
@@ -186,7 +194,7 @@ class SessionBusyError(PpiError):
 
 
 class SessionFileError(PpiError):
-    """An entry could not be written to the session file."""
+    """A session file could not be written, or cannot be read or continued."""
 
 
 class SessionClosedError(PpiError):

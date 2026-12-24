@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ppi._http import check_address
 from ppi._types import (
+    AssistantMessage,
     Cost,
     Message,
     ModelNotFoundError,
@@ -415,6 +416,11 @@ def with_unique_ids(answer: Message, earlier: list[Message]) -> Message:
             for block in message["content"]:
                 if block["type"] == "toolCall":
                     used |= {block["id"], _short_id(block["id"])}
+    return unique_ids(answer, used)
+
+
+def unique_ids(answer: AssistantMessage, used: set[str]) -> AssistantMessage:
+    """Replace the IDs of tool calls that are in `used`, and add all of them to it."""
     answer = answer.copy()
     content = answer["content"]
     answer["content"] = []
@@ -435,7 +441,7 @@ def output_limit(limit: int, window: int | None, messages: list[Message]) -> int
     input_ = 0
     for message in messages:
         if message["role"] == "system":
-            texts = list(message["sections"].values())
+            texts = [text for text in message["sections"].values() if text]
             if tools := message.get("toolsAdded"):
                 # Rounded up on its own, as in pi.
                 input_ += (len(_compact(tools)) + 3) // 4

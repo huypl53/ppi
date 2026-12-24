@@ -1,0 +1,432 @@
+"""The conversation that a session file holds, as the model gets it, by pi's rules.
+
+A file can come from anywhere, so nothing in an entry is taken for granted.
+"""
+
+import math
+from collections.abc import Iterable
+from dataclasses import dataclass, field
+from datetime import datetime
+from typing import cast
+
+from ppi._models import total_usage, unique_ids
+from ppi._session_file import Entry, content_text, session_name
+from ppi._types import (
+    AssistantMessage,
+    Message,
+    SystemMessage,
+    TextContent,
+    Tool,
+    ToolReference,
+    ToolResultMessage,
+    Usage,
+    UserMessage,
+)
+
+EDITABLE = ("user", "assistant", "toolResult", "custom")
+
+
+@dataclass
+class Restored:
+    """What a session goes on with. A new one starts with the defaults."""
+
+    messages: list[Message] = field(default_factory=list)
+    usage: Usage = field(default_factory=lambda: total_usage([]))
+    model: str | None = None
+    """As provider/id."""
+    thinking_level: str | None = None
+    name: str | None = None
+
+
+def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
+    """`branch` is the part of the entries that leads to the last one."""
+    model = level = None
+    for entry in branch:
+        message = _object(entry.get("message"))
+        if entry.get("type") == "thinking_level_change":
+            level = _text(entry.get("thinkingLevel"))
+        elif entry.get("type") == "model_change":
+            model = f"{entry.get('provider')}/{entry.get('modelId')}"
+        elif entry.get("type") == "message" and message.get("role") == "assistant":
+            model = f"{message.get('provider')}/{message.get('model')}"
+    # Other branches and what was compacted cost money too.
+    spent = [
+        _usage(usage)
+        for entry in entries
+        for usage in (entry.get("usage"), _object(entry.get("message")).get("usage"))
+        if usage
+    ]
+    return Restored(
+        messages=_valid(_messages(branch)),
+        usage=total_usage(spent),
+        model=model,
+        thinking_level=level,
+        name=session_name(entries),
+    )
+
+
+def current_system_message(messages: Iterable[Message]) -> SystemMessage:
+    """What all system messages together say."""
+    contents: list[str] = []
+    sections: dict[str, str | None] = {}
+    tools: dict[str, Tool] = {}
+    timestamp = 0
+    for message in messages:
+        if message["role"] == "system":
+            timestamp = timestamp or message["timestamp"]
+            contents += [message["content"]] if message["content"] else []
+            for name, section in message["sections"].items():
+                if section is None:
+                    sections.pop(name, None)
+                else:
+                    sections[name] = section
+            for removed in message.get("toolsRemoved", []):
+                tools.pop(removed["name"], None)
+            for tool in message.get("toolsAdded", []):
+                tools[tool["name"]] = tool
+    return {
+        "role": "system",
+        "content": "\n\n".join(contents),
+        "sections": sections,
+        "toolsAdded": list(tools.values()),
+        "timestamp": timestamp,
+    }
+
+
+def system_change(
+    messages: list[Message], wanted: SystemMessage
+) -> SystemMessage | None:
+    """The message that turns the current prompt and tools into the wanted ones."""
+    now = current_system_message(messages)
+    sections: dict[str, str | None] = {
+        name: section
+        for name, section in wanted["sections"].items()
+        if now["sections"].get(name) != section
+    }
+    for name in now["sections"]:
+        if name not in wanted["sections"]:
+            sections[name] = None
+    before = {tool["name"]: tool for tool in now.get("toolsAdded", [])}
+    tools = {tool["name"]: tool for tool in wanted.get("toolsAdded", [])}
+    added = [tool for name, tool in tools.items() if before.get(name) != tool]
+    removed: list[ToolReference] = [
+        {"name": name} for name, tool in before.items() if tools.get(name) != tool
+    ]
+    if not (sections or added or removed):
+        return None
+    change: SystemMessage = {
+        "role": "system",
+        "content": "",
+        "sections": sections,
+        "timestamp": wanted["timestamp"],
+    }
+    if added:
+        change["toolsAdded"] = added
+    if removed:
+        change["toolsRemoved"] = removed
+    return change
+
+
+def with_one_system_message(messages: list[Message]) -> list[Message]:
+    """The conversation with the current prompt and tools at its start."""
+    system = current_system_message(messages)
+    if system["content"]:
+        # Where the providers look for the prompt.
+        system["sections"] = {"": system["content"], **system["sections"]}
+    others = [message for message in messages if message["role"] != "system"]
+    return [system, *others]
+
+
+def _messages(branch: list[Entry]) -> list[Message]:
+    """The messages of the entries that are still part of the context."""
+    selected, kept = branch, list[Entry]()
+    places = [i for i, e in enumerate(branch) if e.get("type") == "compaction"]
+    if places:
+        compaction, before = branch[places[-1]], branch[: places[-1]]
+        first = compaction.get("firstKeptEntryId")
+        start = next((i for i, e in enumerate(before) if e["id"] == first), len(before))
+        kept = [
+            entry
+            for entry in before[start:]
+            if entry.get("type") != "compaction"
+            and _object(entry.get("message")).get("role") != "system"
+        ]
+        selected = [compaction, *kept, *branch[places[-1] + 1 :]]
+    edits: dict[object, object] = {}
+    for entry in selected:
+        if entry.get("type") == "context_edit" and "replacement" in entry:
+            edits[str(entry.get("targetId"))] = entry["replacement"]
+
+    messages: list[Message] = []
+    for index, entry in enumerate(selected):
+        edit = edits.get(entry["id"], {})
+        if edit is None:
+            continue
+        for raw in _raw_messages(entry):
+            if raw.get("role") in EDITABLE and "content" in _object(edit):
+                raw = {**raw, "content": _object(edit)["content"]}
+            message = _message({"timestamp": _time(entry.get("timestamp")), **raw})
+            if message is None:
+                continue
+            if message["role"] == "assistant" and 0 < index <= len(kept):
+                # It counts what has been summarized since, and would leave the next
+                # answer hardly any room.
+                message["usage"]["totalTokens"] = 0
+            messages.append(message)
+    return messages
+
+
+def _raw_messages(entry: Entry) -> list[Entry]:
+    match entry.get("type"):
+        case "message":
+            return [_object(entry.get("message"))]
+        case "custom_message":
+            return [{"role": "custom", "content": entry.get("content")}]
+        case "branch_summary" if entry.get("summary"):
+            return [{"role": "branchSummary", "summary": entry["summary"]}]
+        case "compaction":
+            summary = {"role": "compactionSummary", "summary": entry.get("summary")}
+            return [_object(entry.get("systemMessage")), summary]
+    return []
+
+
+def _message(raw: Entry) -> Message | None:
+    """The message with everything that ppi relies on, or None if it is not for models."""
+    content = raw.get("content")
+    timestamp = _count(raw.get("timestamp"))
+    match raw.get("role"):
+        case "system":
+            sections = _object(raw.get("sections"))
+            system: SystemMessage = {
+                "role": "system",
+                "content": content_text(content, "\n"),
+                "sections": {
+                    name: text
+                    for name, text in sections.items()
+                    if text is None or isinstance(text, str)
+                },
+                "toolsAdded": [
+                    cast(Tool, tool)
+                    for tool in _objects(raw.get("toolsAdded"))
+                    if isinstance(tool.get("name"), str)
+                ],
+                "toolsRemoved": [
+                    {"name": _text(tool.get("name"))}
+                    for tool in _objects(raw.get("toolsRemoved"))
+                ],
+                "timestamp": timestamp,
+            }
+            return system
+        case "user" | "custom":
+            return _user(
+                _texts(content, "(image omitted: model does not support images)"),
+                timestamp,
+            )
+        case "bashExecution" if not raw.get("excludeFromContext"):
+            return _user([_block(_shell_text(raw))], timestamp)
+        case "branchSummary":
+            text = (
+                "The following is a summary of a branch that this conversation came back "
+                f"from:\n\n<summary>\n{_text(raw.get('summary'))}</summary>"
+            )
+            return _user([_block(text)], timestamp)
+        case "compactionSummary":
+            text = (
+                "The conversation history before this point was compacted into the "
+                f"following summary:\n\n<summary>\n{_text(raw.get('summary'))}\n"
+                "</summary>"
+            )
+            return _user([_block(text)], timestamp)
+        case "toolResult":
+            result: ToolResultMessage = {
+                "role": "toolResult",
+                "toolCallId": _text(raw.get("toolCallId")),
+                "toolName": _text(raw.get("toolName")),
+                "content": _texts(
+                    content, "(tool image omitted: model does not support images)"
+                ),
+                "isError": raw.get("isError") is True,
+                "timestamp": timestamp,
+            }
+            # The other fields are for applications.
+            return {**raw, **result}
+        case "assistant":
+            blocks = [_block(content)] if isinstance(content, str) else content
+            answer = {
+                **raw,
+                "content": [
+                    block
+                    for value in _objects(blocks)
+                    if (block := _answer_block(value))
+                ],
+                "api": _text(raw.get("api")),
+                "provider": _text(raw.get("provider")),
+                "model": _text(raw.get("model")),
+                "usage": _usage(raw.get("usage")),
+                "stopReason": _text(raw.get("stopReason")) or "stop",
+                "timestamp": timestamp,
+            }
+            return cast(AssistantMessage, answer)
+    return None
+
+
+def _valid(messages: list[Message]) -> list[Message]:
+    """The conversation as every provider accepts it, with the prompt at its start.
+
+    An ID stands for one call only, and results directly follow the answer with their
+    call. A result without one, for example because an edit removed it, is left out.
+    """
+    result: list[Message] = []
+    used: set[str] = set()
+    calls: list[tuple[str, str]] = []
+    place = 0
+    for message in messages:
+        if message["role"] == "system":
+            continue
+        if message["role"] == "toolResult":
+            id_ = message["toolCallId"]
+            if call := next((call for call in calls if call[0] == id_), None):
+                calls.remove(call)
+                message["toolCallId"] = call[1]
+                result.insert(place, message)
+                place += 1
+            continue
+        if message["role"] == "assistant":
+            before = _call_ids(message)
+            message = unique_ids(message, used)
+            failed = message["stopReason"] in ("error", "aborted")
+            calls = [] if failed else list(zip(before, _call_ids(message), strict=True))
+            place = len(result) + 1
+        result.append(message)
+    sent = (m for m in result if m["role"] == "user" or not _failed(m))
+    if (first := next(sent, None)) and first["role"] == "assistant":
+        # Anthropic wants the user to speak first.
+        note = "(The start of this conversation is not available.)"
+        result.insert(0, _user([_block(note)], first["timestamp"]))
+    if any(message["role"] == "system" for message in messages):
+        result.insert(0, current_system_message(messages))
+    return result
+
+
+def _call_ids(answer: AssistantMessage) -> list[str]:
+    return [block["id"] for block in answer["content"] if block["type"] == "toolCall"]
+
+
+def _failed(message: Message) -> bool:
+    return message["role"] == "assistant" and (
+        message["stopReason"] in ("error", "aborted")
+    )
+
+
+def _answer_block(raw: Entry) -> Entry | None:
+    match raw.get("type"):
+        case "text":
+            return {**raw, "text": _text(raw.get("text"))}
+        case "thinking":
+            block = {**raw, "thinking": _text(raw.get("thinking"))}
+            if not isinstance(raw.get("thinkingSignature"), str):
+                block.pop("thinkingSignature", None)
+            return block
+        case "toolCall":
+            return {
+                **raw,
+                "id": _text(raw.get("id")),
+                "name": _text(raw.get("name")),
+                "arguments": _object(raw.get("arguments")),
+            }
+    return None
+
+
+def _texts(content: object, image_note: str) -> list[TextContent]:
+    """The text blocks. As in pi, one note stands for all images in a row."""
+    if isinstance(content, str):
+        return [_block(content)]
+    blocks: list[TextContent] = []
+    for raw in _objects(content):
+        if raw.get("type") == "text":
+            blocks.append(_block(_text(raw.get("text"))))
+        elif raw.get("type") == "image" and blocks[-1:] != [_block(image_note)]:
+            blocks.append(_block(image_note))
+    return blocks
+
+
+def _shell_text(raw: Entry) -> str:
+    """How pi tells the model about a command that the user ran."""
+    output = _text(raw.get("output"))
+    text = f"Ran `{_text(raw.get('command'))}`\n"
+    text += f"```\n{output}\n```" if output else "(no output)"
+    code = raw.get("exitCode")
+    if raw.get("cancelled"):
+        text += "\n\n(command cancelled)"
+    elif code:
+        text += f"\n\nCommand exited with code {code}"
+    if raw.get("truncated"):
+        note = "Output truncated"
+        if path := raw.get("fullOutputPath"):
+            note += f". Full output: {path}"
+        elif error := raw.get("fullOutputError"):
+            note += f". Could not save the full output: {error}"
+        text += f"\n\n[{note}]"
+    return text
+
+
+def _block(text: str) -> TextContent:
+    return {"type": "text", "text": text}
+
+
+def _user(content: list[TextContent], timestamp: int) -> UserMessage:
+    return {"role": "user", "content": content, "timestamp": timestamp}
+
+
+def _usage(value: object) -> Usage:
+    raw = _object(value)
+    cost = _object(raw.get("cost"))
+    return {
+        "input": _count(raw.get("input")),
+        "output": _count(raw.get("output")),
+        "cacheRead": _count(raw.get("cacheRead")),
+        "cacheWrite": _count(raw.get("cacheWrite")),
+        "totalTokens": _count(raw.get("totalTokens")),
+        "cost": {
+            "input": _number(cost.get("input")),
+            "output": _number(cost.get("output")),
+            "cacheRead": _number(cost.get("cacheRead")),
+            "cacheWrite": _number(cost.get("cacheWrite")),
+            "total": _number(cost.get("total")),
+        },
+    }
+
+
+def _time(value: object) -> int:
+    """An entry's time in the unit of messages."""
+    try:
+        return int(datetime.fromisoformat(_text(value)).timestamp() * 1000)
+    except (ValueError, OverflowError):
+        return 0
+
+
+def _number(value: object) -> float:
+    try:
+        return value if isinstance(value, int | float) and math.isfinite(value) else 0
+    except OverflowError:
+        return 0
+
+
+def _count(value: object) -> int:
+    return int(_number(value))
+
+
+def _text(value: object) -> str:
+    return value if isinstance(value, str) else ""
+
+
+def _object(value: object) -> Entry:
+    return value if isinstance(value, dict) else {}
+
+
+def _objects(value: object) -> list[Entry]:
+    return (
+        [item for item in value if isinstance(item, dict)]
+        if isinstance(value, list)
+        else []
+    )

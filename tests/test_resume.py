@@ -1,0 +1,908 @@
+"""Resuming, forking, naming and importing sessions."""
+
+import asyncio
+import json
+import os
+import shutil
+import subprocess
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fake_server import (
+    Barrier,
+    FakeServer,
+    anthropic_reply,
+    anthropic_tools,
+    openai_reply,
+)
+from real_pi import FIXTURES, VERSION, run_pi
+from test_cli import PPI, run
+from test_sessions import Entry, read
+
+from ppi import (
+    ModelNotFoundError,
+    PpiError,
+    SessionFileError,
+    create_agent_session,
+    fork_session,
+    import_session,
+    list_sessions,
+    session_info,
+)
+
+USAGE = {
+    **{"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3},
+    "cost": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "total": 2},
+}
+
+
+async def talk(*prompts: str, file: Path | None = None, **options: Any) -> Path:
+    async with await create_agent_session(session_file=file, **options) as session:
+        for prompt in prompts:
+            await session.prompt(prompt)
+        assert session.session_file
+        return session.session_file
+
+
+def user(content: object, **more: object) -> Entry:
+    message = {"role": "user", "content": content, "timestamp": 1}
+    return {"type": "message", "message": message | more}
+
+
+def answer(*content: object, stop: str = "stop", **more: object) -> Entry:
+    return {
+        "type": "message",
+        "message": {
+            "role": "assistant",
+            "content": list(content),
+            "api": "anthropic-messages",
+            "provider": "anthropic",
+            "model": "claude-opus-5-6",
+            "usage": USAGE,
+            "stopReason": stop,
+            "timestamp": 1,
+            **more,
+        },
+    }
+
+
+def text(value: str) -> Entry:
+    return {"type": "text", "text": value}
+
+
+def call(id_: str, name: str = "read") -> Entry:
+    return {"type": "toolCall", "id": id_, "name": name, "arguments": {"path": "x"}}
+
+
+def result(id_: str, *content: object) -> Entry:
+    message = {"role": "toolResult", "toolCallId": id_, "toolName": "read"}
+    more = {"content": list(content), "isError": False, "timestamp": 1}
+    return {"type": "message", "message": message | more}
+
+
+def write(path: Path, *entries: Entry, version: int | None = 3, **more: object) -> Path:
+    """A session as pi would write it, with the IDs e1, e2 and so on."""
+    header = {"type": "session", "version": version, "id": "abc", "cwd": os.getcwd()}
+    if version is None:
+        del header["version"]
+    lines: list[Entry] = [header | more]
+    parent = None
+    for number, entry in enumerate(entries, 1):
+        time = {"timestamp": "2026-12-24T08:58:44.259Z"}
+        if version in (2, 3):
+            entry = {"id": f"e{number}", "parentId": parent, **time, **entry}
+            parent = entry["id"]
+        lines.append(entry)
+    data = "".join(json.dumps(line, ensure_ascii=False) + "\n" for line in lines)
+    path.write_text(data, encoding="utf-8")
+    return path
+
+
+async def ask(server: FakeServer, source: Path, **options: Any) -> list[Any]:
+    """Import and continue a session, and return the messages the model got."""
+    server.reply(*anthropic_reply("Sure"))
+    await talk("Go on", file=import_session(source), **options)
+    return conversation(server)
+
+
+def conversation(server: FakeServer) -> list[Any]:
+    """The last request, with each block of text as the text alone."""
+    return [
+        (
+            message["role"],
+            *(block.get("text", block) for block in message["content"]),
+        )
+        for message in server.requests[-1].body["messages"]
+    ]
+
+
+# Continuing
+
+
+async def test_resumed_session_goes_on_where_it_ended(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    (tmp_path / "project" / "x").write_text("Milk", encoding="utf-8")
+    server.reply(*anthropic_tools(("read", {"path": "x"})))
+    server.reply(*anthropic_reply("One"))
+    path = await talk("Hi")
+    before = path.read_bytes()
+
+    server.reply(*anthropic_reply("Two"))
+    async with await create_agent_session(session_file=path) as session:
+        assert session.session_file == path.resolve()
+        assert [message["role"] for message in session.messages] == [
+            *("system", "user", "assistant", "toolResult", "assistant")
+        ]
+        assert path.read_bytes() == before
+        earlier = session.usage
+        await session.prompt("More")
+        assert session.usage["output"] == earlier["output"] * 3 // 2 == 45
+
+    first, last = server.requests[1].body, server.requests[2].body
+    assert last["system"] == first["system"]
+    assert last["tools"] == first["tools"]
+    assert last["messages"][: len(first["messages"])] == first["messages"]
+    assert conversation(server)[3:] == [("assistant", "One"), ("user", "More")]
+    assert path.read_bytes().startswith(before)
+    old = len(before.splitlines())
+    entries = read(path)
+    # Nothing has changed, so nothing but the messages is recorded.
+    assert [entry["message"]["role"] for entry in entries[old:]] == [
+        *("user", "assistant")
+    ]
+    assert entries[old]["parentId"] == entries[old - 1]["id"]
+
+
+async def test_latest_session_of_the_directory_comes_first(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    paths = []
+    # Pi's name for the folder is the same for the last two.
+    for name in ("a", "b/c", "b-c"):
+        (tmp_path / name).mkdir(parents=True)
+        os.chdir(tmp_path / name)
+        assert list(list_sessions()) == []
+        server.reply(*anthropic_reply("Hello"))
+        paths.append(await talk(f"In {name}"))
+    server.reply(*anthropic_reply("Hello"))
+    newer = await talk("Newer")
+    assert [info.path for info in list_sessions()] == [newer, paths[2]]
+    server.reply(*anthropic_reply("Hello"))
+    await talk("Again", file=paths[2])
+    first, second = list_sessions()
+    assert (first.path, second.path) == (paths[2], newer)
+    assert list(first.user_messages.values()) == ["In b-c", "Again"]
+    assert first.id in first.path.name
+    assert first.modified >= second.modified
+
+
+def test_command_continues_the_latest_or_another_session(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    for reply in ("A", "B", "C", "D", "E", "F"):
+        server.reply(*anthropic_reply(reply))
+    # Without a session, it starts one, as in pi.
+    assert run("--continue", "-p", "one").stdout == "A\n"
+    assert run("-p", "two", "--name", "Sec\nond\x1b[2J").stdout == "B\n"
+    assert run("-c", "-p", "three").stdout == "C\n"
+    assert conversation(server)[::2] == [("user", "two"), ("user", "three")]
+
+    listed = run("--resume", "-p", "four", typed="1\n")
+    assert (listed.returncode, listed.stdout) == (0, "D\n")
+    first, second, _ = listed.stderr.split("\n")
+    assert first.startswith("   1  2")
+    assert first.endswith("  one")
+    assert second.endswith("  Sec ond?[2J")
+    assert conversation(server)[::2] == [("user", "one"), ("user", "four")]
+
+    older = list(list_sessions())[1]
+    assert run("--session", older.id[:13], "-p", "five").stdout == "E\n"
+    os.chdir(tmp_path)
+    assert run("--session", str(older.path), "-p", "six").stdout == "F\n"
+    assert len(conversation(server)) == 7
+    assert str(older.cwd) in server.requests[-1].body["system"]
+
+
+@pytest.mark.parametrize("typed", ["", "0\n", "2\n", "x\n"])
+def test_command_does_nothing_without_a_choice(server: FakeServer, typed: str) -> None:
+    server.reply(*anthropic_reply("A"))
+    assert run("-p", "one").returncode == 0
+    listed = run("--resume", "-p", "two", typed=typed)
+    assert (listed.returncode, listed.stdout) == (1, "")
+    assert "No session was chosen" in listed.stderr
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize(
+    ("args", "reason"),
+    [
+        (["--resume"], "no session yet"),
+        (["--session", "abc"], "no session with the ID abc"),
+        (["--session", "gone.jsonl"], "No such file"),
+        (["--import", "gone.jsonl"], "No such file"),
+        (["--fork", "./"], "directory"),
+    ],
+)
+def test_command_explains_a_missing_session(args: list[str], reason: str) -> None:
+    failed = run(*args, "-p", "Hi")
+    assert (failed.returncode, failed.stdout) == (1, "")
+    assert reason in failed.stderr
+    assert "Traceback" not in failed.stderr
+
+
+async def test_name_is_stored_as_in_pi(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    async with await create_agent_session() as session:
+        session.set_name("  First\ntry ")
+        assert session.name == "First try"
+        await session.prompt("Hi")
+        path = session.session_file
+    assert path
+    entries = read(path)
+    named = next(entry for entry in entries if entry["type"] == "session_info")
+    assert named["name"] == "First try"
+    async with await create_agent_session(session_file=path) as session:
+        assert session.name == "First try"
+        session.set_name("Second")
+        assert session_info(path).name == "Second"
+        session.set_name("")
+        assert session.name is None
+    assert session_info(path).name is None
+    assert read(path)[: len(entries)] == entries
+
+
+async def test_another_model_goes_on_and_is_recorded(server: FakeServer) -> None:
+    settings = {"providers": {"local": {"baseUrl": f"{server.url}/v1"}}}
+    server.reply(*anthropic_reply("One"))
+    path = await talk("Hi")
+    server.reply(*openai_reply("Two"))
+    await talk("More", file=path, model="local/m", settings=settings)
+    assert [entry.get("modelId") for entry in read(path)[6:]] == ["m", None, None]
+    # From here on it is the model of the session, which the settings must know.
+    with pytest.raises(ModelNotFoundError, match="own model.*local/m.*--model"):
+        await talk("Again", file=path)
+    server.reply(*openai_reply("Three"))
+    await talk("Again", file=path, settings=settings)
+    roles = [message["role"] for message in server.requests[-1].body["messages"]]
+    assert roles == ["system", *("user", "assistant") * 2, "user"]
+
+
+# Forking
+
+
+async def test_fork_leaves_out_the_message_and_what_follows(server: FakeServer) -> None:
+    for reply in ("One", "Two", "Three"):
+        server.reply(*anthropic_reply(reply))
+    source = await talk("a", "b", "c")
+    before, changed = source.read_bytes(), source.stat().st_mtime_ns
+    messages = session_info(source).user_messages
+    assert list(messages.values()) == ["a", "b", "c"]
+    fork = fork_session(source, list(messages)[1])
+
+    header, *entries = read(fork)
+    parent, *originals = read(source)
+    assert header["parentSession"] == str(source)
+    assert header["id"] != parent["id"]
+    assert header["id"] in fork.name
+    assert header | parent == {"parentSession": str(source), **parent}
+    assert entries == originals[:5]
+    assert fork.stat().st_mode & 0o777 == 0o600
+
+    server.reply(*anthropic_reply("Other"))
+    await talk("d", file=fork)
+    assert conversation(server) == [("user", "a"), ("assistant", "One"), ("user", "d")]
+    assert (source.read_bytes(), source.stat().st_mtime_ns) == (before, changed)
+    assert [info.path for info in list_sessions()] == [fork, source]
+
+
+async def test_fork_from_the_first_message_starts_anew(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    source = await talk("a")
+    fork = fork_session(source, next(iter(session_info(source).user_messages)))
+    server.reply(*anthropic_reply("Two"))
+    await talk("b", file=fork)
+    assert conversation(server) == [("user", "b")]
+    assert len(read(fork)) == len(read(source))
+
+
+async def test_only_the_users_messages_can_be_forked(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    source = await talk("a")
+    for entry_id in (read(source)[-1]["id"], "nope"):
+        with pytest.raises(SessionFileError, match="no user message with the ID"):
+            fork_session(source, entry_id)
+    assert [info.path for info in list_sessions()] == [source]
+
+
+def test_command_forks_from_a_chosen_message(server: FakeServer) -> None:
+    for reply in ("One", "Two", "Three"):
+        server.reply(*anthropic_reply(reply))
+    run("-p", "a")
+    run("-c", "-p", "b")
+    (source,) = list_sessions()
+    before = source.path.read_bytes()
+    forked = run("--fork", source.id, "-p", "c", typed="2\n")
+    assert (forked.returncode, forked.stdout) == (0, "Three\n")
+    assert forked.stderr == "   1  a\n   2  b\nNumber of the message: "
+    assert conversation(server) == [("user", "a"), ("assistant", "One"), ("user", "c")]
+    assert source.path.read_bytes() == before
+
+
+# Importing
+
+
+@pytest.mark.parametrize("version", [None, 1, 2, 3])
+async def test_import_converts_the_copy_only(
+    server: FakeServer, tmp_path: Path, version: int | None
+) -> None:
+    old = version in (None, 1)
+    custom = {"role": "custom" if version == 3 else "hookMessage", "content": "Note"}
+    entries: list[Entry] = [
+        user("Forgotten"),
+        answer(text("Gone")),
+        user("Kept", future=[1.5, "é\u2028"]),
+        {
+            "type": "compaction",
+            "summary": "Before",
+            "tokensBefore": 9,
+            # The header counts too.
+            **({"firstKeptEntryIndex": 3} if old else {"firstKeptEntryId": "e3"}),
+        },
+        {"type": "message", "message": custom},
+        {"type": "from_the_future", "data": {"a": None}},
+        answer(text("Yes")),
+    ]
+    source = write(tmp_path / "old.jsonl", *entries, version=version, extra={"x": 1})
+    with source.open("ab") as file:
+        file.write(b'{"type": "message", "mess\n')
+    before = source.read_bytes()
+    messages = await ask(server, source)
+    assert source.read_bytes() == before
+    assert [name for name in os.listdir(tmp_path) if "jsonl" in name] == [source.name]
+    summary = (
+        "The conversation history before this point was compacted into the following "
+        "summary:\n\n<summary>\nBefore\n</summary>"
+    )
+    assert messages == [
+        ("user", summary),
+        ("user", "Kept"),
+        ("user", "Note"),
+        ("assistant", "Yes"),
+        ("user", "Go on"),
+    ]
+    (info,) = list_sessions()
+    assert (info.path.name, info.id) == ("old.jsonl", "abc")
+    lines = info.path.read_bytes().split(b"\n")
+    assert lines[8] == b'{"type": "message", "mess'
+    header, *copied = [json.loads(line) for line in lines[:8]]
+    assert (header["version"], header["extra"]) == (3, {"x": 1})
+    ids = [entry["id"] for entry in copied]
+    assert [entry["parentId"] for entry in copied] == [None, *ids[:-1]]
+    assert copied[3]["firstKeptEntryId"] == ids[2]
+    assert "firstKeptEntryIndex" not in copied[3]
+    for original, entry in zip(entries, copied, strict=True):
+        if original["type"] in ("message", "from_the_future"):
+            if original.get("message") == custom:
+                original = {"type": "message", "message": {**custom, "role": "custom"}}
+            assert original.items() <= entry.items()
+
+
+async def test_second_import_does_not_replace_the_first(tmp_path: Path) -> None:
+    source = write(tmp_path / "old.jsonl", user("Hi"))
+    first, second = import_session(source), import_session(source)
+    assert (first.name, second.name) == ("old.jsonl", "old-1.jsonl")
+    assert first.read_bytes() == second.read_bytes()
+    assert first.stat().st_mode & 0o777 == 0o600
+    failed = run("--session", "abc", "-p", "Hi")
+    assert f"Several sessions have the ID abc. Give a path:\n{second}" in failed.stderr
+
+
+def test_command_imports_and_continues(server: FakeServer, tmp_path: Path) -> None:
+    source = write(tmp_path / "old.jsonl", user("Hi"), answer(text("Hello")))
+    server.reply(*anthropic_reply("Sure"))
+    done = run("--import", str(source), "-p", "Go on")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "Sure\n", "")
+    assert conversation(server) == [
+        *(("user", "Hi"), ("assistant", "Hello"), ("user", "Go on"))
+    ]
+
+
+async def test_unknown_entries_and_fields_survive_everything(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    source = write(
+        tmp_path / "new.jsonl",
+        {"type": "hologram", "depth": 3},
+        user("Hi", mood="good"),
+        answer(text("Hello"), {"type": "smell", "data": "x"}, tint=7),
+        {"type": "hologram", "depth": 4, "nested": {"n": 1.0}},
+        user("More"),
+        future="yes",
+    )
+    lines = source.read_bytes().split(b"\n")[:-1]
+    copy = import_session(source)
+    assert copy.read_bytes() == source.read_bytes()
+    assert await ask(server, source) == [
+        *(("user", "Hi"), ("assistant", "Hello"), ("user", "More"), ("user", "Go on"))
+    ]
+    (resumed, _) = list_sessions()
+    assert resumed.path.read_bytes().split(b"\n")[: len(lines)] == lines
+    fork = fork_session(resumed.path, "e5")
+    assert fork.read_bytes().split(b"\n")[1:-1] == lines[1:5]
+
+
+async def test_nothing_is_written_outside_ppis_directory(tmp_path: Path) -> None:
+    source = write(tmp_path / "pi.jsonl", user("Hi"))
+    before = source.read_bytes()
+    with pytest.raises(SessionFileError, match="Import it"):
+        await create_agent_session(session_file=source)
+    link = import_session(source).with_name("link.jsonl")
+    link.symlink_to(source)
+    with pytest.raises(SessionFileError, match="Import it"):
+        await create_agent_session(session_file=link)
+    assert source.read_bytes() == before
+
+
+@pytest.mark.parametrize("cwd", ["/gone/away", "", ".", 5, None, "a\0b"])
+async def test_session_of_a_missing_directory_can_be_forked(
+    server: FakeServer, tmp_path: Path, cwd: object
+) -> None:
+    source = write(tmp_path / "pi.jsonl", user("Hi"), user("More"), cwd=cwd)
+    with pytest.raises(SessionFileError, match="does not exist.*fork"):
+        import_session(source)
+    assert not (tmp_path / "home" / ".ppi").exists()
+    server.reply(*anthropic_reply("Sure"))
+    await talk("Go on", file=fork_session(source, "e2"), model="claude-opus-5-6")
+    assert conversation(server) == [("user", "Hi"), ("user", "Go on")]
+
+
+# The context
+
+
+async def test_context_follows_pis_rules(server: FakeServer, tmp_path: Path) -> None:
+    system = {"role": "system", "content": "", "sections": {"old": "Old"}}
+    shell = {"role": "bashExecution", "command": "ls", "output": "x", "exitCode": 2}
+    silent = {"role": "bashExecution", "command": "true", "output": "", "exitCode": 0}
+    source = write(
+        tmp_path / "pi.jsonl",
+        {"type": "message", "message": {**system, "timestamp": 1}},
+        user("Summarized"),
+        answer(text("Summarized too")),
+        {"type": "compaction", "summary": "Older", "firstKeptEntryId": "e2"},
+        user("Kept"),
+        {"type": "message", "message": {**system, "timestamp": 2}},
+        answer(text("Failed"), stop="error"),
+        {"type": "context_edit", "targetId": "e7", "replacement": None},
+        answer(text("Long story")),
+        {
+            "type": "compaction",
+            "summary": "Newer",
+            "firstKeptEntryId": "e5",
+            "systemMessage": {
+                **system,
+                "content": "Be kind.",
+                "toolsAdded": [{"name": "grep", "description": "", "parameters": {}}],
+            },
+        },
+        {
+            "type": "context_edit",
+            "targetId": "e9",
+            "replacement": {"content": "Lost edit"},
+        },
+        {"type": "context_edit", "targetId": "e9", "replacement": {"content": "Short"}},
+        {"type": "custom_message", "customType": "x", "content": "Custom"},
+        {"type": "custom", "customType": "x", "data": "Not for the model"},
+        {"type": "branch_summary", "fromId": "e1", "summary": "Tried"},
+        {"type": "message", "message": shell},
+        {"type": "message", "message": {**silent, "cancelled": True}},
+        {"type": "message", "message": {**shell, "excludeFromContext": True}},
+        {"type": "label", "targetId": "e5", "label": "mark"},
+    )
+    assert await ask(server, source) == [
+        (
+            "user",
+            "The conversation history before this point was compacted into the "
+            "following summary:\n\n<summary>\nNewer\n</summary>",
+        ),
+        ("user", "Kept"),
+        ("assistant", "Short"),
+        ("user", "Custom"),
+        (
+            "user",
+            "The following is a summary of a branch that this conversation came back "
+            "from:\n\n<summary>\nTried</summary>",
+        ),
+        ("user", "Ran `ls`\n```\nx\n```\n\nCommand exited with code 2"),
+        ("user", "Ran `true`\n(no output)\n\n(command cancelled)"),
+        ("user", "Go on"),
+    ]
+    body = server.requests[-1].body
+    assert body["system"].startswith("Be kind.\n\nYou are a coding assistant")
+    assert "Old" not in body["system"]
+    assert [tool["name"] for tool in body["tools"]] == ["read", "bash"]
+    # What was sent is also what the file says, as a change of what it said before.
+    (info,) = list_sessions()
+    change = read(info.path)[-3]["message"]
+    assert change["sections"]["old"] is None
+    assert change["toolsRemoved"] == [{"name": "grep"}]
+    assert [tool["name"] for tool in change["toolsAdded"]] == ["read", "bash"]
+
+
+async def test_kept_answers_do_not_shrink_the_next_one(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """Their token counts are from before the compaction."""
+    full = answer(text("Long"), usage={**USAGE, "totalTokens": 990_000})
+    source = write(
+        tmp_path / "pi.jsonl",
+        user("Hi"),
+        full,
+        {"type": "compaction", "summary": "Short", "firstKeptEntryId": "e2"},
+    )
+    await ask(server, source)
+    assert server.requests[-1].body["max_tokens"] == 128_000
+
+
+async def test_changes_of_the_prompt_add_up(server: FakeServer, tmp_path: Path) -> None:
+    def system(**more: object) -> Entry:
+        message = {"role": "system", "content": "", "timestamp": 1}
+        return {"type": "message", "message": message | more}
+
+    tool = {"name": "grep", "description": "Search", "parameters": {}}
+    source = write(
+        tmp_path / "pi.jsonl",
+        system(sections={"one": "1", "two": "2"}, toolsAdded=[tool]),
+        user("Hi"),
+        system(sections={"one": None, "three": "3"}, toolsRemoved=[{"name": "grep"}]),
+        system(content=[text("Extra")]),
+    )
+    async with await create_agent_session(
+        session_file=import_session(source)
+    ) as session:
+        message = session.messages[0]
+        assert message["role"] == "system"
+        assert message["content"] == "Extra"
+        assert message["sections"] == {"two": "2", "three": "3"}
+        assert message.get("toolsAdded") == []
+
+
+async def test_images_become_a_note(server: FakeServer, tmp_path: Path) -> None:
+    image = {"type": "image", "data": "AAAA", "mimeType": "image/png"}
+    source = write(
+        tmp_path / "pi.jsonl",
+        user([text("Look"), image, image, text("Nice")]),
+        answer(call("t1"), stop="toolUse"),
+        result("t1", image),
+    )
+    messages = await ask(server, source)
+    note = "image omitted: model does not support images)"
+    assert messages[0] == ("user", "Look", f"({note}", "Nice")
+    assert messages[2][1]["content"] == f"(tool {note}"
+    assert "AAAA" not in str(server.requests[-1].body)
+    (info,) = list_sessions()
+    assert "AAAA" in info.path.read_text(encoding="utf-8")
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "local/m"])
+async def test_broken_conversation_is_valid_for_every_provider(
+    server: FakeServer, tmp_path: Path, model: str
+) -> None:
+    long_id = "call_1|" + "x" * 80
+    source = write(
+        tmp_path / "pi.jsonl",
+        answer(text("I speak first")),
+        result("t0", text("Nobody asked")),
+        user("Hi"),
+        answer(call("t1"), call("t2"), call(""), stop="toolUse"),
+        {"type": "custom_message", "customType": "x", "content": "Meanwhile"},
+        result("t2", text("Two")),
+        result("", text("Empty")),
+        result("t2", text("Twice")),
+        answer(call("t9"), stop="aborted"),
+        result("t9", text("Of an aborted answer")),
+        answer(call("t8"), stop="error"),
+        user(None),
+        # The same ID again, as some servers send it.
+        answer(call("t1"), call(long_id, "edit file"), model="other", stop="toolUse"),
+        result("t1", text("One")),
+        result(long_id, text("Long")),
+        answer(
+            {"type": "thinking", "thinking": "Hm", "thinkingSignature": 5},
+            text("Done"),
+            {"type": "toolCall", "id": 7, "arguments": "x"},
+        ),
+    )
+    settings = {"providers": {"local": {"baseUrl": f"{server.url}/v1"}}}
+    is_anthropic = model.startswith("anthropic")
+    server.reply(*(anthropic_reply if is_anthropic else openai_reply)("Sure"))
+    path = import_session(source)
+    await talk("Go on", file=path, model=model, settings=settings)
+    assert read(path)[-1]["message"]["stopReason"] == "stop"
+    messages = server.requests[-1].body["messages"]
+
+    waiting: list[str] = []
+    seen: list[str] = []
+    results: list[object] = []
+    for message in messages:
+        blocks = message["content"] if is_anthropic else [message]
+        done = [
+            (block.get("tool_use_id") or block.get("tool_call_id"), block["content"])
+            for block in blocks
+            if block.get("type") == "tool_result" or block.get("role") == "tool"
+        ]
+        if not done:
+            assert waiting == []
+        for id_, content in done:
+            waiting.remove(id_)
+            results.append(content)
+        calls = message.get("tool_calls") or []
+        if is_anthropic:
+            calls = [block for block in blocks if block["type"] == "tool_use"]
+        waiting += [item["id"] for item in calls]
+        seen += [item["id"] for item in calls]
+    assert waiting == []
+    assert len(set(seen)) == len(seen) == 6
+    assert all(id_ and len(id_) <= 64 and "|" not in id_ for id_ in seen)
+    missing = "No result provided"
+    assert results == ["Two", "Empty", missing, "One", "Long", missing]
+    first = next(message for message in messages if message["role"] != "system")
+    assert first["role"] == "user"
+    assert "aborted" not in str(messages)
+
+
+async def test_nonsense_in_entries_does_no_harm(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    values: list[object] = [None, 5, "x", [], [5], {}, {"a": 1}, 10**400]
+    entries: list[Entry] = []
+    for value in values:
+        entries += [
+            {"type": "message", "message": value},
+            user(value),
+            answer(text("x"), usage=value, stopReason=value, timestamp=value),
+            {"type": "message", "message": {"role": "system", "sections": value}},
+            {"type": "message", "message": {"role": "system", "toolsAdded": value}},
+            {"type": "message", "message": {"role": "bashExecution", "output": value}},
+            {"type": "context_edit", "targetId": value, "replacement": value},
+            {"type": "custom_message", "content": value, "timestamp": value},
+            {"type": "session_info", "name": value},
+            {"type": "usage", "usage": {"input": value, "cost": value}},
+            {"type": "compaction", "firstKeptEntryId": value, "systemMessage": value},
+            {"type": value},
+        ]
+    entries += [user("Hi"), {"type": "model_change", "provider": 5, "modelId": []}]
+    source = write(tmp_path / "pi.jsonl", *entries)
+    messages = await ask(server, source, model="claude-opus-5-6")
+    assert messages[-2:] == [("user", "Hi"), ("user", "Go on")]
+
+
+# Damage, and others who write
+
+
+async def test_half_written_last_line_stays_and_harms_nothing(
+    server: FakeServer,
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    with path.open("ab") as file:
+        file.write(b'{"type":"message","id":"12')
+    before = path.read_bytes()
+    server.reply(*anthropic_reply("Two"))
+    await talk("b", file=path)
+    assert path.read_bytes().startswith(before + b"\n")
+    server.reply(*anthropic_reply("Three"))
+    await talk("c", file=path)
+    assert conversation(server) == [
+        *(("user", "a"), ("assistant", "One"), ("user", "b"), ("assistant", "Two")),
+        ("user", "c"),
+    ]
+
+
+async def test_missing_last_newline_is_added(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    path.write_bytes(path.read_bytes().removesuffix(b"\n"))
+    server.reply(*anthropic_reply("Two"))
+    await talk("b", file=path)
+    assert len(read(path)) == 8
+    assert len(conversation(server)) == 3
+
+
+async def test_damage_in_the_middle_is_not_passed_over(server: FakeServer) -> None:
+    for reply in ("One", "Two"):
+        server.reply(*anthropic_reply(reply))
+    path = await talk("a", "b")
+    lines = path.read_bytes().split(b"\n")
+    lines[5] = lines[5][:40]
+    path.write_bytes(b"\n".join(lines))
+    before = path.read_bytes()
+    with pytest.raises(SessionFileError, match="damaged"):
+        await create_agent_session(session_file=path)
+    with pytest.raises(SessionFileError, match="damaged"):
+        import_session(path)
+    first, last = session_info(path).user_messages
+    with pytest.raises(SessionFileError, match="damaged"):
+        fork_session(path, last)
+    assert len(read(fork_session(path, first))) == 4
+    assert path.read_bytes() == before
+
+
+@pytest.mark.parametrize(
+    ("data", "reason"),
+    [
+        ("", "not a session"),
+        ('{"type":"message","id":"a"}\n', "not a session"),
+        ('{"type":"session","version":3}\n', "not a session"),
+        ("[" * 100_000, "not a session"),
+        ('{"type":"session","version":4,"id":"a"}\n', "version 4.*Update ppi"),
+        ('{"type":"session","version":"x","id":"a"}\n', "version 'x'"),
+        (
+            '{"type":"session","version":3,"id":"a"}\n'
+            '{"type":"x","id":"b","parentId":"c"}\n'
+            '{"type":"x","id":"c","parentId":"b"}\n',
+            "damaged",
+        ),
+    ],
+)
+async def test_file_that_cannot_be_continued_is_left_alone(
+    server: FakeServer, tmp_path: Path, data: str, reason: str
+) -> None:
+    data = data.replace('"id":"a"', f'"id":"a","cwd":{json.dumps(os.getcwd())}')
+    path = import_session(write(tmp_path / "pi.jsonl", user("Hi")))
+    path.write_text(data, encoding="utf-8")
+    with pytest.raises(SessionFileError, match=reason):
+        await create_agent_session(session_file=path)
+    with pytest.raises(SessionFileError, match=reason):
+        import_session(path)
+    assert path.read_text(encoding="utf-8") == data
+    assert list(path.parent.iterdir()) == [path]
+    if "version" in reason:
+        # The latest session is not passed over for an older one.
+        failed = run("--continue", "-p", "Hi")
+        assert (failed.returncode, len(server.requests)) == (1, 0)
+
+
+def test_session_in_use_cannot_be_continued_by_another(server: FakeServer) -> None:
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    with subprocess.Popen([PPI, "-p", "Hi"], stdout=subprocess.DEVNULL) as process:
+        assert barrier.reached.wait(10)
+        (info,) = list_sessions()
+        before = info.path.read_bytes()
+        refused = run("--continue", "-p", "Me too")
+        assert (refused.returncode, refused.stdout) == (1, "")
+        assert "already open" in refused.stderr
+        with pytest.raises(SessionFileError, match="already open"):
+            asyncio.run(create_agent_session(session_file=info.path))
+        assert info.path.read_bytes() == before
+        barrier.release()
+    assert process.returncode == 0
+    assert len(server.requests) == 1
+    server.reply(*anthropic_reply("Yes"))
+    assert run("--continue", "-p", "Now?").stdout == "Yes\n"
+
+
+async def test_close_lets_go_of_the_session(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    async with await create_agent_session() as session:
+        await session.prompt("Hi")
+        path = session.session_file
+        with pytest.raises(SessionFileError, match="already open"):
+            await create_agent_session(session_file=path)
+    with pytest.raises(ModelNotFoundError):
+        await create_agent_session(session_file=path, model="x/y")
+    async with await create_agent_session(session_file=path):
+        pass
+
+
+async def test_background_process_does_not_keep_the_session(
+    server: FakeServer,
+) -> None:
+    command = "sleep 30 > /dev/null 2>&1 & echo $!"
+    server.reply(*anthropic_tools(("bash", {"command": command})))
+    server.reply(*anthropic_reply("Started"))
+    path = await talk("Hi")
+    try:
+        async with await create_agent_session(session_file=path):
+            pass
+    finally:
+        started = read(path)[-2]["message"]["content"][0]["text"]
+        os.kill(int(started), 15)
+
+
+@pytest.mark.parametrize("how", ["append", "replace"])
+async def test_change_by_another_program_is_noticed(
+    server: FakeServer, how: str
+) -> None:
+    """Pi does not know about the lock."""
+    server.reply(*anthropic_reply("One"))
+    async with await create_agent_session() as session:
+        await session.prompt("a")
+        path = session.session_file
+        assert path
+        if how == "append":
+            leaf = read(path)[-1]["id"]
+            entry = {"id": "pi1", "parentId": leaf, **user("From pi")}
+            with path.open("a", encoding="utf-8") as file:
+                file.write(json.dumps(entry) + "\n")
+        else:
+            copy = path.with_name("copy")
+            shutil.copy(path, copy)
+            copy.replace(path)
+        before = path.read_bytes()
+        with pytest.raises(SessionFileError, match="Another program"):
+            await session.prompt("b")
+    assert path.read_bytes() == before
+    assert len(server.requests) == 1
+    server.reply(*anthropic_reply("Two"))
+    await talk("c", file=path)
+    assert (("user", "From pi") in conversation(server)) == (how == "append")
+
+
+async def test_resumed_session_must_be_saved(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a")
+    with pytest.raises(PpiError, match="persist=True"):
+        await create_agent_session(session_file=path, persist=False)
+    assert run("-c", "--no-session", "-p", "b").returncode == 2
+
+
+# The real pi
+
+
+@pytest.fixture
+def pi(server: FakeServer, tmp_path: Path) -> tuple[str, Path]:
+    found = shutil.which("pi")
+    if not found:
+        pytest.skip(f"pi {VERSION} is not installed")
+    home = tmp_path / "pi"
+    home.mkdir()
+    version = run_pi(found, home, home, server, "--version").strip()
+    if version != VERSION:
+        pytest.skip(f"needs pi {VERSION}, found {version}")
+    return found, home
+
+
+@pytest.mark.parametrize("fixture", ["text", "tool"])
+async def test_pi_and_ppi_take_turns(
+    server: FakeServer, tmp_path: Path, pi: tuple[str, Path], fixture: str
+) -> None:
+    project = tmp_path / "project"
+    recorded = (FIXTURES / f"{fixture}.jsonl").read_text(encoding="utf-8")
+    source = tmp_path / "pi.jsonl"
+    source.write_text(
+        recorded.replace("/private/tmp/ppi-fixtures/project", os.getcwd()),
+        encoding="utf-8",
+    )
+    original = source.read_bytes()
+    before = await ask(server, source)
+    assert (before[0], before[-1]) == (("user", "Hi"), ("user", "Go on"))
+    system = server.requests[-1].body["system"]
+    assert "running inside ppi" in system
+    assert "running inside pi," not in system
+    assert "docs" not in system
+    assert source.read_bytes() == original
+
+    (imported,) = list_sessions()
+    ids = list(imported.user_messages)
+    paths = [imported.path, fork_session(imported.path, ids[1])]
+    for path in paths:
+        ours = path.read_bytes()
+        copy = tmp_path / "copy.jsonl"
+        copy.write_bytes(ours)
+        server.reply(*anthropic_reply("Welcome"))
+        args = (*pi, project, server, "--session", str(copy), "-p", "Pi here")
+        assert await asyncio.to_thread(run_pi, *args) == "Welcome\n"
+        assert copy.read_bytes().startswith(ours)
+        theirs = [turn for turn in conversation(server) if turn[0] != "system"]
+        assert theirs[-1] == ("user", "Pi here")
+        texts = [t[1] for t in theirs if t[0] == "user" and isinstance(t[1], str)]
+        whole = path == imported.path
+        assert texts == ["Hi", *(["More", "Go on"] if whole else []), "Pi here"]
+
+        again = await ask(server, copy)
+        assert again[: len(theirs)] == theirs
+        assert again[len(theirs) :] == [("assistant", "Welcome"), ("user", "Go on")]
+        assert server.requests[-1].body["system"] == system

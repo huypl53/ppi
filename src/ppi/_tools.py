@@ -90,9 +90,10 @@ async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
 
 
 def with_missing_results(messages: list[Message]) -> list[Message]:
-    """The conversation with a result for every call, which providers insist on.
+    """The conversation as providers accept it, with a result for every call.
 
-    A call has none if its prompt ended early, for example because it was cancelled.
+    A call has none if its prompt ended before the tools did, as in a crash. As in pi,
+    a failed or aborted answer is left out, and so are its calls, which never ran.
     """
     complete: list[Message] = []
     waiting: dict[str, ToolCall] = {}
@@ -116,12 +117,13 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
             waiting.pop(message["toolCallId"], None)
         else:
             fill()
-        complete.append(message)
-        # A failed answer is not sent again, and neither are its calls.
-        if message["role"] == "assistant" and message["stopReason"] != "error":
+        if message["role"] == "assistant":
+            if message["stopReason"] in ("error", "aborted"):
+                continue
             for block in message["content"]:
                 if block["type"] == "toolCall":
                     waiting[block["id"]] = block
+        complete.append(message)
     fill()
     return complete
 
