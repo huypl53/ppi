@@ -9,6 +9,7 @@ import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
+from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import Any, Literal, Self, cast
 
@@ -101,7 +102,7 @@ async def create_agent_session(
     settings: Mapping[str, object] | None = None,
     persist: bool = True,
     session_file: str | os.PathLike[str] | None = None,
-    extensions: Sequence[Extension | str | os.PathLike[str]] = (),
+    extensions: Sequence[Extension | str | os.PathLike[str] | EntryPoint] = (),
     on_extension_error: Callable[[ExtensionError], None] = _log_error,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
@@ -115,10 +116,11 @@ async def create_agent_session(
     with the model of that session. `list_sessions`, `fork_session` and `import_session`
     give such files. Until it is closed, nobody else can continue the same file.
     An extension is a function that takes the ExtensionAPI, or the path of a Python file
-    that defines one named `extension`. They load in the given order. One that fails is
-    left out, and the session works without it. `on_extension_error` is told about that,
-    and about every later failure. If it raises, creating the session or the prompt fails
-    with that exception. By default the error is logged.
+    that defines one named `extension`, or an entry point that names one. They load in
+    the given order. One that fails is left out, and the session works without it.
+    `on_extension_error` is told about that, and about every later failure. If it raises,
+    creating the session or the prompt fails with that exception. By default the error is
+    logged.
     """
     models = Models(settings or {})
     chosen = None if model is None else models.find(model)
@@ -161,7 +163,7 @@ async def _started(session: "AgentSession") -> "AgentSession":
 
 
 async def _load(
-    extensions: Sequence[Extension | str | os.PathLike[str]],
+    extensions: Sequence[Extension | str | os.PathLike[str] | EntryPoint],
     report: Callable[[ExtensionError], None],
     cwd: str,
 ) -> ExtensionHost:

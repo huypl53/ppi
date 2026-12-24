@@ -8,6 +8,7 @@ import time
 from collections.abc import Awaitable, Callable, Coroutine, Sequence
 from dataclasses import dataclass, field
 from importlib.machinery import SourceFileLoader
+from importlib.metadata import EntryPoint
 from importlib.util import module_from_spec, spec_from_loader
 from pathlib import Path
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, overload
@@ -660,10 +661,15 @@ class ExtensionHost:
         if self._tasks:
             await asyncio.wait(self._tasks, timeout=seconds)
 
-    async def load(self, source: str | os.PathLike[str] | Extension) -> None:
+    async def load(
+        self, source: str | os.PathLike[str] | EntryPoint | Extension
+    ) -> None:
         """Add one extension, or report why that is not possible and add nothing."""
         if isinstance(source, str | os.PathLike):
             name = os.fspath(source)
+        elif isinstance(source, EntryPoint):
+            package = f"{source.dist.name}:" if source.dist else ""
+            name = f"{package}{source.name}"
         else:
             module = getattr(source, "__module__", "")
             name = f"{module}.{getattr(source, '__qualname__', repr(source))}"
@@ -671,6 +677,8 @@ class ExtensionHost:
         try:
             if isinstance(source, str | os.PathLike):
                 source = await _call(_from_file, name)
+            elif isinstance(source, EntryPoint):
+                source = await _call(source.load)
             await _call(source, api)
         except Exception as error:  # noqa: BLE001, one extension must not stop the agent
             api._has_failed = True

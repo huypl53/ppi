@@ -481,7 +481,8 @@ class ExtensionError(PpiError):
 
     def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
         self.extension = extension
-        """The path of its file, or the full name of its function."""
+        """The path of its file, the full name of its function, or, for an entry point,
+        `package:name`."""
         self.event = event
         """The event it was handling, or None if it failed to load."""
         doing = f"failed in {event}" if event else "could not be loaded"
