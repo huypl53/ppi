@@ -16,7 +16,13 @@ from dataclasses import replace
 from typing import BinaryIO
 
 from ppi import _changes
-from ppi._contract import RegisteredTool, ToolContext, ToolError, define_tool
+from ppi._contract import (
+    RegisteredTool,
+    ToolContext,
+    ToolError,
+    ToolOutput,
+    define_tool,
+)
 from ppi._signal import CancelSignal
 from ppi._types import Message, Tool, ToolCall
 
@@ -37,12 +43,12 @@ IDLE_SECONDS = 0.1
 def _builtin(
     declaration: Tool,
     snippet: str,
-    run: Callable[..., Awaitable[str]],
+    run: Callable[..., Awaitable[ToolOutput]],
     guidelines: list[str] | tuple[str, ...] = (),
     *,
     changes_files: bool = False,
 ) -> RegisteredTool:
-    async def call(arguments: dict[str, object], ctx: ToolContext) -> str:
+    async def call(arguments: dict[str, object], ctx: ToolContext) -> ToolOutput:
         # As in pi, what the schema does not name is ignored.
         known = declaration["parameters"]["properties"]
         given = {key: value for key, value in arguments.items() if key in known}
