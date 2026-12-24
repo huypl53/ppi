@@ -5,6 +5,9 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import ConfigDict, Field, with_config
 
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+"""How much a model is asked to think before it answers, from little to much."""
+
 # A session of pi, or of a later version, has fields that we do not know. Without this,
 # messages would be as strict as what an extension returns them in, and be refused there.
 _open = with_config(ConfigDict(extra="allow"))
@@ -23,6 +26,7 @@ class ThinkingContent(TypedDict):
     type: Literal["thinking"]
     thinking: str
     thinkingSignature: NotRequired[str]
+    """What the provider needs back with it, in a form of its own."""
     redacted: NotRequired[bool]
 
 

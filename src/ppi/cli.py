@@ -1,17 +1,18 @@
 import argparse
 import asyncio
 import io
+import json
 import os
 import re
 import signal
 import sys
 import traceback
-from collections.abc import Callable, Coroutine
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import EntryPoint, version
 from pathlib import Path
-from typing import TYPE_CHECKING, NoReturn, TextIO
+from typing import TYPE_CHECKING, NoReturn, TextIO, get_args
 
 from ppi import (
     AgentEvent,
@@ -19,6 +20,7 @@ from ppi import (
     ExtensionError,
     PpiError,
     SessionInfo,
+    ThinkingLevel,
     Usage,
     create_agent_session,
     fork_session,
@@ -109,8 +111,43 @@ def main() -> int:
         metavar="FILE",
         help="load an extension from a Python file (can be repeated)",
     )
+    parser.add_argument(
+        "--mode",
+        choices=["text", "json"],
+        help="json answers the prompt like -p, and writes the events as JSON lines",
+    )
+    tools = parser.add_mutually_exclusive_group()
+    tools.add_argument(
+        *("-t", "--tools"),
+        metavar="NAMES",
+        type=_names,
+        help="allow only these tools, separated by commas",
+    )
+    tools.add_argument(
+        *("-nt", "--no-tools"),
+        dest="tools",
+        action="store_const",
+        const=[],
+        help="allow no tools",
+    )
+    parser.add_argument(
+        "--thinking",
+        choices=get_args(ThinkingLevel),
+        help="how much the model is asked to think",
+    )
+    parser.add_argument(
+        "--append-system-prompt",
+        action="append",
+        default=[],
+        metavar="TEXT",
+        help="add text to the system prompt (can be repeated)",
+    )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
+    if args.mode == "json":
+        if not args.prompt:
+            parser.error("--mode json needs a prompt")
+        args.print = True
     interactive = not args.print and args.prompt is None
     if not interactive and not (args.print and args.prompt):
         parser.error("-p and a prompt must be given together")
@@ -150,6 +187,12 @@ def main() -> int:
                 persist=not args.no_session,
                 show_usage=args.usage,
                 extensions=extensions,
+                as_json=args.mode == "json",
+                tools=args.tools,
+                thinking_level=args.thinking,
+                append_system_prompt="\n\n".join(
+                    filter(None, args.append_system_prompt)
+                ),
             )
         )
     )
@@ -215,6 +258,13 @@ def _not_empty(value: str) -> str:
     if not value:
         raise argparse.ArgumentTypeError("must not be empty")
     return value
+
+
+def _names(value: str) -> list[str]:
+    names = [name.strip() for name in value.split(",") if name.strip()]
+    if not names:
+        raise argparse.ArgumentTypeError("must name a tool. Use --no-tools for none")
+    return names
 
 
 def _session(args: argparse.Namespace) -> Path | Callable[[], Path] | None:
@@ -314,6 +364,10 @@ async def _print_answer(
     persist: bool,
     show_usage: bool,
     extensions: list[str | EntryPoint],
+    as_json: bool,
+    tools: list[str] | None,
+    thinking_level: ThinkingLevel | None,
+    append_system_prompt: str,
 ) -> int:
     # Dying at once would leave the shell commands of the agent running, and the end of
     # the conversation unsaved.
@@ -379,6 +433,10 @@ async def _print_answer(
             persist=persist,
             show_usage=show_usage,
             extensions=extensions,
+            as_json=as_json,
+            tools=tools,
+            thinking_level=thinking_level,
+            append_system_prompt=append_system_prompt,
         )
     except asyncio.CancelledError:
         if not received:
@@ -414,6 +472,10 @@ async def _run_prompt(
     persist: bool,
     show_usage: bool,
     extensions: list[str | EntryPoint],
+    as_json: bool,
+    tools: list[str] | None,
+    thinking_level: ThinkingLevel | None,
+    append_system_prompt: str,
 ) -> int:
     unloaded: list[ExtensionError] = []
     answers: list[AssistantMessage] = []
@@ -430,6 +492,15 @@ async def _run_prompt(
             if event["message"]["role"] == "assistant":
                 answers.append(event["message"])
 
+    early: list[AgentEvent] | None = []
+    """What happens before the session can tell its header, which comes first."""
+
+    def write(event: AgentEvent) -> None:
+        if early is None:
+            _write_json(answer, _json_event(event))
+        else:
+            early.append(event)
+
     if isinstance(source, Path | None):
         session_file = source
     else:
@@ -443,6 +514,10 @@ async def _run_prompt(
         session_file=session_file,
         extensions=extensions,
         on_extension_error=report,
+        tools=tools,
+        thinking_level=thinking_level,
+        append_system_prompt=append_system_prompt,
+        on_event=write if as_json else None,
     ) as session:
         if unloaded:
             # As in pi. One of them may be the gate that the user relies on.
@@ -461,13 +536,24 @@ async def _run_prompt(
                 f"{session.session_file} cannot be read. They stay there, but the "
                 "conversation goes on without them."
             )
+        if thinking_level and session.thinking_level != thinking_level:
+            _report(
+                f"Warning: {session.model.provider}/{session.model.id} does not have the "
+                f"thinking level {thinking_level}, so it gets {session.thinking_level}."
+            )
+        if as_json:
+            _write_json(answer, session.header)
+            waiting, early = early, None
+            for event in waiting or []:
+                write(event)
+        elif not terminal:
+            session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
         if terminal:
             from ppi.interactive import Conversation
 
             status = await Conversation(terminal, session).run()
         else:
-            session.subscribe(partial(_print_event, answer))
             # An extension may have started one of its own.
             await session.wait_for_idle()
             await session.prompt(prompt)
@@ -494,13 +580,13 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     if event["type"] == "message_update":
         update = event["assistantMessageEvent"]
         if update["type"] == "text_delta":
-            print(update["delta"], end="", file=answer, flush=True)
+            _write(answer, update["delta"])
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
             block["type"] == "text" and block["text"] for block in message["content"]
         ):
-            print(file=answer, flush=True)
+            _write(answer, "\n")
             if message["stopReason"] == "error":
                 # It cannot be taken back, and that of a retry would seem to continue it.
                 _report("The text above is incomplete, because the request failed.")
@@ -509,6 +595,32 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
             f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
             f"{event['maxAttempts']}): {event['errorMessage']}"
         )
+
+
+def _json_event(event: AgentEvent) -> Mapping[str, object]:
+    """As in pi, without the whole message so far, which would come with every delta."""
+    if event["type"] != "message_update":
+        return event
+    return {
+        "type": "message_update",
+        "usage": event["message"]["usage"],
+        "assistantMessageEvent": event["assistantMessageEvent"],
+    }
+
+
+def _write_json(answer: TextIO | None, value: Mapping[str, object]) -> None:
+    # Only ASCII, so that it is JSON in any encoding of the terminal, and also
+    # with half a surrogate pair.
+    _write(answer, json.dumps(value, separators=(",", ":")) + "\n")
+
+
+def _write(answer: TextIO | None, text: str) -> None:
+    try:
+        print(text, end="", file=answer, flush=True)
+    except BrokenPipeError:
+        raise
+    except OSError as error:
+        raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

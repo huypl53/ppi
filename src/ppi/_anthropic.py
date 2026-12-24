@@ -31,6 +31,7 @@ from ppi._types import (
     MessageUpdate,
     TextContent,
     ThinkingContent,
+    ThinkingLevel,
     ToolCall,
     Usage,
 )
@@ -44,6 +45,7 @@ async def stream(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
@@ -66,7 +68,9 @@ async def stream(
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
+        async with aclosing(
+            _events(client, key, model, level, messages, prepare)
+        ) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
                 kind = event["type"]
@@ -145,10 +149,12 @@ def _events(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
+    is_disabled = level == "off" and model.is_known
     request: dict[str, object] = {
         "model": model.id,
         "max_tokens": output_limit(
@@ -161,7 +167,7 @@ def _events(
             for section in message["sections"].values()
             if section
         ),
-        "messages": _to_anthropic(messages),
+        "messages": _to_anthropic(messages, with_thinking=not is_disabled),
     }
     if tools := [tool for message in system for tool in message.get("toolsAdded", [])]:
         request["tools"] = [
@@ -172,12 +178,26 @@ def _events(
             }
             for tool in tools
         ]
+    headers = {"x-api-key": key, "anthropic-version": "2026-10-21"}
+    if level != "off":
+        # shortcut: models before Claude 4.6 refuse this, add their token budgets when
+        # somebody still needs a level for one of them.
+        thinking: dict[str, object] = {"type": "adaptive", "display": "summarized"}
+        request["output_config"] = {"effort": level}
+        if model.is_known:
+            # A signature is only valid for the prompt, tools and messages that came
+            # before it. All of them can change, and the API would refuse the request.
+            thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            headers["anthropic-beta"] = "thinking-binding-controls-2026-08-01"
+        request["thinking"] = thinking
+    elif is_disabled:
+        request["thinking"] = {"type": "disabled"}
     return events(
         client,
         "Anthropic",
         key,
         f"{address(model)[0].rstrip('/')}/v1/messages",
-        {"x-api-key": key, "anthropic-version": "2026-10-21"},
+        headers,
         request,
         prepare,
     )
@@ -256,7 +276,10 @@ def _from_anthropic(
     return None
 
 
-def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
+def _to_anthropic(
+    messages: list[Message], *, with_thinking: bool
+) -> list[dict[str, object]]:
+    """Leave the thinking out if it is disabled: `block_binding` is not allowed then."""
     result: list[dict[str, object]] = []
     tool_results: list[dict[str, object]] = []
     for message in messages:
@@ -291,7 +314,7 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
                         "input": block["arguments"],
                     }
                 )
-            elif signature := block.get("thinkingSignature"):
+            elif with_thinking and (signature := block.get("thinkingSignature")):
                 content.append(
                     {"type": "redacted_thinking", "data": signature}
                     if block.get("redacted")

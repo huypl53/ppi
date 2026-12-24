@@ -1019,3 +1019,33 @@ def test_imported_session_shows_who_wrote_what(
         window.type(CTRL_C + CTRL_C)
         assert window.leave() == 0
         assert re.search("Tokens: |No tokens", window.text)
+
+
+def test_options_of_the_agent_work_in_a_conversation(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    level = ["--thinking", "high"]
+    with opened("--tools", "read", *level, "--append-system-prompt", "Hum.") as window:
+        window.send("First")
+        window.wait("One")
+        window.wait_until_idle()
+        window.send("Second")
+        window.wait("Two")
+        window.wait_until_idle()
+    for request in server.requests:
+        assert [tool["name"] for tool in request.body["tools"]] == ["read"]
+        assert request.body["output_config"]["effort"] == "high"
+        assert "Hum." in str(request.body["system"])
+    server.reply(*anthropic_reply("Three"))
+    with opened("-c", "--no-tools") as window:
+        window.send("Third")
+        window.wait("Three")
+    assert not server.requests[-1].body.get("tools")
+
+
+def test_json_mode_never_starts_a_conversation(server: FakeServer) -> None:
+    with started(PPI, "--mode", "json") as window:
+        assert window.leave() == 2
+        assert "--mode json needs a prompt" in window.text

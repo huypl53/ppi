@@ -52,12 +52,16 @@ _Avoid_: Open, convert
 The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
 _Avoid_: Permission, sandbox
 
+**Thinking Level**:
+How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
+_Avoid_: Effort, reasoning level, budget
+
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.
 _Avoid_: Interrupt, interjection
 
 **Custom Message**:
-A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it.
+A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it. The summaries and shell commands in a session of pi count as such messages too.
 _Avoid_: Extension message, system message, note
 
 **Follow-up Message**:
