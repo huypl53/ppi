@@ -347,7 +347,7 @@ def _overwrite(stream: BinaryIO, old: bytes, new: bytes) -> None:
         except OSError as second:
             raise ValueError(
                 f"{failure} Putting the old content back failed too: {second.strerror}. "
-                "The file is damaged: it may hold parts of the old and the new content."
+                "The file may be damaged: read it before you go on."
             ) from error
         raise ValueError(f"{failure} The file is unchanged.") from error
 

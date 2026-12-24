@@ -141,7 +141,7 @@ async def test_failed_write_is_undone_and_explained(
     assert new == failed.format(project / "new.txt") + "The file was not created."
     assert lost.startswith(
         failed.format(project / "large")
-        + "Putting the old content back failed too: File too large. The file is damaged"
+        + "Putting the old content back failed too: File too large. The file may be damaged"
     )
     assert (project / "notes.txt").read_bytes() == b"Buy milk"
     assert not (project / "new.txt").exists()
