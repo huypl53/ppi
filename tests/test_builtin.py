@@ -207,8 +207,9 @@ def test_a_name_with_an_underscore_is_no_extension(
     monkeypatch.setattr(
         _builtin, "__path__", [*_builtin.__path__, str(tmp_path / "more")]
     )
-    with pytest.raises(PpiError, match=r"Choose from: [a-z:, ]*builtin:sample\.$"):
+    with pytest.raises(PpiError, match="Choose from: .*builtin:sample") as caught:
         builtin_extension("builtin:_shared")
+    assert "_shared" not in str(caught.value).partition("Choose from:")[2]
 
 
 @pytest.mark.usefixtures("sample")
