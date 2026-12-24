@@ -2,6 +2,7 @@ import argparse
 import asyncio
 import io
 import os
+import signal
 import sys
 from importlib.metadata import version
 
@@ -42,6 +43,28 @@ def main() -> int:
 
 
 async def _print_answer(prompt: str, *, persist: bool) -> int:
+    # Dying at once would leave the shell commands of the agent running.
+    received: list[int] = []
+    loop, task = asyncio.get_running_loop(), asyncio.current_task()
+
+    def stop(number: int) -> None:
+        received.append(number)
+        if task:
+            task.cancel()
+
+    for number in (signal.SIGTERM, signal.SIGHUP):
+        # Under nohup the signal is ignored, and has to stay so.
+        if signal.getsignal(number) != signal.SIG_IGN:
+            loop.add_signal_handler(number, stop, number)
+    try:
+        return await _run_prompt(prompt, persist=persist)
+    except asyncio.CancelledError:
+        if received:
+            return 128 + received[0]
+        raise
+
+
+async def _run_prompt(prompt: str, *, persist: bool) -> int:
     async with await create_agent_session(persist=persist) as session:
         session.subscribe(_print_event)
         await session.prompt(prompt)

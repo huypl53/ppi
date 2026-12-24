@@ -5,7 +5,13 @@ from importlib.metadata import version
 from pathlib import Path
 
 import pytest
-from fake_server import MESSAGE_START, Barrier, FakeServer, anthropic_reply
+from fake_server import (
+    MESSAGE_START,
+    Barrier,
+    FakeServer,
+    anthropic_reply,
+    anthropic_tools,
+)
 
 PPI = Path(sysconfig.get_path("scripts"), "ppi")
 
@@ -38,6 +44,16 @@ def test_print_mode_streams_to_a_pipe(server: FakeServer) -> None:
         barrier.release()
         assert process.stdout.read() == b"lo\n"
     assert process.returncode == 0
+
+
+def test_print_mode_uses_tools_and_prints_only_what_the_model_says(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    server.reply(*anthropic_tools(("bash", {"command": "echo hi | tee made; exit 1"})))
+    server.reply(*anthropic_reply("Done"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Done\n", "")
+    assert (tmp_path / "project" / "made").read_text(encoding="utf-8") == "hi\n"
 
 
 def test_missing_key_is_explained_on_stderr(

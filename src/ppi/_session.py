@@ -8,15 +8,18 @@ from typing import Self
 
 import httpx
 
-from ppi import _anthropic
+from ppi import _anthropic, _tools
 from ppi._session_file import SessionFile
 from ppi._types import (
     AgentEvent,
+    AssistantMessage,
     Message,
     PpiError,
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    ToolExecutionEnd,
+    ToolResultMessage,
     UserMessage,
 )
 
@@ -169,30 +172,120 @@ class AgentSession:
             self._record(system)
         self._emit({"type": "message_start", "message": user})
         self._record(user)
-        stream = _anthropic.stream(self._client, key, self._model, self._messages)
-        async with aclosing(stream):
-            async for event in stream:
-                if event["type"] == "message_end":
-                    self._record(event["message"])
-                else:
-                    self._emit(event)
-        answer = self._messages[-1]
-        self._emit({"type": "turn_end", "message": answer})
+        while True:
+            messages = _tools.with_missing_results(self._messages)
+            stream = _anthropic.stream(self._client, key, self._model, messages)
+            async with aclosing(stream):
+                async for event in stream:
+                    if event["type"] == "message_end":
+                        self._record(event["message"])
+                    else:
+                        self._emit(event)
+            answer = self._messages[-1]
+            results: list[ToolResultMessage] = []
+            if answer["role"] == "assistant" and answer["stopReason"] != "error":
+                results = await self._run_tools(answer)
+            self._emit({"type": "turn_end", "message": answer, "toolResults": results})
+            if not results:
+                break
+            self._emit({"type": "turn_start"})
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
         self._emit({"type": "agent_settled"})
 
+    async def _run_tools(self, answer: AssistantMessage) -> list[ToolResultMessage]:
+        """Check the calls in order, run them together, record results in that order."""
+        calls = [block for block in answer["content"] if block["type"] == "toolCall"]
+        results: dict[int, ToolResultMessage] = {}
+        ready: list[tuple[int, str, dict[str, object]]] = []
+
+        def finish(
+            index: int, text: str, *, is_error: bool, duration: int | None = None
+        ) -> None:
+            call = calls[index]
+            end: ToolExecutionEnd = {
+                "type": "tool_execution_end",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "result": {"content": [{"type": "text", "text": text}]},
+                "isError": is_error,
+            }
+            if duration is not None:
+                end["durationMs"] = duration
+            self._emit(end)
+            result: ToolResultMessage = {
+                "role": "toolResult",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "content": end["result"]["content"],
+                "isError": is_error,
+                "timestamp": time.time_ns() // 1_000_000,
+            }
+            if duration is not None:
+                result["durationMs"] = duration
+            results[index] = result
+
+        async def run(index: int, name: str, arguments: dict[str, object]) -> None:
+            started = time.perf_counter()
+            is_error = False
+            try:
+                text = await _tools.run_tool(name, arguments, self._cwd)
+            except _tools.ToolError as error:
+                text, is_error = str(error), True
+            duration = round((time.perf_counter() - started) * 1000)
+            finish(index, text, is_error=is_error, duration=duration)
+
+        for index, call in enumerate(calls):
+            self._emit(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": call["id"],
+                    "toolName": call["name"],
+                    "args": call["arguments"],
+                }
+            )
+            try:
+                if answer["stopReason"] == "length":
+                    raise _tools.ToolError(
+                        f'Tool call "{call["name"]}" was not executed: the response hit '
+                        "the output token limit, so its arguments may be truncated. "
+                        "Re-issue the tool call with complete arguments."
+                    )
+                arguments = _tools.check_arguments(call)
+            except _tools.ToolError as error:
+                finish(index, str(error), is_error=True)
+            else:
+                ready.append((index, call["name"], arguments))
+        try:
+            async with asyncio.TaskGroup() as group:
+                for item in ready:
+                    group.create_task(run(*item))
+        except BaseExceptionGroup as failed:
+            # Only a subscriber can fail here, and its own exception is what we promise.
+            raise failed.exceptions[0] from None
+        ordered = [results[index] for index in range(len(calls))]
+        for result in ordered:
+            self._emit({"type": "message_start", "message": result})
+            self._record(result)
+        return ordered
+
 
 def _system_message(cwd: str) -> SystemMessage:
+    snippets = "\n".join(
+        f"- {name}: {tool.snippet}" for name, tool in _tools.TOOLS.items()
+    )
     return {
         "role": "system",
         "content": "",
         "sections": {
             "preamble": "You are a coding assistant running inside ppi, a coding agent "
-            "harness. Help users understand, write and modify code.",
-            "tools": "<tools>\n(none)\n</tools>",
-            "rules": "<rules>\n- Be concise in your responses\n"
+            "harness. Help users inspect files, run commands, and modify code.",
+            "tools": f"<tools>\n{snippets}\n</tools>",
+            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
+            "- Use read to examine files instead of cat or sed.\n"
+            "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n</rules>",
             "cwd": f"<cwd>\n{cwd}\n</cwd>",
         },
+        "toolsAdded": [tool.declaration for tool in _tools.TOOLS.values()],
         "timestamp": time.time_ns() // 1_000_000,
     }

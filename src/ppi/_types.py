@@ -1,6 +1,6 @@
 """Messages and events in pi's own shape, which is also what a session file stores."""
 
-from typing import Literal, NotRequired, TypedDict
+from typing import Any, Literal, NotRequired, TypedDict
 
 
 class TextContent(TypedDict):
@@ -13,6 +13,23 @@ class ThinkingContent(TypedDict):
     thinking: str
     thinkingSignature: NotRequired[str]
     redacted: NotRequired[bool]
+
+
+class ToolCall(TypedDict):
+    type: Literal["toolCall"]
+    id: str
+    name: str
+    arguments: dict[str, object]
+    argumentsError: NotRequired[str]
+    """Why the model's arguments could not be read, with the text it sent."""
+
+
+class Tool(TypedDict):
+    """What the model is told about a tool. The parameters are a JSON Schema."""
+
+    name: str
+    description: str
+    parameters: dict[str, Any]
 
 
 class Cost(TypedDict):
@@ -38,6 +55,7 @@ class SystemMessage(TypedDict):
     role: Literal["system"]
     content: str
     sections: dict[str, str]
+    toolsAdded: NotRequired[list[Tool]]
     timestamp: int
 
 
@@ -49,18 +67,29 @@ class UserMessage(TypedDict):
 
 class AssistantMessage(TypedDict):
     role: Literal["assistant"]
-    content: list[TextContent | ThinkingContent]
+    content: list[TextContent | ThinkingContent | ToolCall]
     api: str
     provider: str
     model: str
     responseId: NotRequired[str]
     usage: Usage
-    stopReason: Literal["pending", "stop", "length", "error"]
+    stopReason: Literal["pending", "stop", "length", "toolUse", "error"]
     errorMessage: NotRequired[str]
     timestamp: int
 
 
-type Message = SystemMessage | UserMessage | AssistantMessage
+class ToolResultMessage(TypedDict):
+    role: Literal["toolResult"]
+    toolCallId: str
+    toolName: str
+    content: list[TextContent]
+    isError: bool
+    durationMs: NotRequired[int]
+    """How long the tool ran. Missing if it did not run."""
+    timestamp: int
+
+
+type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
 
 
 class TextDelta(TypedDict):
@@ -93,9 +122,30 @@ class MessageEnd(TypedDict):
     message: Message
 
 
+class ToolExecutionStart(TypedDict):
+    type: Literal["tool_execution_start"]
+    toolCallId: str
+    toolName: str
+    args: dict[str, object]
+
+
+class ToolResult(TypedDict):
+    content: list[TextContent]
+
+
+class ToolExecutionEnd(TypedDict):
+    type: Literal["tool_execution_end"]
+    toolCallId: str
+    toolName: str
+    result: ToolResult
+    isError: bool
+    durationMs: NotRequired[int]
+
+
 class TurnEnd(TypedDict):
     type: Literal["turn_end"]
     message: Message
+    toolResults: list[ToolResultMessage]
 
 
 class AgentEnd(TypedDict):
@@ -113,6 +163,8 @@ type AgentEvent = (
     | MessageStart
     | MessageUpdate
     | MessageEnd
+    | ToolExecutionStart
+    | ToolExecutionEnd
     | TurnEnd
     | AgentEnd
     | AgentSettled

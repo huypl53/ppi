@@ -1,0 +1,436 @@
+import asyncio
+import os
+import re
+import signal
+import stat
+import subprocess
+import tempfile
+import threading
+from pathlib import Path
+
+import pytest
+from fake_server import FakeServer, anthropic_reply, anthropic_tools
+from test_cli import PPI
+
+from ppi import (
+    AgentEvent,
+    SessionClosedError,
+    ToolResultMessage,
+    create_agent_session,
+)
+
+
+@pytest.fixture
+def project(tmp_path: Path) -> Path:
+    return (tmp_path / "project").resolve()
+
+
+async def call(
+    server: FakeServer, *calls: tuple[str, dict[str, object] | str]
+) -> list[ToolResultMessage]:
+    """Let the model make these calls in one reply, and return their results."""
+    server.reply(*anthropic_tools(*calls))
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+        return [m for m in session.messages if m["role"] == "toolResult"]
+
+
+def text(result: ToolResultMessage) -> str:
+    (block,) = result["content"]
+    return block["text"]
+
+
+async def test_model_reads_a_file_and_goes_on(
+    server: FakeServer, project: Path
+) -> None:
+    (project / "notes.txt").write_text("Buy milk\n", encoding="utf-8")
+    (result,) = await call(server, ("read", {"path": "notes.txt"}))
+    assert text(result) == "Buy milk\n"
+    assert not result["isError"]
+    assert server.requests[1].body["messages"] == [
+        {"role": "user", "content": [{"type": "text", "text": "Go"}]},
+        {
+            "role": "assistant",
+            "content": [
+                {
+                    "type": "tool_use",
+                    "id": "toolu_0",
+                    "name": "read",
+                    "input": {"path": "notes.txt"},
+                }
+            ],
+        },
+        {
+            "role": "user",
+            "content": [
+                {
+                    "type": "tool_result",
+                    "tool_use_id": "toolu_0",
+                    "content": "Buy milk\n",
+                    "is_error": False,
+                }
+            ],
+        },
+    ]
+
+
+async def test_shell_output_and_failure_reach_the_model(
+    server: FakeServer, project: Path
+) -> None:
+    done, failed, silent, killed = await call(
+        server,
+        ("bash", {"command": "pwd; echo oops >&2"}),
+        ("bash", {"command": "echo half; exit 3"}),
+        ("bash", {"command": "true"}),
+        ("bash", {"command": "kill -9 $$"}),
+    )
+    assert (text(done), done["isError"]) == (f"{project}\noops\n", False)
+    assert text(failed) == "half\n\n\nCommand exited with code 3"
+    assert failed["isError"]
+    assert (text(silent), silent["isError"]) == ("(no output)", False)
+    assert text(killed) == "(no output)\n\nCommand exited with code 137"
+
+
+@pytest.mark.parametrize(
+    ("name", "arguments", "expected"),
+    [
+        ("grep", {}, "Tool grep not found. Available tools: read, bash"),
+        ("read", {}, "path: is required"),
+        ("read", {"path": 5}, "path: must be a string"),
+        ("read", {"path": "a", "offset": True}, "offset: must be a number"),
+        ("read", '{"path": "notes', "Received arguments:\n"),
+        ("read", '["notes.txt"]', "must be a JSON object"),
+        ("read", '{"path": "a", "offset": 1e999}', "1e999 is not a number"),
+        ("read", {"path": "gone.txt"}, "No such file or directory"),
+        ("read", {"path": "."}, "is not a regular file"),
+        ("read", {"path": "notes.txt", "limit": -1}, "Invalid limit"),
+        ("read", {"path": "notes.txt", "offset": 9}, "beyond end of file (2 lines"),
+        ("bash", {"command": "true", "timeout": 0}, "Invalid timeout"),
+        ("bash", {"command": "a\0b"}, "null byte"),
+    ],
+)
+async def test_failures_go_back_to_the_model(
+    server: FakeServer,
+    project: Path,
+    name: str,
+    arguments: dict[str, object] | str,
+    expected: str,
+) -> None:
+    (project / "notes.txt").write_text("Buy milk\n", encoding="utf-8")
+    (result,) = await call(server, (name, arguments))
+    assert expected in text(result)
+    assert result["isError"]
+    (block,) = server.requests[1].body["messages"][-1]["content"]
+    assert (block["content"], block["is_error"]) == (text(result), True)
+
+
+async def test_optional_argument_may_be_null(server: FakeServer, project: Path) -> None:
+    (project / "notes.txt").write_text("Buy milk\n", encoding="utf-8")
+    (result,) = await call(server, ("read", {"path": "notes.txt", "limit": None}))
+    assert text(result) == "Buy milk\n"
+
+
+async def test_reply_cut_off_by_the_length_limit_runs_nothing(
+    server: FakeServer, project: Path
+) -> None:
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "touch ran"}),
+            ("bash", '{"command": "touch r'),
+            stop_reason="max_tokens",
+        )
+    )
+    server.reply(*anthropic_reply("Sorry"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        assert session.last_assistant_text == "Sorry"
+    assert len(results) == 2
+    for result in results:
+        assert result["isError"]
+        assert "output token limit" in text(result)
+        assert "durationMs" not in result
+    assert not (project / "ran").exists()
+
+
+async def test_calls_run_together_and_are_recorded_in_order(
+    server: FakeServer, project: Path
+) -> None:
+    os.mkfifo(project / "fifo")
+    events: list[str] = []
+
+    def listener(event: AgentEvent) -> None:
+        kind = event["type"]
+        if (
+            event["type"] == "tool_execution_start"
+            or event["type"] == "tool_execution_end"
+        ):
+            events.append(f"{kind} {event['toolCallId']}")
+        elif event["type"] == "message_end":
+            message = event["message"]
+            if message["role"] == "toolResult":
+                events.append(f"recorded {message['toolCallId']}")
+        elif event["type"] == "turn_end":
+            events.append(f"{kind} {[r['toolCallId'] for r in event['toolResults']]}")
+        elif event["type"] == "turn_start":
+            events.append(kind)
+
+    # The first call cannot finish before the second one runs.
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "cat fifo", "timeout": 10}),
+            ("bash", {"command": "echo hello > fifo", "timeout": 10}),
+            ("read", {}),
+        )
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session() as session:
+        session.subscribe(listener)
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+    assert text(results[0]) == "hello\n"
+    ends = [event for event in events if event.startswith("tool_execution_end")]
+    assert ends[0] == "tool_execution_end toolu_2"
+    assert sorted(ends) == [f"tool_execution_end toolu_{i}" for i in range(3)]
+    assert [event for event in events if event not in ends] == [
+        "turn_start",
+        *(f"tool_execution_start toolu_{i}" for i in range(3)),
+        *(f"recorded toolu_{i}" for i in range(3)),
+        "turn_end ['toolu_0', 'toolu_1', 'toolu_2']",
+        "turn_start",
+        "turn_end []",
+    ]
+
+
+def numbered(first: int, last: int) -> str:
+    return "\n".join(str(number) for number in range(first, last + 1))
+
+
+async def test_read_shows_a_range_and_says_what_is_left(
+    server: FakeServer, project: Path
+) -> None:
+    (project / "long.txt").write_text(numbered(1, 5000) + "\n", encoding="utf-8")
+    (project / "exact.txt").write_text(numbered(1, 2000) + "\n", encoding="utf-8")
+    (project / "wide.txt").write_text(f"{'é' * 500}\n" * 100, encoding="utf-8")
+    (project / "one line.txt").write_text("x" * 60_000, encoding="utf-8")
+    (project / "empty.txt").write_text("", encoding="utf-8")
+    head, middle, end, exact, wide, one_line, empty = await call(
+        server,
+        ("read", {"path": "long.txt"}),
+        ("read", {"path": "long.txt", "offset": 3, "limit": 2}),
+        ("read", {"path": "long.txt", "offset": 5000}),
+        ("read", {"path": "exact.txt"}),
+        ("read", {"path": "wide.txt"}),
+        ("read", {"path": "one line.txt"}),
+        ("read", {"path": "empty.txt"}),
+    )
+    assert text(head) == (
+        numbered(1, 2000)
+        + "\n\n[Showing lines 1-2000 of 5001. Use offset=2001 to continue.]"
+    )
+    assert text(middle) == (
+        "3\n4\n\n[4997 more lines in file. Use offset=5 to continue.]"
+    )
+    assert text(end) == "5000\n"
+    assert text(exact) == numbered(1, 2000) + "\n"
+    # 1001 bytes per line, and 50 KB are 51200.
+    assert text(wide) == (
+        "\n".join(["é" * 500] * 51) + "\n\n[Showing lines 1-51 of 101 (50.0KB limit). "
+        "Use offset=52 to continue.]"
+    )
+    assert text(one_line) == (
+        "[Line 1 is 58.6KB, exceeds 50.0KB limit. "
+        "Use bash: sed -n '1p' 'one line.txt' | head -c 51200]"
+    )
+    assert text(empty) == ""
+
+
+def private_text(path: Path) -> str:
+    assert stat.S_IMODE(path.stat().st_mode) == 0o600
+    return path.read_text(encoding="utf-8")
+
+
+async def test_long_shell_output_keeps_the_end_and_a_full_copy(
+    server: FakeServer,
+) -> None:
+    lines, wide, one_line, fits = await call(
+        server,
+        ("bash", {"command": "seq 5000; exit 1"}),
+        ("bash", {"command": "yes $(printf %01000d 7) | head -100"}),
+        ("bash", {"command": "printf %060000d 7; echo; echo"}),
+        ("bash", {"command": "seq 2000"}),
+    )
+    shown, notice = text(lines).split("\n\n[")
+    assert shown == numbered(3001, 5000)
+    match = re.fullmatch(
+        r"Showing lines 3001-5000 of 5000. Full output: (.+)\]"
+        r"\n\nCommand exited with code 1",
+        notice,
+    )
+    assert match
+    assert private_text(Path(match[1])) == numbered(1, 5000) + "\n"
+
+    shown, notice = text(wide).split("\n\n[")
+    assert shown.split("\n") == ["7".zfill(1000)] * 51
+    assert notice.startswith("Showing lines 50-100 of 100 (50.0KB limit). Full output:")
+
+    shown, notice = text(one_line).split("\n\n[")
+    assert (len(shown), shown[-2:]) == (50 * 1024, "7\n")
+    assert notice.startswith("Showing last 50.0KB of line 1. Full output:")
+    assert text(fits) == numbered(1, 2000) + "\n"
+
+
+async def test_full_copy_that_cannot_be_saved_is_reported(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, tmp_path: Path
+) -> None:
+    monkeypatch.setattr(tempfile, "tempdir", str(tmp_path / "gone"))
+    (result,) = await call(server, ("bash", {"command": "seq 3000"}))
+    assert text(result).startswith("1001\n")
+    assert "Could not save the full output: No such file" in text(result)
+
+
+# Every process of the command holds the pipe open, so the end of the pipe proves that
+# all of them are gone. They ignore every signal that can be ignored.
+LINGER = "exec 3> alive; trap '' HUP INT TERM; (sleep 100 & sleep 100) & echo up >&3; "
+
+
+class Alive:
+    """Follows the processes of one LINGER command."""
+
+    def __init__(self, project: Path) -> None:
+        self._path = project / "alive"
+        os.mkfifo(self._path)
+        self._up = threading.Event()
+        self._gone = threading.Event()
+        threading.Thread(target=self._follow, daemon=True).start()
+
+    def _follow(self) -> None:
+        with self._path.open(encoding="utf-8") as pipe:
+            pipe.readline()
+            self._up.set()
+            pipe.read()
+            self._gone.set()
+
+    def wait_until_up(self) -> None:
+        assert self._up.wait(10)
+
+    def wait_until_gone(self) -> None:
+        assert self._gone.wait(10), "a process of the command is still running"
+
+
+async def test_background_processes_end_with_the_command(
+    server: FakeServer, project: Path
+) -> None:
+    alive = Alive(project)
+    (result,) = await call(server, ("bash", {"command": LINGER + "echo hi"}))
+    assert (text(result), result["isError"]) == ("hi\n", False)
+    await asyncio.to_thread(alive.wait_until_gone)
+
+
+async def test_output_that_follows_the_shell_is_kept(server: FakeServer) -> None:
+    command = "echo a > >(read line; echo late $line)"
+    (result,) = await call(server, ("bash", {"command": command}))
+    assert text(result) == "late a\n"
+
+
+async def test_timeout_ends_the_whole_command(
+    server: FakeServer, project: Path
+) -> None:
+    alive = Alive(project)
+    result, chatty = await call(
+        server,
+        ("bash", {"command": LINGER + "echo hi; wait", "timeout": 1}),
+        ("bash", {"command": "while sleep 0.01; do echo x; done &", "timeout": 0.5}),
+    )
+    assert text(result) == "hi\n\n\nCommand timed out after 1 seconds"
+    assert result["isError"]
+    assert "timed out after 0.5 seconds. The shell itself exited with code 0" in text(
+        chatty
+    )
+    await asyncio.to_thread(alive.wait_until_gone)
+
+
+@pytest.mark.parametrize("how", ["close", "cancel", "listener"])
+async def test_ending_a_prompt_early_ends_its_commands(
+    server: FakeServer, project: Path, how: str
+) -> None:
+    alive = Alive(project)
+    os.mkfifo(project / "go")
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": LINGER + "echo > go; wait"}),
+            ("bash", {"command": "cat go"}),
+        )
+    )
+    async with await create_agent_session() as session:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "tool_execution_end" and how == "listener":
+                raise ZeroDivisionError
+
+        session.subscribe(listener)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.to_thread(alive.wait_until_up)
+        if how == "close":
+            await session.close()
+        elif how == "cancel":
+            prompt.cancel()
+        with pytest.raises(
+            {
+                "close": SessionClosedError,
+                "cancel": asyncio.CancelledError,
+                "listener": ZeroDivisionError,
+            }[how]
+        ):
+            await prompt
+        await asyncio.to_thread(alive.wait_until_gone)
+
+
+async def test_call_without_a_result_does_not_block_the_next_prompt(
+    server: FakeServer, project: Path
+) -> None:
+    alive = Alive(project)
+    server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session() as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.to_thread(alive.wait_until_up)
+        prompt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+        await session.prompt("Go on")
+        assert session.last_assistant_text == "Fine"
+    # The API refuses a conversation in which a call has no result.
+    result, prompted = server.requests[1].body["messages"][-2:]
+    assert result == {
+        "role": "user",
+        "content": [
+            {
+                "type": "tool_result",
+                "tool_use_id": "toolu_0",
+                "content": "No result provided",
+                "is_error": True,
+            }
+        ],
+    }
+    assert prompted["content"] == [{"type": "text", "text": "Go on"}]
+
+
+@pytest.mark.parametrize(
+    ("number", "status"),
+    [(signal.SIGINT, None), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
+)
+def test_signal_to_the_command_ends_its_shell_commands(
+    server: FakeServer, project: Path, number: signal.Signals, status: int | None
+) -> None:
+    alive = Alive(project)
+    server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
+    with subprocess.Popen([PPI, "-p", "Go"], stderr=subprocess.PIPE) as process:
+        alive.wait_until_up()
+        process.send_signal(number)
+        _, errors = process.communicate(timeout=10)
+    if status:
+        assert (process.returncode, errors) == (status, b"")
+    alive.wait_until_gone()

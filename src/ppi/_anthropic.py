@@ -1,6 +1,7 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
 import json
+import math
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -18,6 +19,7 @@ from ppi._types import (
     MessageUpdate,
     TextContent,
     ThinkingContent,
+    ToolCall,
     Usage,
 )
 
@@ -62,6 +64,7 @@ async def stream(
     }
     started = False
     failure = None
+    tool_input: list[str] = []
     try:
         usage: dict[str, int | None] = {}
         open_index = None
@@ -69,6 +72,9 @@ async def stream(
             # Read past message_stop to the end, so that the connection is reused.
             async for event in events:
                 kind = event["type"]
+                if tool_input and kind not in ("content_block_delta", "ping"):
+                    message = _with_input(message, "".join(tool_input))
+                    tool_input = []
                 if kind == "message_start":
                     usage |= event["message"].get("usage") or {}
                     message = {
@@ -87,6 +93,9 @@ async def stream(
                     # Replace, never mutate: subscribers may keep earlier messages.
                     *done, block = message["content"]
                     delta = event["delta"]
+                    if delta["type"] == "input_json_delta":
+                        tool_input.append(delta["partial_json"])
+                        continue
                     message = {**message, "content": [*done, _extend(block, delta)]}
                     if delta["type"] == "text_delta":
                         yield {
@@ -128,6 +137,8 @@ async def stream(
             f"Anthropic sent an unexpected response: {error!r}. "
             "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
         )
+    if tool_input:
+        message = _with_input(message, "".join(tool_input))
     if failure:
         message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
@@ -138,22 +149,26 @@ async def stream(
 async def _events(
     client: httpx.AsyncClient, key: str, model: str, messages: list[Message]
 ) -> AsyncGenerator[dict[str, Any]]:
-    system = [
-        section
-        for message in messages
-        if message["role"] == "system"
-        for section in message["sections"].values()
-    ]
-    body = json.dumps(
-        {
-            "model": model,
-            "max_tokens": MAX_TOKENS,
-            "stream": True,
-            "system": "\n\n".join(system),
-            "messages": _to_anthropic(messages),
-        },
-        ensure_ascii=False,
-    )
+    system = [message for message in messages if message["role"] == "system"]
+    request: dict[str, object] = {
+        "model": model,
+        "max_tokens": MAX_TOKENS,
+        "stream": True,
+        "system": "\n\n".join(
+            section for message in system for section in message["sections"].values()
+        ),
+        "messages": _to_anthropic(messages),
+    }
+    if tools := [tool for message in system for tool in message.get("toolsAdded", [])]:
+        request["tools"] = [
+            {
+                "name": tool["name"],
+                "description": tool["description"],
+                "input_schema": tool["parameters"],
+            }
+            for tool in tools
+        ]
+    body = json.dumps(request, ensure_ascii=False)
     # As in pi, half a surrogate pair is left out, because it cannot be sent.
     body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
     base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
@@ -184,12 +199,14 @@ async def _events(
                     yield json.loads(line.removeprefix(b"data:"))
 
 
-def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:
+def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
     match delta["stop_reason"]:
         case "end_turn" | "stop_sequence" | "pause_turn":
             return "stop"
         case "max_tokens":
             return "length"
+        case "tool_use":
+            return "toolUse"
         case "refusal":
             details = delta.get("stop_details") or {}
             raise _ProviderError(
@@ -200,9 +217,36 @@ def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:
             raise _ProviderError(f"Unhandled stop reason: {reason}")
 
 
+def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:
+    """Give the tool call that ends the message the arguments the model sent."""
+    *done, block = message["content"]
+    if block["type"] != "toolCall" or not text.strip():
+        return message
+    call: ToolCall = {**block, "arguments": {}}
+    try:
+        arguments = json.loads(
+            text, strict=False, parse_float=_finite, parse_constant=_finite
+        )
+        if not isinstance(arguments, dict):
+            raise ValueError("Tool arguments must be a JSON object")
+        call["arguments"] = arguments
+    except (ValueError, RecursionError) as error:
+        call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
+    return {**message, "content": [*done, call]}
+
+
+def _finite(number: str) -> float:
+    # Python reads and writes NaN and Infinity, but pi cannot read a session with them.
+    if not math.isfinite(value := float(number)):
+        raise ValueError(f"{number} is not a number that JSON can hold")
+    return value
+
+
 def _extend(
-    block: TextContent | ThinkingContent, delta: dict[str, Any]
-) -> TextContent | ThinkingContent:
+    block: TextContent | ThinkingContent | ToolCall, delta: dict[str, Any]
+) -> TextContent | ThinkingContent | ToolCall:
+    if block["type"] == "toolCall":
+        return block
     if block["type"] == "text":
         if delta["type"] == "text_delta":
             return {"type": "text", "text": block["text"] + delta["text"]}
@@ -213,7 +257,9 @@ def _extend(
     return block
 
 
-def _from_anthropic(block: dict[str, Any]) -> TextContent | ThinkingContent | None:
+def _from_anthropic(
+    block: dict[str, Any],
+) -> TextContent | ThinkingContent | ToolCall | None:
     match block["type"]:
         case "text":
             return {"type": "text", "text": block["text"]}
@@ -226,22 +272,53 @@ def _from_anthropic(block: dict[str, Any]) -> TextContent | ThinkingContent | No
                 "thinkingSignature": block["data"],
                 "redacted": True,
             }
+        case "tool_use":
+            return {
+                "type": "toolCall",
+                "id": block["id"],
+                "name": block["name"],
+                "arguments": dict(block.get("input") or {}),
+            }
     return None
 
 
 def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     result: list[dict[str, object]] = []
+    tool_results: list[dict[str, object]] = []
     for message in messages:
         if message["role"] == "system":
             continue
         if message["role"] == "assistant" and message["stopReason"] == "error":
             continue
+        if message["role"] == "toolResult":
+            # The results of one reply belong in one message.
+            if not tool_results:
+                result.append({"role": "user", "content": tool_results})
+            tool_results.append(
+                {
+                    "type": "tool_result",
+                    "tool_use_id": message["toolCallId"],
+                    "content": "\n".join(block["text"] for block in message["content"]),
+                    "is_error": message["isError"],
+                }
+            )
+            continue
+        tool_results = []
         # The API rejects empty text, messages without content and unsigned thinking.
         content = []
         for block in message["content"]:
             if block["type"] == "text":
                 if block["text"].strip():
                     content.append({"type": "text", "text": block["text"]})
+            elif block["type"] == "toolCall":
+                content.append(
+                    {
+                        "type": "tool_use",
+                        "id": block["id"],
+                        "name": block["name"],
+                        "input": block["arguments"],
+                    }
+                )
             elif signature := block.get("thinkingSignature"):
                 content.append(
                     {"type": "redacted_thinking", "data": signature}
