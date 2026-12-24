@@ -177,6 +177,33 @@ def extension(pi):
     assert not (Path.home() / ".ppi" / "sessions").exists()
 
 
+def test_json_mode_shows_a_run_that_an_extension_starts(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    extension = tmp_path / "eager.py"
+    extension.write_text(
+        """
+def extension(pi):
+    @pi.on("session_start")
+    def start(event, ctx):
+        pi.send_user_message("Early")
+""",
+        encoding="utf-8",
+    )
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    result = run("--mode", "json", "-e", str(extension), "Go")
+    assert result.returncode == 0, result.stderr
+    header, *events = parsed(result.stdout)
+    first, *entries = saved()
+    assert header == first
+    ended = [e["message"] for e in events if e["type"] == "message_end"]
+    assert ended == [e["message"] for e in entries if e["type"] == "message"]
+    said = [m["content"][0]["text"] for m in ended if m["role"] != "system"]
+    assert said == ["Early", "One", "Go", "Two"]
+    assert [e["type"] for e in events].count("agent_settled") == 2
+
+
 def test_json_mode_reports_failures_on_stderr(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:

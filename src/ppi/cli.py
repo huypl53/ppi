@@ -5,7 +5,8 @@ import json
 import os
 import signal
 import sys
-from collections.abc import Callable, Mapping
+import traceback
+from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import EntryPoint, version
@@ -148,11 +149,19 @@ def main() -> int:
         sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
     try:
-        return asyncio.run(
+        source = _session(args)
+    except PpiError as error:
+        _report(str(error))
+        return 1
+    except BrokenPipeError:
+        # Nobody can read what there is to choose from.
+        return 1
+    asyncio.run(
+        _answer_and_exit(
             _print_answer(
                 args.prompt,
                 answer,
-                source=_session(args),
+                source=source,
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
@@ -166,18 +175,30 @@ def main() -> int:
                 ),
             )
         )
+    )
+
+
+async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
+    """Exit at once when the work is done, and not when its extensions let go of us.
+
+    `asyncio.run` and Python would wait for their threads, and for tasks that swallow
+    being cancelled.
+    """
+    status = 1
+    try:
+        status = await work
     except PpiError as error:
         _report(str(error))
     except BrokenPipeError:
         # The reader has gone.
-        _discard(answer)
-    return 1
-
-
-def _discard(answer: TextIO | None) -> None:
-    """Python would fail again when it flushes stdout at exit."""
-    if answer:
-        os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
+        pass
+    except Exception:  # noqa: BLE001, a bug, which Python would show like this
+        traceback.print_exc()
+    # The answer is flushed as it is printed.
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(OSError, ValueError):
+            stream.flush()
+    os._exit(status)
 
 
 def _reserve_stdout() -> TextIO | None:
@@ -384,7 +405,6 @@ async def _print_answer(
         for number in numbers:
             loop.remove_signal_handler(number)
             signal.signal(number, signal.SIG_DFL)
-    # Returning would first wait for the threads of tools that hang.
     _die(received[0])
 
 
@@ -484,6 +504,8 @@ async def _run_prompt(
         else:
             session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
+        # An extension may have started one of its own.
+        await session.wait_for_idle()
         await session.prompt(prompt)
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
@@ -546,7 +568,6 @@ def _write(answer: TextIO | None, text: str) -> None:
     except BrokenPipeError:
         raise
     except OSError as error:
-        _discard(answer)
         raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
 
 

@@ -126,28 +126,30 @@ def extension(pi: ExtensionAPI) -> None:
             }
         )
 
-    @pi.events.on("budget:spent")
     def stop(data: Any) -> None:
         pi.send_user_message("Sum up what you have.", deliver_as="steer")
+
+    pi.events.on("budget:spent", stop)
 ```
 
 - `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
 - `append_entry` saves data that the model does not see. It is part of the session file, also after you continue or fork the session.
+- `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
 - `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`.
-- `exec` runs a program, and `events` lets extensions talk to each other.
-- `ctx.abort()` stops the agent, as Ctrl-C does.
+- `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
+- `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
 
-When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end.
+When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
 
 What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
 
-An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate.
+An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate. An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt. An application does the same with `await session.wait_for_idle()`, and `session.is_idle` tells whether it has to.
 
 An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
 
 A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
-On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
 
 Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension prints goes to stderr, so that stdout holds only the answer.
 

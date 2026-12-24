@@ -4,6 +4,7 @@ import logging
 import math
 import os
 import re
+import threading
 import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
@@ -41,7 +42,7 @@ from ppi._models import (
     usable_level,
     with_unique_ids,
 )
-from ppi._session_file import SessionFile, current_directory
+from ppi._session_file import ReadonlySession, SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
@@ -160,13 +161,13 @@ async def create_agent_session(
         chosen = chosen or models.default()
         cwd = current_directory()
         host = await _load(extensions, on_extension_error, cwd)
-        file = SessionFile.new(cwd) if persist else None
+        file = SessionFile.new(cwd, persist=persist)
         return await _started(AgentSession(chosen, models, cwd, file, host, options))
     if not persist:
         raise PpiError("A session that continues a file is saved: use persist=True.")
-    file, entries, branch = SessionFile.open(session_file)
+    file, entries = SessionFile.open(session_file)
     try:
-        restored = restore(entries, branch)
+        restored = restore(entries, file.branch)
         if not chosen and restored.model:
             try:
                 chosen = models.find(restored.model)
@@ -238,7 +239,7 @@ class AgentSession:
         model: Model,
         models: Models,
         cwd: str,
-        file: SessionFile | None,
+        file: SessionFile,
         extensions: ExtensionHost,
         options: _Options,
         restored: Restored | None = None,
@@ -249,7 +250,7 @@ class AgentSession:
         self._key = ""
         self._cwd = cwd
         self._file = file
-        if file and restored.model != f"{model.provider}/{model.id}":
+        if restored.model != f"{model.provider}/{model.id}":
             file.append(
                 "model_change",
                 save=False,
@@ -273,9 +274,8 @@ class AgentSession:
         self._level = usable_level(
             model, self._wanted_level, is_chosen=self._is_level_chosen
         )
-        if file and restored.thinking_level != self._level:
+        if restored.thinking_level != self._level:
             file.append("thinking_level_change", save=False, thinkingLevel=self._level)
-        self._header = (file or SessionFile.new(cwd)).header
         self._append_system_prompt = options.append_system_prompt
         self._extensions = extensions
         extensions.session = self
@@ -285,7 +285,6 @@ class AgentSession:
         self._inactive: set[str] = set()
         self._messages = restored.messages
         self._usage = restored.usage
-        self._name = restored.name
         self._steering: list[_Queued] = []
         self._follow_up: list[_Queued] = []
         self._taken: list[_Queued] = []
@@ -338,7 +337,7 @@ class AgentSession:
 
         A session that is not saved has one as well.
         """
-        return dict(self._header)
+        return dict(self._file.header)
 
     @property
     def usage(self) -> Usage:
@@ -348,7 +347,7 @@ class AgentSession:
     @property
     def name(self) -> str | None:
         """What the user calls the session."""
-        return self._name
+        return self._file.name
 
     def set_name(self, name: str) -> None:
         """Name the session, to find it later. An empty name takes the name away.
@@ -360,9 +359,8 @@ class AgentSession:
                 "This session is closed. Open it again to give it a name."
             )
         name = re.sub(r"[\r\n]+", " ", name).strip()
-        if self._file:
-            self._file.append("session_info", save=self._file.exists, name=name)
-        self._name = name or None
+        self._file.append("session_info", save=self._file.exists, name=name)
+        self._file.name = name or None
 
     @property
     def messages(self) -> list[AgentMessage]:
@@ -375,7 +373,7 @@ class AgentSession:
 
         The file exists once the first prompt has been sent.
         """
-        return self._file.path if self._file else None
+        return self._file.path if self._file.persist else None
 
     @property
     def lost_lines(self) -> int:
@@ -384,7 +382,7 @@ class AgentSession:
         They stay in the file, but the conversation goes on without them, so warn your
         users. Half a line at the very end is not counted: a crash can leave one.
         """
-        return self._file.lost_lines if self._file else 0
+        return self._file.lost_lines
 
     @property
     def last_assistant_text(self) -> str | None:
@@ -518,6 +516,22 @@ class AgentSession:
         if self._run:
             await asyncio.wait([self._run])
 
+    @property
+    def is_idle(self) -> bool:
+        """Whether no prompt runs, so that a new one can be sent.
+
+        An extension can start one too, already while the session is created.
+        """
+        return not self._is_running
+
+    async def wait_for_idle(self) -> None:
+        """Return once no prompt runs. Cancelling this does not stop the prompt.
+
+        Do not await this in a tool or a handler: it would wait for itself.
+        """
+        while self._run and not self._run.done():
+            await asyncio.wait([self._run])
+
     def set_model(self, name: str) -> None:
         """Switch to another model, named as in `create_agent_session`.
 
@@ -530,16 +544,15 @@ class AgentSession:
             )
         model = self._models.find(name)
         key = _key(model)
-        if self._file:
-            self._file.append(
-                "model_change",
-                save=self._file.exists,
-                provider=model.provider,
-                modelId=model.id,
-            )
+        self._file.append(
+            "model_change",
+            save=self._file.exists,
+            provider=model.provider,
+            modelId=model.id,
+        )
         self._model, self._key = model, key
         level = usable_level(model, self._wanted_level, is_chosen=self._is_level_chosen)
-        if self._file and level != self._level:
+        if level != self._level:
             self._file.append(
                 "thinking_level_change", save=self._file.exists, thinkingLevel=level
             )
@@ -586,8 +599,7 @@ class AgentSession:
             await self._notify({"type": "session_shutdown", "reason": "quit"})
             await self._extensions.close(HURRY_SECONDS)
         finally:
-            if self._file:
-                self._file.close()
+            self._file.close()
             await self._client.aclose()
         supervisor.check()
 
@@ -677,11 +689,23 @@ class AgentSession:
         )
 
     def _context(self) -> ExtensionContext:
-        return ExtensionContext(self._cwd, self._signal, self._abort)
+        signal, thread = self._signal, threading.get_ident()
+        loop = asyncio.get_running_loop()
 
-    def _abort(self) -> None:
-        self._extensions.check()
-        self._stop()
+        def stop() -> None:
+            # An extension may have kept the context of an earlier run.
+            if signal is self._signal:
+                self._stop()
+
+        def abort() -> None:
+            # Tools that are not async call this from their own thread.
+            if threading.get_ident() == thread:
+                stop()
+            else:
+                loop.call_soon_threadsafe(stop)
+
+        session = ReadonlySession(self._file)
+        return ExtensionContext(self._cwd, self._model, session, signal, abort)
 
     async def _notify(self, event: Notice) -> None:
         if self._extensions.handles(event["type"]):
@@ -712,23 +736,35 @@ class AgentSession:
         self._emit_queue()
 
     async def _next_queued(
-        self, queue: list[_Queued]
+        self, *queues: list[_Queued]
     ) -> list[UserMessage | CustomMessage]:
-        """Take the first message out, because as in pi each one gets its own turn."""
-        while queue:
+        """Take one message out, because as in pi each one gets its own turn.
+
+        It is the first one of the first queue that has any. After an abort all stay.
+        """
+        # `input` handlers can send more, so all queues are looked at again after each.
+        while not self._signal.cancelled and (
+            queue := next(filter(None, queues), None)
+        ):
             queued = queue.pop(0)
             self._taken.append(queued)
             self._emit_queue()
             # shortcut: unlike in pi, `input` handlers see a message only when it is its
             # turn. Ask them at once when a user interface has commands that must work
             # while the agent does.
+            content = queued.message["content"]
             if message := await self._input(queued):
-                return [message]
+                if not self._signal.cancelled:
+                    return [message]
+                if not queued.is_seen:
+                    # The handlers will be asked again, so they get the same text.
+                    message["content"] = content
+                break
             self._taken.remove(queued)
         return []
 
     def _put_back(self) -> None:
-        """Queue what was taken and not saved, because the run failed before that."""
+        """Queue what was taken and not saved, because the run ended before that."""
         if taken := self._taken:
             self._taken = []
             for queued in reversed(taken):
@@ -757,10 +793,10 @@ class AgentSession:
         async def ask() -> None:
             nonlocal is_handled
             is_handled = await self._extensions.input(event, self._context())
+            queued.is_seen = True
 
         await self._supervisor.finish(ask())
         self._supervisor.check()
-        queued.is_seen = True
         message["content"] = [{"type": "text", "text": event["text"]}]
         return None if is_handled else message
 
@@ -815,11 +851,10 @@ class AgentSession:
             self._begin_alone(queued)
 
     def _append_entry(self, custom_type: str, data: object) -> None:
-        if self._file:
-            fields = {} if data is None else {"data": data}
-            self._file.append(
-                "custom", save=self._file.exists, customType=custom_type, **fields
-            )
+        fields = {} if data is None else {"data": data}
+        self._file.append(
+            "custom", save=self._file.exists, customType=custom_type, **fields
+        )
 
     def _all_tools(self) -> dict[str, RegisteredTool]:
         return {
@@ -844,21 +879,19 @@ class AgentSession:
         self._save(message)
         self._emit({"type": "message_end", "message": message})
 
-    def _save(self, message: AgentMessage) -> str | None:
-        """Returns the ID of the entry, if the session is saved."""
-        entry_id = None
-        if self._file:
-            # The file starts with the first message of the user or the model, as in pi.
-            save = self._file.exists or message["role"] in ("user", "assistant")
-            if message["role"] == "custom":
-                fields = {
-                    name: value
-                    for name, value in message.items()
-                    if name not in ("role", "timestamp")
-                }
-                entry_id = self._file.append("custom_message", save=save, **fields)
-            else:
-                entry_id = self._file.append("message", save=save, message=message)
+    def _save(self, message: AgentMessage) -> str:
+        """Returns the ID of the entry."""
+        # The file starts with the first message of the user or the model, as in pi.
+        save = self._file.exists or message["role"] in ("user", "assistant")
+        if message["role"] == "custom":
+            fields = {
+                name: value
+                for name, value in message.items()
+                if name not in ("role", "timestamp")
+            }
+            entry_id = self._file.append("custom_message", save=save, **fields)
+        else:
+            entry_id = self._file.append("message", save=save, message=message)
         self._messages.append(message)
         if message["role"] == "assistant" or message["role"] == "toolResult":
             # As in pi, what a tool spent on model calls counts too.
@@ -866,7 +899,7 @@ class AgentSession:
                 self._usage = total_usage([self._usage, usage])
         return entry_id
 
-    async def _record[M: AgentMessage](self, message: M) -> tuple[M, str | None]:
+    async def _record[M: AgentMessage](self, message: M) -> tuple[M, str]:
         """Let the extensions replace a message, and add what they made of it.
 
         Returns that, and the ID of its entry.
@@ -900,8 +933,7 @@ class AgentSession:
                     break
                 # What extensions sent after the agent was done, or while the first
                 # message was looked at.
-                queued = await self._next_queued(self._steering)
-                queued = queued or await self._next_queued(self._follow_up)
+                queued = await self._next_queued(self._steering, self._follow_up)
                 if not queued:
                     break
                 message = queued[0]
@@ -924,16 +956,13 @@ class AgentSession:
                 outcome = await self._run_agent(queued)
                 if outcome == "aborted":
                     break
-                queued = []
-                if not self._signal.cancelled:
-                    queued = await self._next_queued(self._steering)
-                if not queued and outcome == "done":
-                    queued = await self._next_queued(self._follow_up)
+                later = [self._follow_up] if outcome == "done" else []
+                queued = await self._next_queued(self._steering, *later)
         finally:
             self._is_active = False
             self._forced_prompt = None
             self._add_waiting()
-        aborted = outcome == "aborted"
+        aborted = outcome == "aborted" or self._signal.cancelled
         await self._tell({"type": "agent_settled", "aborted": aborted})
         return aborted
 
@@ -1008,7 +1037,7 @@ class AgentSession:
             stream = provider.stream(
                 self._client, key, model, level, context, self._prepare
             )
-            entry_id, transient = None, False
+            entry_id, transient = "", False
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
@@ -1045,11 +1074,8 @@ class AgentSession:
             self._add_waiting()
             if failed:
                 break
-            messages = []
-            if not signal.cancelled:
-                messages = await self._next_queued(self._steering)
-                if not messages and not results:
-                    messages = await self._next_queued(self._follow_up)
+            later = [] if results else [self._follow_up]
+            messages = await self._next_queued(self._steering, *later)
             if not messages and not results:
                 break
         await self._end_agent(start)
@@ -1069,7 +1095,7 @@ class AgentSession:
         return will_retry
 
     async def _retry(
-        self, failed: AssistantMessage, entry_id: str | None, start: int
+        self, failed: AssistantMessage, entry_id: str, start: int
     ) -> Literal["aborted", "retry"]:
         """Take the failed answer out of the conversation, and wait.
 
@@ -1083,8 +1109,7 @@ class AgentSession:
             if self._retries:
                 self._end_retries(failed)
             return "aborted"
-        if self._file:
-            self._file.append("context_edit", targetId=entry_id, replacement=None)
+        self._file.append("context_edit", targetId=entry_id, replacement=None)
         self._messages.pop()
         # Not before, because it would come between the answer and its edit.
         self._add_waiting(waiting)
@@ -1328,7 +1353,7 @@ class AgentSession:
             try:
                 result = await tool.run(
                     arguments,
-                    ToolContext(self._cwd, signal, self._abort, call["id"], progress),
+                    ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
                 )
             except ToolError as error:
                 result, is_error = to_result(str(error)), True

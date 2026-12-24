@@ -8,7 +8,12 @@ from pydantic import ConfigDict, Field, with_config
 ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
 """How much a model is asked to think before it answers, from little to much."""
 
+# A session of pi, or of a later version, has fields that we do not know. Without this,
+# messages would be as strict as what an extension returns them in, and be refused there.
+_open = with_config(ConfigDict(extra="allow"))
 
+
+@_open
 class TextContent(TypedDict):
     type: Literal["text"]
     text: str
@@ -16,6 +21,7 @@ class TextContent(TypedDict):
     """What OpenAI's Responses API needs back with the text, as JSON."""
 
 
+@_open
 class ThinkingContent(TypedDict):
     type: Literal["thinking"]
     thinking: str
@@ -24,6 +30,7 @@ class ThinkingContent(TypedDict):
     redacted: NotRequired[bool]
 
 
+@_open
 class ToolCall(TypedDict):
     type: Literal["toolCall"]
     id: str
@@ -33,6 +40,7 @@ class ToolCall(TypedDict):
     """Why the model's arguments could not be read, with the text it sent."""
 
 
+@_open
 class Tool(TypedDict):
     """What the model is told about a tool. The parameters are a JSON Schema."""
 
@@ -41,6 +49,7 @@ class Tool(TypedDict):
     parameters: dict[str, Any]
 
 
+@_open
 class Cost(TypedDict):
     input: float
     output: float
@@ -49,6 +58,7 @@ class Cost(TypedDict):
     total: float
 
 
+@_open
 class Usage(TypedDict):
     input: int
     output: int
@@ -60,10 +70,12 @@ class Usage(TypedDict):
     cost: Cost
 
 
+@_open
 class ToolReference(TypedDict):
     name: str
 
 
+@_open
 class SystemMessage(TypedDict):
     """The system prompt, in named sections that together are what the model gets.
 
@@ -78,12 +90,14 @@ class SystemMessage(TypedDict):
     timestamp: int
 
 
+@_open
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: list[TextContent]
     timestamp: int
 
 
+@_open
 class AssistantMessage(TypedDict):
     role: Literal["assistant"]
     content: list[TextContent | ThinkingContent | ToolCall]
@@ -99,6 +113,7 @@ class AssistantMessage(TypedDict):
     timestamp: int
 
 
+@_open
 class ToolResultMessage(TypedDict):
     role: Literal["toolResult"]
     toolCallId: str
@@ -115,6 +130,7 @@ class ToolResultMessage(TypedDict):
 type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
 
 
+@_open
 class CustomMessage(TypedDict):
     """A message from an extension. The model reads it as if the user had sent it."""
 
