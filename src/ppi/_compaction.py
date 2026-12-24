@@ -5,12 +5,14 @@ that the model still gets word for word.
 """
 
 import asyncio
+import itertools
 import json
 import time
 from collections.abc import Mapping
 from contextlib import aclosing
 from typing import TYPE_CHECKING, Any
 
+from ppi._audit import is_audit
 from ppi._context import conversation, current_system_message, projected
 from ppi._extensions import CompactionDecision
 from ppi._models import Model, estimated_tokens, input_tokens, total_usage
@@ -263,6 +265,8 @@ def prepare(
     reason: CompactionReason,
 ) -> CompactionPreparation | None:
     """Choose what to summarize. `messages` is the conversation that the branch holds."""
+    # They must not move the place where the conversation is cut.
+    branch = [entry for entry in branch if not is_audit(entry)]
     # The provider knows better whether it is short enough.
     if reason != "overflow" and branch and branch[-1]["type"] == "compaction":
         return None
@@ -457,9 +461,13 @@ async def _complete(
         {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now}
     ]
     delays = session._retry_delays()
-    while True:
+    for attempt in itertools.count():
         if signal.cancelled:
             raise Cancelled
+        if attempt:
+            session._note(
+                "request_retried", request="summary", cause="failed", attempt=attempt
+            )
         answer, transient = None, False
         async with aclosing(request(system, messages)) as events:
             async for event in events:

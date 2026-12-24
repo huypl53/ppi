@@ -105,7 +105,10 @@ def check_unchanged(path: Path, original: bytes) -> None:
     for line in now[len(original) :].splitlines():
         entry = json.loads(line)
         # That of opening the session waits for the next entry.
-        if entry["type"] != "thinking_level_change":
+        if (
+            entry["type"] != "thinking_level_change"
+            and entry.get("customType") != "ppi.audit"
+        ):
             assert (entry["type"], entry["kind"]) == ("usage", "compaction")
             assert entry["usage"]["totalTokens"]
 
@@ -748,6 +751,8 @@ async def test_extension_sees_cancels_and_replaces(
     assert entry["fromHook"] is True
     assert entry["details"] == {"by": "me"}
     assert "usage" not in entry
+    # As in the file, so its parent can be an entry of the audit.
+    entry["parentId"] = done[0]["compactionEntry"]["parentId"]
     assert done == [
         {
             **{"type": "session_compact", "compactionEntry": entry},

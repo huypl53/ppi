@@ -142,6 +142,8 @@ class RegisteredTool:
     """Of a typed function, as far as its schema shows them."""
     changes_files: bool = False
     """The run waits for the built-in tools that do, so that nothing changes after it."""
+    extension: str | None = None
+    """The one that registered it. None for a built-in tool."""
 
     def check(self, arguments: dict[str, object]) -> dict[str, object]:
         """The arguments to run the tool with, and the defaults. Raises ToolError."""

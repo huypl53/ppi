@@ -168,8 +168,9 @@ async def test_resumed_session_goes_on_where_it_ended(
     assert last["messages"][: len(first["messages"])] == first["messages"]
     assert conversation(server)[3:] == [("assistant", "One"), ("user", "More")]
     assert path.read_bytes().startswith(before)
-    old = len(before.splitlines())
     entries = read(path)
+    old = len(entries) - 2
+    assert json.loads(before.splitlines()[-1])["id"] == entries[old - 1]["id"]
     # Nothing has changed, so nothing but the messages is recorded.
     assert [entry["message"]["role"] for entry in entries[old:]] == [
         *("user", "assistant")
@@ -1401,7 +1402,7 @@ async def test_damage_in_the_middle_is_not_passed_over(server: FakeServer) -> No
         server.reply(*anthropic_reply(reply))
     path = await talk("a", "b")
     lines = path.read_bytes().split(b"\n")
-    lines[5] = lines[5][:40]
+    lines[6] = lines[6][:40]
     path.write_bytes(b"\n".join(lines))
     before = path.read_bytes()
     with pytest.raises(SessionFileError, match="damaged"):

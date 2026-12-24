@@ -259,6 +259,11 @@ class SessionFile:
     def exists(self) -> bool:
         return self._descriptor is not None
 
+    @property
+    def has_unsaved(self) -> bool:
+        """Whether entries wait for the next one that is saved."""
+        return bool(self._unsaved)
+
     def append(self, kind: str, /, *, save: bool = True, **fields: object) -> str:
         """Add an entry after the last one, and return its ID.
 
