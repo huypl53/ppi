@@ -2,7 +2,6 @@ import asyncio
 import json
 import os
 import re
-import shutil
 import signal
 import stat
 import subprocess
@@ -16,7 +15,7 @@ from fake_server import (
     anthropic_reply,
     anthropic_tools,
 )
-from real_pi import FIXTURES, VERSION, run_pi
+from real_pi import FIXTURES, run_pi
 from test_cli import PPI, run
 
 from ppi import PpiError, SessionFileError, create_agent_session
@@ -359,27 +358,10 @@ def test_command_saves_unless_told_not_to(
     assert list((tmp_path / "project").iterdir()) == []
 
 
-async def continue_in_pi(server: FakeServer, tmp_path: Path, original: Path) -> Path:
-    """Let pi answer "More" with "Welcome" in a copy of the session, and return that."""
-    pi = shutil.which("pi")
-    if not pi:
-        pytest.skip(f"pi {VERSION} is not installed")
-    home = tmp_path / "pi"
-    home.mkdir()
-    found = run_pi(pi, home, home, server, "--version").strip()
-    if found != VERSION:
-        pytest.skip(f"needs pi {VERSION}, found {found}")
-    copy = home / "copy.jsonl"
-    shutil.copyfile(original, copy)
-    server.reply(*anthropic_reply("Welcome"))
-    project = tmp_path / "project"
-    args = ("--session", str(copy), "-p", "More")
-    output = await asyncio.to_thread(run_pi, pi, home, project, server, *args)
-    assert output == "Welcome\n"
-    return copy
-
-
-async def test_pi_continues_a_copy(server: FakeServer, tmp_path: Path) -> None:
+async def test_pi_continues_a_copy(
+    server: FakeServer, tmp_path: Path, pi: tuple[Path, Path]
+) -> None:
+    _, home = pi
     calls = [("read", {"path": "gone.txt"}), ("bash", {"command": "echo hi"})]
     server.reply(*anthropic_tools(*calls))
     server.reply(*anthropic_reply("Hello"))
@@ -387,8 +369,15 @@ async def test_pi_continues_a_copy(server: FakeServer, tmp_path: Path) -> None:
         await session.prompt("Hi")
     assert session.session_file
     original = session.session_file.read_bytes()
-    copy = await continue_in_pi(server, tmp_path, session.session_file)
+    copy = home / "copy.jsonl"
+    copy.write_bytes(original)
 
+    server.reply(*anthropic_reply("Welcome"))
+    project = tmp_path / "project"
+    args = ("--session", str(copy), "-p", "More")
+    output = await asyncio.to_thread(run_pi, *pi, project, server, *args)
+
+    assert output == "Welcome\n"
     body = server.requests[-1].body
     assert body["model"] == "claude-opus-5-6"
     blocks = [

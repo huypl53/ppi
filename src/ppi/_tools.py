@@ -26,7 +26,12 @@ MAX_TIMEOUT = 2_147_483.647
 """In seconds, the same as in pi."""
 
 CHANGES = ("edit", "write")
-"""The tools that must not be given up: nothing may change once the prompt has ended."""
+"""The tools that get more time, so that nothing changes once the prompt has ended."""
+
+HUNG_CHANGE = (
+    "The change had begun, but did not finish in time after the abort. It may still take "
+    "effect: read the file before you go on."
+)
 
 IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""

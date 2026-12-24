@@ -8,7 +8,7 @@ from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _responses, _tools
+from ppi import _anthropic, _changes, _openai, _responses, _tools
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
@@ -40,6 +40,9 @@ GRACE_SECONDS = 2.0
 
 HURRY_SECONDS = 0.1
 """How long they get when the prompt is cancelled a second time."""
+
+CHANGE_SECONDS = 5.0
+"""How much longer a change to a file may take that has begun and cannot be stopped."""
 
 
 async def create_agent_session(
@@ -202,8 +205,9 @@ class AgentSession:
     async def abort(self) -> None:
         """Stop a running prompt, and return once the agent has settled.
 
-        Tools get two seconds to clean up and return. As in pi, the prompt then returns
-        normally, and the last message has the stopReason "aborted".
+        Tools get two seconds to clean up and return, and a change to a file that has
+        begun gets five more. As in pi, the prompt then returns normally, and the last
+        message has the stopReason "aborted".
         """
         self._stop()
         if self._run:
@@ -385,7 +389,8 @@ class AgentSession:
 
         now = asyncio.get_running_loop().time
         deadline: float | None = None
-        running = {asyncio.create_task(run(*item), name=item[1]) for item in ready}
+        tasks = {asyncio.create_task(run(*item)): item for item in ready}
+        running = set(tasks)
         while running and (deadline is None or now() < deadline):
             try:
                 done, running = await asyncio.wait(
@@ -407,12 +412,18 @@ class AgentSession:
                     deadline = deadline or now() + GRACE_SECONDS
         for task in running:
             task.cancel()
-        # Only a change that has begun goes on after that.
-        for task in running:
-            while task.get_name() in _tools.CHANGES and not task.done():
-                with suppress(asyncio.CancelledError):
-                    await asyncio.wait([task])
-            if task.done() and not task.cancelled() and (error := task.exception()):
+        # Only a change that has begun goes on after that. Nothing extends its time either.
+        changes = {task for task in running if tasks[task][1] in _tools.CHANGES}
+        limit = now() + CHANGE_SECONDS
+        while (hung := {task for task in changes if not task.done()}) and now() < limit:
+            with suppress(asyncio.CancelledError):
+                await asyncio.wait(hung, timeout=limit - now())
+        for task in hung:
+            task.cancel(_changes.GIVE_UP)
+            with keep_going():
+                finish(tasks[task][0], _tools.HUNG_CHANGE, is_error=True)
+        for task in changes - hung:
+            if not task.cancelled() and (error := task.exception()):
                 failures.append(error)
         for index in range(len(calls)):
             if index not in results:

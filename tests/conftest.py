@@ -4,6 +4,7 @@ from pathlib import Path
 
 import pytest
 from fake_server import FakeServer
+from real_pi import VERSION, find_pi, run_pi
 
 
 @pytest.fixture(autouse=True)
@@ -25,3 +26,14 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeServ
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
     yield fake
     fake.close()
+
+
+@pytest.fixture
+def pi(server: FakeServer, tmp_path: Path) -> tuple[Path, Path]:
+    found = find_pi()
+    if not found:
+        pytest.skip(f"no pi {VERSION}: set PPI_TEST_PI to its dist/bundle/cli.js")
+    home = tmp_path / "pi"
+    home.mkdir()
+    assert run_pi(found, home, home, server, "--version").strip() == VERSION
+    return found, home
