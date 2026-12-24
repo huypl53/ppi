@@ -1,13 +1,18 @@
 import asyncio
+import json
 import os
 import re
 import signal
 import stat
 import subprocess
+import sys
 import tempfile
 import threading
+from collections.abc import Iterator
+from contextlib import suppress
 from pathlib import Path
 
+import httpx
 import pytest
 from fake_server import (
     MESSAGE_START,
@@ -17,7 +22,7 @@ from fake_server import (
     anthropic_stop,
     anthropic_tools,
 )
-from test_cli import PPI
+from test_cli import PPI, run
 
 from ppi import (
     AgentEvent,
@@ -319,23 +324,26 @@ async def test_full_copy_that_cannot_be_saved_is_reported(
 
 
 # Every process of the command holds the pipe open, so the end of the pipe proves that
-# all of them are gone. They ignore every signal that can be ignored.
-LINGER = "exec 3> alive; trap '' HUP INT TERM; (sleep 100 & sleep 100) & echo up >&3; "
+# all of them are gone. The first line names their process group.
+TRACK = "exec 3> alive; echo $$ >&3; "
+# These processes ignore every signal that can be ignored.
+LINGER = f"trap '' HUP INT TERM; {TRACK}(sleep 100 & sleep 100) & "
 
 
 class Alive:
-    """Follows the processes of one LINGER command."""
+    """Follows the processes of one command that starts with TRACK or LINGER."""
 
     def __init__(self, project: Path) -> None:
         self._path = project / "alive"
         os.mkfifo(self._path)
+        self._group = 0
         self._up = threading.Event()
         self._gone = threading.Event()
         threading.Thread(target=self._follow, daemon=True).start()
 
     def _follow(self) -> None:
         with self._path.open(encoding="utf-8") as pipe:
-            pipe.readline()
+            self._group = int(pipe.readline())
             self._up.set()
             pipe.read()
             self._gone.set()
@@ -346,14 +354,91 @@ class Alive:
     def wait_until_gone(self) -> None:
         assert self._gone.wait(10), "a process of the command is still running"
 
+    def kill(self) -> None:
+        if self._up.is_set() and not self._gone.is_set():
+            with suppress(ProcessLookupError):
+                os.killpg(self._group, signal.SIGKILL)
+            self.wait_until_gone()
 
-async def test_background_processes_end_with_the_command(
-    server: FakeServer, project: Path
+
+@pytest.fixture
+def alive(project: Path) -> Iterator[Alive]:
+    follower = Alive(project)
+    yield follower
+    follower.kill()
+
+
+@pytest.mark.parametrize("status", [0, 3])
+async def test_background_process_outlives_its_command(
+    server: FakeServer, project: Path, alive: Alive, status: int
 ) -> None:
-    alive = Alive(project)
-    (result,) = await call(server, ("bash", {"command": LINGER + "echo hi"}))
-    assert (text(result), result["isError"]) == ("hi\n", False)
+    os.mkfifo(project / "ask")
+    os.mkfifo(project / "answer")
+    # It still holds the output of its command, which nobody reads any more: as in pi,
+    # writing there ends the writer with SIGPIPE, which the shell reports as 141.
+    background = "(read line < ask; (echo lost); echo $line $? > answer) & "
+    server.reply(
+        *anthropic_tools(("bash", {"command": f"{TRACK}{background}exit {status}"}))
+    )
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "echo hi > ask; cat answer", "timeout": 10})
+        )
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        first, second = [m for m in session.messages if m["role"] == "toolResult"]
+    assert first["isError"] == bool(status)
+    assert text(first).startswith("(no output)")
+    assert text(second) == "hi 141\n"
     await asyncio.to_thread(alive.wait_until_gone)
+
+
+SERVER = """
+import http.server, threading
+
+class Handler(http.server.BaseHTTPRequestHandler):
+    def do_GET(self):
+        self.send_response(200)
+        self.end_headers()
+        self.wfile.write(b"pong\\n")
+
+server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+threading.Timer(60, server.shutdown).start()
+with open("port", "w") as port:
+    print(server.server_port, file=port)
+server.serve_forever()
+"""
+
+
+def test_command_starts_a_server_and_uses_it_in_the_next_call(
+    server: FakeServer, project: Path, tmp_path: Path, alive: Alive
+) -> None:
+    (project / "server.py").write_text(SERVER, encoding="utf-8")
+    os.mkfifo(project / "port")
+    start = f"{TRACK}{sys.executable} server.py > log 2>&1 & read port < port; "
+    use = "curl -sS http://127.0.0.1:$(cat url)"
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": start + "echo $port > url", "timeout": 10})
+        )
+    )
+    server.reply(*anthropic_tools(("bash", {"command": use})))
+    server.reply(*anthropic_reply("Done"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Done\n", "")
+    (path,) = (tmp_path / "home").rglob("*.jsonl")
+    entries = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    results = [
+        (message["content"][0]["text"], message["isError"])
+        for entry in entries
+        if (message := entry.get("message")) and message["role"] == "toolResult"
+    ]
+    assert results == [("(no output)", False), ("pong\n", False)]
+    # Still there after ppi has ended.
+    port = (project / "url").read_text(encoding="utf-8").strip()
+    assert httpx.get(f"http://127.0.0.1:{port}").text == "pong\n"
 
 
 async def test_output_that_follows_the_shell_is_kept(server: FakeServer) -> None:
@@ -362,10 +447,7 @@ async def test_output_that_follows_the_shell_is_kept(server: FakeServer) -> None
     assert text(result) == "late a\n"
 
 
-async def test_timeout_ends_the_whole_command(
-    server: FakeServer, project: Path
-) -> None:
-    alive = Alive(project)
+async def test_timeout_ends_the_whole_command(server: FakeServer, alive: Alive) -> None:
     result, chatty = await call(
         server,
         ("bash", {"command": LINGER + "echo hi; wait", "timeout": 1}),
@@ -381,9 +463,8 @@ async def test_timeout_ends_the_whole_command(
 
 @pytest.mark.parametrize("how", ["close", "cancel", "listener"])
 async def test_ending_a_prompt_early_ends_its_commands(
-    server: FakeServer, project: Path, how: str
+    server: FakeServer, project: Path, alive: Alive, how: str
 ) -> None:
-    alive = Alive(project)
     os.mkfifo(project / "go")
     server.reply(
         *anthropic_tools(
@@ -416,9 +497,8 @@ async def test_ending_a_prompt_early_ends_its_commands(
 
 
 async def test_call_without_a_result_does_not_block_the_next_prompt(
-    server: FakeServer, project: Path
+    server: FakeServer, alive: Alive
 ) -> None:
-    alive = Alive(project)
     server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
     server.reply(*anthropic_reply("Fine"))
     async with await create_agent_session() as session:
@@ -450,9 +530,8 @@ async def test_call_without_a_result_does_not_block_the_next_prompt(
     [(signal.SIGINT, None), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
 )
 def test_signal_to_the_command_ends_its_shell_commands(
-    server: FakeServer, project: Path, number: signal.Signals, status: int | None
+    server: FakeServer, alive: Alive, number: signal.Signals, status: int | None
 ) -> None:
-    alive = Alive(project)
     server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
     # Tests started in the background ignore SIGINT, and ppi would inherit that.
     previous = signal.signal(number, signal.SIG_DFL)
@@ -461,9 +540,12 @@ def test_signal_to_the_command_ends_its_shell_commands(
     finally:
         signal.signal(number, previous)
     with started as process:
-        alive.wait_until_up()
-        process.send_signal(number)
-        _, errors = process.communicate(timeout=10)
+        try:
+            alive.wait_until_up()
+            process.send_signal(number)
+            _, errors = process.communicate(timeout=10)
+        finally:
+            process.kill()
     if status:
         assert (process.returncode, errors) == (status, b"")
     alive.wait_until_gone()

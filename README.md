@@ -8,7 +8,7 @@ export ANTHROPIC_API_KEY=...
 uv run ppi -p "Which tests does this project have?"
 ```
 
-As in pi, nothing asks before a command runs: the model can do whatever your user account can. When a command ends, so does everything it left running in the background. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
+As in pi, nothing asks before a command runs: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
 Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, and what the tools returned. Only your user account can read the files. Use `--no-session` to save nothing.
 

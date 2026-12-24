@@ -212,6 +212,7 @@ async def _bash(
     loop.add_reader(read_end, receive)
     starting = asyncio.create_task(_start_shell(command, cwd, write_end))
     timed_out = ""
+    finished = False
     try:
         try:
             # Shielded, so that a shell that has just started cannot be lost.
@@ -222,12 +223,15 @@ async def _bash(
                 while not ended.is_set() and size != output.size:
                     size = output.size
                     await _wait(ended)
+            finished = True
         except TimeoutError:
             timed_out = f"Command timed out after {timeout} seconds"
         finally:
             process = await starting
             status = process.returncode
-            alive = _kill_group(process.pid)
+            # As in pi, a command that ends by itself leaves its background processes
+            # running, for later commands to use.
+            alive = not finished and _kill_group(process.pid)
             await process.wait()
             # Again, because macOS misses a process that is just being forked. Bounded,
             # because nothing can end a process that hangs in the kernel.
@@ -236,7 +240,8 @@ async def _bash(
                     break
                 await asyncio.sleep(0.01)
                 alive = _kill_group(process.pid)
-            await _wait(ended)
+            if not finished:
+                await _wait(ended)
     finally:
         loop.remove_reader(read_end)
         os.close(read_end)
@@ -426,8 +431,7 @@ TOOLS = {
                 "Returns stdout and stderr. Output is truncated to last "
                 f"{MAX_LINES} lines or {MAX_BYTES // 1024}KB (whichever is hit first). "
                 "If truncated, full output is saved to a temp file. Optionally provide "
-                "a timeout in seconds. Processes left in the background are killed when "
-                "the command ends.",
+                "a timeout in seconds.",
                 "parameters": {
                     "type": "object",
                     "required": ["command"],
