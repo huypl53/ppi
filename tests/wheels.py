@@ -1,5 +1,7 @@
 """Wheels for tests that install without network, made from what is installed already."""
 
+import base64
+import hashlib
 import re
 from collections.abc import Iterator, Mapping
 from importlib.metadata import Distribution, PackageNotFoundError, distribution
@@ -15,16 +17,29 @@ def write_wheel(folder: Path, name: str, tag: str, files: Mapping[str, bytes]) -
     with ZipFile(path, "w") as wheel:
         for file, data in files.items():
             wheel.writestr(file, data)
-        record = "".join(f"{file},,\n" for file in files)
+        record = "".join(
+            f"{file},sha256={_hash(data)},{len(data)}\n" for file, data in files.items()
+        )
         wheel.writestr(f"{name}.dist-info/RECORD", record)
     return path
 
 
+def _hash(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
+
+
 def simple_wheel(
-    folder: Path, name: str, version: str, code: str, entry_points: str = ""
+    folder: Path,
+    name: str,
+    version: str,
+    code: str,
+    entry_points: str = "",
+    needs: str = "",
 ) -> Path:
     info = f"{name}-{version}.dist-info"
     metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: {version}\n"
+    metadata += f"Requires-Dist: {needs}\n" if needs else ""
     wheel = "Wheel-Version: 1.0\nRoot-Is-Purelib: true\nTag: py3-none-any\n"
     files = {
         f"{name}.py": code,
@@ -34,6 +49,20 @@ def simple_wheel(
     }
     data = {file: text.encode() for file, text in files.items()}
     return write_wheel(folder, f"{name}-{version}", "py3-none-any", data)
+
+
+def put_package(
+    folder: Path, name: str, files: Mapping[str, str], entries: str
+) -> Path:
+    """Put it into a directory for `sys.path`, as an installation does."""
+    info = f"{name.replace('-', '_')}-1.0.dist-info"
+    metadata = f"Metadata-Version: 2.1\nName: {name}\nVersion: 1.0\n"
+    declared = {f"{info}/METADATA": metadata, f"{info}/entry_points.txt": entries}
+    for file, text in {**files, **declared}.items():
+        path = folder / file
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(text, encoding="utf-8")
+    return folder
 
 
 def dependency_wheels(folder: Path) -> None:
@@ -57,7 +86,7 @@ def dependency_wheels(folder: Path) -> None:
         write_wheel(folder, name, tag[1], files)
 
 
-def agent_wheel(folder: Path, version: str) -> Path:
+def agent_wheel(folder: Path, version: str, needs: str = "") -> Path:
     """What a user of `ppi` installs, unlike the checkout that the tests run in."""
     dist = distribution("ppi-agent")
     old = _info(dist)
@@ -70,7 +99,8 @@ def agent_wheel(folder: Path, version: str) -> Path:
     for name in ("METADATA", "WHEEL", "entry_points.txt"):
         text = dist.read_text(name)
         assert text, f"{old} has no {name}"
-        text = re.sub(r"(?m)^Version: .+$", f"Version: {version}", text)
+        about = f"Version: {version}" + (f"\nRequires-Dist: {needs}" if needs else "")
+        text = re.sub(r"(?m)^Version: .+$", about, text)
         files[f"{new}/{name}"] = text.encode()
     return write_wheel(folder, f"ppi_agent-{version}", "py3-none-any", files)
 

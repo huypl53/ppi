@@ -90,6 +90,7 @@ from ppi._types import (
     UserMessage,
 )
 from ppi._ui import UserInterface
+from ppi_launcher._contents import find_packages
 
 __all__ = [
     "APIKeyError",
@@ -176,6 +177,7 @@ __all__ = [
     "UserInterface",
     "UserMessage",
     "create_agent_session",
+    "find_packages",
     "fork_session",
     "import_session",
     "latest_session",

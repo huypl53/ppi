@@ -13,9 +13,10 @@ import sys
 from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
-from importlib.metadata import EntryPoint
+from importlib.metadata import Distribution, EntryPoint
 from importlib.metadata import version as installed_version
 from pathlib import Path
+from types import ModuleType
 from typing import Any
 
 from ppi import _builtin
@@ -119,14 +120,13 @@ def describe_extension(
     """Which code an extension consists of. Call it right after that was loaded."""
     version = None
     if isinstance(source, EntryPoint):
-        version = source.dist.version if source.dist else None
+        version = package_identity(source.dist)[1] if source.dist else None
         outermost = 1
         if is_builtin(source):
             # Its own code, and not all of ppi.
             version = installed_version("ppi-agent")
             outermost = _builtin.__name__.count(".") + 2
-        root, files = _package(source.module, outermost)
-        hashes = {file: file_hash(file) for file in files}
+        root, hashes = _package(source.module, outermost)
     elif isinstance(source, Imported):
         root, main = source.file.path, source.code.path
         # What really ran, which can be older than the files.
@@ -154,20 +154,33 @@ def _file(source: Callable[..., object]) -> Path | None:
     return Path(found).absolute() if found else None
 
 
-def _package(module: str, outermost: int) -> tuple[Path | None, list[Path]]:
-    """The outermost package with the module, and its Python files.
+def _package(module: str, outermost: int) -> tuple[Path | None, dict[Path, str | None]]:
+    """The outermost package with the module, and the hashes of its Python files.
 
     `outermost` is how many parts its name has at least. A namespace has no file, and holds other packages as well.
     """
     parts = module.split(".")
     for end in range(outermost, len(parts) + 1):
         found = sys.modules.get(".".join(parts[:end]))
-        if file := getattr(found, "__file__", None):
-            path = Path(file).absolute()
-            if hasattr(found, "__path__"):
-                return path.parent, python_files(path.parent)
-            return path, [path]
-    return None, []
+        if found and getattr(found, "__file__", None):
+            return _hashed(found)
+    return None, {}
+
+
+@functools.cache
+def _hashed(module: ModuleType) -> tuple[Path, dict[Path, str | None]]:
+    """Read only once: a reload and a child session run the code of the first import."""
+    path = Path(module.__file__ or "").absolute()
+    if hasattr(module, "__path__"):
+        files = python_files(path.parent)
+        return path.parent, {file: file_hash(file) for file in files}
+    return path, {path: file_hash(path)}
+
+
+@functools.cache
+def package_identity(package: Distribution) -> tuple[str, str]:
+    """Its name and version when it was first used. It can be replaced meanwhile."""
+    return package.name, package.version
 
 
 def _digest(root: Path, hashes: Mapping[Path, str | None]) -> str | None:

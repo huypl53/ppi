@@ -40,6 +40,10 @@ _Avoid_: Fork, subsession, nested session
 The unit of installation and sharing. It bundles **Extensions**, **Skills** and **Prompt Templates**.
 _Avoid_: Plugin, bundle
 
+**Source**:
+Where a **Package** comes from, as the user writes it: `pypi:NAME`, `git:ADDRESS` or a path.
+_Avoid_: Origin, spec, specifier
+
 **Managed Environment**:
 The Python environment in the agent's own directory that holds the agent and all installed **Packages**. The command runs in it once there is a **Package**.
 _Avoid_: Virtual environment, sandbox

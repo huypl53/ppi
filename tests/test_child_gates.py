@@ -1,14 +1,15 @@
 """A child session never has fewer or weaker permission gates than its parent."""
 
 import asyncio
+import json
 import os
 import py_compile
+import shutil
 import signal
 import subprocess
 import time
 from collections.abc import Callable
 from hashlib import sha256
-from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import Any
 
@@ -24,6 +25,7 @@ from test_builtin import (
 from test_cli import PPI, run
 from test_extension_events import until
 from test_extension_ui import User
+from wheels import put_package
 
 from ppi import (
     AgentSession,
@@ -63,6 +65,56 @@ async def tried(session: AgentSession, server: FakeServer) -> list[str]:
 
 
 # The code that the parent has loaded
+
+
+@pytest.mark.parametrize("is_removed", [False, True])
+async def test_a_package_that_is_replaced_or_removed(
+    server: FakeServer,
+    tmp_path: Path,
+    monkeypatch: pytest.MonkeyPatch,
+    is_removed: bool,
+) -> None:
+    module = f"ppi_test_gate_{is_removed}"
+    files = {
+        f"{module}/__init__.py": GATE,
+        f"{module}/skills/greet/SKILL.md": "---\ndescription: How to greet\n---\n",
+        f"{module}/prompts/hello.md": "Say hello to $1.",
+    }
+    entry = (
+        f"[ppi.extensions]\ngate = {module}:extension\n"
+        f"[ppi.skills]\nskills = {module}.skills\n"
+        f"[ppi.prompts]\nprompts = {module}.prompts\n"
+    )
+    folder = put_package(tmp_path / "installed", "gate", files, entry)
+    monkeypatch.syspath_prepend(folder)
+    async with await create_agent_session(packages=["gate"]) as session:
+        assert session.extensions == ["gate:gate"]
+        shutil.rmtree(folder)
+        if not is_removed:
+            code = {f"{module}/__init__.py": "def extension(pi): pass"}
+            put_package(folder, "gate", code, "")
+        async with await session.create_child_session(session_dir="children") as child:
+            assert child.extensions == session.extensions
+            assert await tried(child, server) == ["Blocked: 1 None None"]
+            assert "How to greet" in json.dumps(server.requests[0].body["system"])
+            server.reply(*anthropic_reply("Hello"))
+            await child.prompt("/hello Ann")
+            assert "Say hello to Ann." in json.dumps(server.requests[-1].body)
+            server.reply(*anthropic_reply("Hello"))
+            await session.prompt("Hi")
+            ours, theirs = (loaded(one.session_file) for one in (session, child))
+            assert ours == theirs
+            assert (ours[0]["version"], len(ours[0]["sha256"])) == ("1.0", 64)
+
+
+def loaded(path: Path | None) -> list[dict[str, Any]]:
+    """Which code of extensions the session says that it runs."""
+    return next(
+        entry["data"]["extensions"]
+        for entry in entries(path)
+        if entry.get("customType") == "ppi.audit"
+        and entry["data"]["kind"] == "extensions_loaded"
+    )
 
 
 async def test_an_edited_gate(server: FakeServer) -> None:
@@ -368,11 +420,12 @@ async def test_a_gate_that_registers_once_for_the_process(
         "        pi.on('tool_call')(lambda e, c: {'block': True})\n"
         "    done = True\n"
     )
-    put(tmp_path / "installed" / "ppi_test_once.py", code)
-    monkeypatch.syspath_prepend(tmp_path / "installed")
-    package = EntryPoint("once", "ppi_test_once:extension", "ppi.extensions")
-    async with await create_agent_session(packages=[package]) as session:
-        with pytest.raises(PpiError, match='"once" has fewer tool_call handlers'):
+    entry = "[ppi.extensions]\nonce = ppi_test_once:extension\n"
+    files = {"ppi_test_once.py": code}
+    folder = put_package(tmp_path / "installed", "pack", files, entry)
+    monkeypatch.syspath_prepend(folder)
+    async with await create_agent_session(packages=["pack"]) as session:
+        with pytest.raises(PpiError, match='"pack:once" has fewer tool_call handlers'):
             await session.create_child_session()
         assert session._children == []
 
