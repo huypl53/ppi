@@ -527,6 +527,20 @@ class _Output:
         self._saved = f"Could not save the full output: {error.strerror or error}"
 
 
+def truncate_output(text: str, note: str) -> str:
+    """Shorten a text for the model as `bash` does with its output.
+
+    That leaves the last 2000 lines or 50KB, whichever is less. If something is missing,
+    the text then ends with which lines are shown, and with `note`, which should say where
+    the rest is.
+    """
+    output = _Output()
+    # Otherwise it would save a copy.
+    output._saved = note
+    output.add(text.encode(errors="replace"), final=True)
+    return output.text()
+
+
 def _size(count: int) -> str:
     if count < 1024 * 1024:
         return f"{count / 1024:.1f}KB"

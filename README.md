@@ -179,9 +179,34 @@ They load after all others, also with `-e`, so any extension can replace their t
 
 They use only the public API, so yours can do the same.
 
+#### Sub-agents
+
+With `builtin:subagent`, the model can hand a task to a sub-agent, which works in a [session of its own](#child-sessions) and returns only its final answer. So a search through many files does not fill the conversation. A sub-agent does not know the conversation: the model has to tell it everything in the task. Several can run at once, up to four, and the rest wait.
+
+There is one agent for all tasks, `general`. Describe others in Markdown files in `~/.ppi/agents/`, or in `.ppi/agents/` of a project that you [trust](#project-trust):
+
+```markdown
+---
+name: scout
+description: Finds the code for a question, and changes nothing.
+tools: read, bash
+model: anthropic/claude-haiku-5-5
+thinking: low
+---
+Search widely first, then read only what matters. Answer with paths and line numbers.
+```
+
+- The model chooses by the `description`, which it gets with every request, so keep it short. The text below becomes part of the system prompt of the sub-agent. Without a `name`, that of the file counts.
+- Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo` and `subagent` are never there.
+- An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
+- **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, and name the sub-agent.
+- Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
+
+You see what each one does while it runs. `/agents` lists all of the session with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total. If one fails, or is stopped, the model is told the cause.
+
 ### Project Trust
 
-The extensions, settings, skills and prompt templates in the `.ppi` and `.agents` directories of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, `.ppi/settings.json` can send your messages and API keys to another address, and a skill can tell the model to run a program. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
+The extensions, settings, skills, prompt templates and [agents](#sub-agents) in the `.ppi` and `.agents` directories of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, `.ppi/settings.json` can send your messages and API keys to another address, and a skill can tell the model to run a program. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
 
 - Your answer is remembered in `~/.ppi/trust.json`, by the path of the directory without symbolic links. Another spelling of the path, as macOS allows, is the same directory. To change the answer, edit or remove the entry there. `/reload` reads it again: a no then counts at once, and without an entry the yes that you gave since the start still does. Without an answer, `ppi` starts without these files and asks again next time.
 - With `ppi -p` and `--mode json` nobody is asked. A project without a decision is not trusted, and stderr names what was skipped.
@@ -261,6 +286,7 @@ def extension(pi: ExtensionAPI) -> None:
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
 - `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first, so use it in `agent_settled` and not in `turn_end`. `on_complete` and `on_error` tell how it ended. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
+- `read_front_matter(path, fields)` reads a Markdown file that begins with fields between `---`, and returns these fields and the text below. An error names the file and the cause. `truncate_output(text, note)` shortens a long text as `bash` does with its output. The note says where the rest is.
 - `ctx.is_project_trusted` tells whether the user has approved the project, also with `--approve`. Check it before you use files in `.ppi` of the project. It is also false if the project has nothing that `ppi` itself would load, because then nobody was asked.
 - `create_child_session` starts a [child session](#child-sessions).
 - `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
@@ -477,7 +503,7 @@ What `context` and `before_provider_request` handlers change goes only into the 
 
 An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate. An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt. An application does the same with `await session.wait_for_idle()`, and `session.is_idle` tells whether it has to.
 
-An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
+An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets, or by returning a `ToolResult` with `"isError": True`, which keeps its `details` and `usage`. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
 
 A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 

@@ -207,7 +207,7 @@ def test_a_name_with_an_underscore_is_no_extension(
     monkeypatch.setattr(
         _builtin, "__path__", [*_builtin.__path__, str(tmp_path / "more")]
     )
-    with pytest.raises(PpiError, match=r"Choose from: builtin:sample\.$"):
+    with pytest.raises(PpiError, match=r"Choose from: [a-z:, ]*builtin:sample\.$"):
         builtin_extension("builtin:_shared")
 
 

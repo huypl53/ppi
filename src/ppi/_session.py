@@ -2313,6 +2313,7 @@ class AgentSession:
                         arguments,
                         ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
                     )
+                    is_error = result.pop("isError", False)
             except ToolError as error:
                 result, is_error = to_result(str(error)), True
             except asyncio.CancelledError as error:

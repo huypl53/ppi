@@ -20,6 +20,10 @@ _Avoid_: Core feature, module
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
 
+**Agent File**:
+A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**.
+_Avoid_: Profile, persona, role
+
 **Child Session**:
 A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, except the **Built-in Extensions**, and a conversation of its own. A **Sub-agent** works in one.
 _Avoid_: Fork, subsession, nested session
@@ -69,7 +73,7 @@ Copying a session file of **Pi** into the agent's own directory, to continue the
 _Avoid_: Open, convert
 
 **Project Trust**:
-The user's approval for the agent to load **Extensions**, settings, **Skills** and **Prompt Templates** supplied by a project directory. **Instructions** need none, except as a link to a file outside of their repository.
+The user's approval for the agent to load **Extensions**, settings, **Skills**, **Prompt Templates** and **Agent Files** supplied by a project directory. **Instructions** need none, except as a link to a file outside of their repository.
 _Avoid_: Permission, sandbox
 
 **Instructions**:
@@ -85,7 +89,7 @@ A Markdown file that becomes a **Command**, which sends its text with the user's
 _Avoid_: Prompt, macro, snippet
 
 **Resource**:
-A file that `ppi` finds in one of its directories: the settings, an **Extension**, a **Skill**, a **Prompt Template** or **Instructions**.
+A file that `ppi` finds in one of its directories: the settings, an **Extension**, a **Skill**, a **Prompt Template**, an **Agent File** or **Instructions**.
 _Avoid_: Asset, config file
 
 **Reload**:

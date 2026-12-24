@@ -1094,9 +1094,14 @@ class Conversation:
             *(f"Steering: {text}" for text in self._session.get_steering_messages()),
             *(f"Follow-up: {text}" for text in self._session.get_follow_up_messages()),
         ]
-        for call, what in self._tools.items():
-            progress = self._progress.get(call)
-            notes.append(f"… {what}" + (f": {progress}" if progress else ""))
+        # Those that tell what they do come last, where there is room for them.
+        for call, what in sorted(
+            self._tools.items(), key=lambda item: item[0] in self._progress
+        ):
+            if progress := self._progress.get(call):
+                # A long call must not hide it.
+                what = f"{_shorten(_flat(what), size.columns // 2)}: {progress}"
+            notes.append(f"… {what}")
         if self._is_compacting:
             notes.append("… Summarizing the older part of the conversation")
         for note in notes[-max(1, size.rows // 3) :]:

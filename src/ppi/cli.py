@@ -393,6 +393,11 @@ def _about(kind: ResourceKind) -> tuple[str, str]:
                 "prompt templates",
                 "Prompt templates are sent when you use their command.",
             )
+        case "agent":
+            return (
+                "agents",
+                "Agents are instructions for sub-agents, and can choose their model.",
+            )
         case "instructions":
             return (
                 "instructions",

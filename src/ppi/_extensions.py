@@ -303,7 +303,7 @@ class ExtensionAPI:
         one dictionary, and the context.
 
         It returns a string, a `ToolResult`, or None. To report a failure it raises an
-        exception, whose text the model gets as an error. A function that is not async runs in a thread.
+        exception, whose text the model gets as an error, or a `ToolResult` with `isError`. A function that is not async runs in a thread.
 
         `prompt_snippet` is the tool's line in the list of tools in the system prompt, and
         `prompt_guidelines` are added to the rules there. With `sequential`, no other call

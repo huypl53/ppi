@@ -12,7 +12,7 @@ The same code can still do less. So there is no child session if an extension di
 
 Its tools can only be a part of the tools that are active in the parent. A child cannot have children, and ends with its parent, because its dialogs and its gates rely on it.
 
-Built-in extensions are left out. Sub-agents get neither the todo list nor sub-agents of their own, and hiding only the tools would leave the event handlers.
+Built-in extensions are left out. So none of them needs to know whether it runs in a child session. Sub-agents get neither the todo list nor sub-agents of their own, and hiding only the tools would leave the event handlers.
 
 ## Considered Options
 
