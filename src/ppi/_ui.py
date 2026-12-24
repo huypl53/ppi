@@ -61,17 +61,21 @@ class ExtensionUI(UserInterface):
         user: UserInterface | None,
         signal: CancelSignal,
         turn: asyncio.Lock,
-        record: Callable[..., None],
+        record: Callable[..., bool],
+        can_redact_results: Callable[[], bool],
     ) -> None:
         """`turn` is held while a dialog is open. All contexts of a session share it.
 
-        `record` gets the kind and the fields of an entry for the audit.
+        `record` gets the kind and the fields of an entry for the audit, and returns
+        whether it was recorded. `can_redact_results` tells whether an extension may take
+        something out of what a tool returns.
         """
         self._user = user or UserInterface()
         self._has_user = user is not None
         self._signal = signal
         self._turn = turn
         self._record = record
+        self._can_redact_results = can_redact_results
         self._unasked: list[object] = []
         """The questions that nobody could see, to record each one once."""
         self._loop = asyncio.get_running_loop()
@@ -149,9 +153,14 @@ class ExtensionUI(UserInterface):
                 "tool runs that is not async. Make the tool async."
             )
 
-        def note(outcome: str, **more: object) -> None:
-            texts = asked if _audit.may_quote() else {"isTextOmitted": True}
-            self._record("dialog", dialog=dialog, **texts, outcome=outcome, **more)
+        def may_quote() -> bool:
+            return _audit.may_quote(can_redact_results=self._can_redact_results())
+
+        def note(outcome: str, **more: object) -> bool:
+            texts = asked if may_quote() else {"isTextOmitted": True}
+            return self._record(
+                "dialog", dialog=dialog, **texts, outcome=outcome, **more
+            )
 
         if not self._has_user or self._signal._ended.is_set():
             if (unseen := (_audit.actor(), dialog, asked)) not in self._unasked:
@@ -183,13 +192,14 @@ class ExtensionUI(UserInterface):
             ended.cancel()
         if answer is None:
             note("ended" if self._signal._ended.is_set() else "dismissed")
-        elif _audit.may_quote() or isinstance(answer, bool):
-            note("answered", answer=answer)
+            return None
+        given: dict[str, object] = {}
+        if isinstance(answer, bool) or may_quote():
+            given = {"answer": answer}
         elif dialog == "select":
-            note("answered", choice=asked["options"].index(str(answer)) + 1)
-        else:
-            note("answered")
-        return answer
+            given = {"choice": asked["options"].index(str(answer)) + 1}
+        # Nothing may happen because of an approval that is not in the session.
+        return answer if note("answered", **given) else None
 
 
 def _text(value: str, what: str) -> str:

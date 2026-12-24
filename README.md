@@ -316,34 +316,36 @@ The entries are in the order in which things happened. A change counts once the 
 # Everything, in order: when, what, which extension and which tool call
 jq -c 'select(.type == "custom" and .customType == "ppi.audit") | [.timestamp, .data.kind, .data.extension, .data.toolCallId]' session.jsonl
 # The input that really ran, where an extension had changed it
-jq -c 'select(.customType == "ppi.audit" and .data.kind == "changed_input_ran") | .data | [.toolCallId, .extensions, .input]' session.jsonl
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "changed_input_ran") | .data | [.toolCallId, .changedBy, .input]' session.jsonl
 # The calls that an extension blocked
 jq -c 'select(.customType == "ppi.audit" and .data.kind == "tool_blocked") | .data | [.extension, .toolCallId, .toolName]' session.jsonl
 # What extensions asked you, and what you answered
 jq -c 'select(.customType == "ppi.audit" and .data.kind == "dialog") | .data | [.extension, .title, .message, .outcome, .answer]' session.jsonl
 # The handlers that failed
-jq -c 'select(.customType == "ppi.audit" and .data.kind == "handler_failed") | .data | [.extension, .event // .channel // .command, .error]' session.jsonl
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "handler_failed") | .data | [.extension, .channel // .event // .command, .error]' session.jsonl
 # The code of the extensions, each time the session was opened
 jq -c 'select(.customType == "ppi.audit" and .data.kind == "session_opened") | .data.extensions[] | [.name, .version, .sha256]' session.jsonl
 ```
 
-The `data` of each entry has a `kind`. What an extension did also has the `extension`, and what it was doing: the `event` it handled, its `command`, or the `channel` of the event bus. If it was about a tool call, it has the `toolCallId` and the `toolName`.
+The `data` of each entry has a `kind`. What an extension did also has the `extension`, and what it was doing: the `event` it handled, its `command`, or the `channel` of the event bus. A handler on the event bus also has what the sender was doing. If it was about a tool call, the entry has the `toolCallId` and the `toolName`. With some providers these IDs can repeat after a compaction, so go by the order as well. If the `extension` is missing where you expect one, `ppi` could not tell who it was: that is so for a thread that an extension started.
+
+The file starts with your first prompt, as in pi. If you open a new session, answer a command of an extension and leave, there is no file, and so no record of the answer. In a session that you continue, what extensions do when it opens or closes is only saved once something else is, so that looking at an old session does not change it. An answer that you give to a command is saved at once.
 
 | `kind` | What happened | Other fields |
 | --- | --- | --- |
 | `session_opened` | The session was created or continued. It is saved together with what happens next, so just looking at a session does not add one. | `reason`, `ppi` with the version, `extensions` with the `name`, `source`, `version` and `sha256` of each |
 | `tool_input_changed` | An extension changed the input of a call. | |
-| `changed_input_ran` | The call then ran, with this input. It is saved before the tool starts. If this is missing, the call did not run. | `extensions`, `input` |
+| `changed_input_ran` | The call was about to run, with this input. It is saved before the tool starts. Its result tells whether it ran: an interrupt or an error, such as a full disk, can still come first. If a changed call has no such entry, it did not run. | `changedBy` with the extensions, `input` |
 | `tool_blocked` | An extension blocked a call, or its handler failed, which also blocks it. The result of the call has the reason. | |
 | `tool_result_patched` | An extension changed the result of a call. | |
-| `message_replaced` | An extension replaced a message before it was saved: the next one in the file with this role and, if it is a result, this `toolCallId`. | `role` |
+| `message_replaced` | An extension replaced a message before it was saved: the next one in the file with this role and, if it is a result, this `toolCallId`. One with the role `custom` is an entry of the type `custom_message`, which has no role. | `role` |
 | `input_rewritten`, `input_handled` | An extension changed what you wrote, or took care of it, so the agent did not see it. | |
 | `context_changed`, `request_changed`, `system_prompt_changed` | An extension changed what the model gets, but not the session. The first two come once for each request. | |
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
-| `handler_failed` | A handler or command of an extension failed. | `error` with the type of the exception |
+| `handler_failed` | A handler or command of an extension failed. For `tool_result`, a `CancelledError` also says that it did not finish after an interrupt, so the result was saved without its change. | `error` with the type of the exception |
 | `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |
-| `run_aborted` | The run was stopped, by the `extension` if there is one, by the failure of `ppi` or an application if there is an `error`, and otherwise by you or the application. | `error` |
-| `request_retried` | A request was sent again. | `request` with `answer` or `summary`, `reason` with `failed` or `overflow`, `attempt` |
+| `run_aborted` | The run was stopped, by the `extension` if there is one, by the failure of `ppi` or an application if there is an `error`, and otherwise by you, the application or a thread of an extension. | `error` |
+| `request_retried` | A request was sent again. It comes right before that. | `request` with `answer` or `summary`, `cause` with `failed` or `overflow`, `attempt` |
 
 The `outcome` of a dialog tells an answer from none:
 
@@ -354,15 +356,18 @@ The `outcome` of a dialog tells an answer from none:
 - `no_user`: nobody was there to ask, as with `ppi -p`.
 - `failed`: the application could not show it, or gave an answer that is none.
 
-**The entries never hold what an extension took out.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`.
+**The entries do not hold what an extension took out, with two exceptions.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. A tool can return what you answered, so the texts of its dialogs are left out too if any loaded extension handles `tool_result` or `message_end`. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`. The exceptions are:
 
-**A session can still contain secrets.** All other dialogs are recorded with their title, message, options and answer, also what you type, so do not ask for a password with `input`. A tool input that an extension changed is recorded with the secrets that it put in.
+- A handler lets a task ask that was started elsewhere, for example while the extension loaded. `ppi` cannot tell then what the question is about, and records its text.
+- A `tool_call` handler quotes the input of a call in its question, and an extension that comes later removes something from that input. What you approved is recorded as you saw it.
 
-The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it, and also for a function that an application passes: that of the file that defines it, without other modules that it imports. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. It is `null` if there is no file to read. The files are read right after loading. An extension that could not be loaded is reported, but is not in the list.
+**A session can still contain secrets.** Dialogs of commands and all others are recorded with their title, message, options and answer, also what you type, so an extension must not ask for a password with `input`. A tool input that an extension changed is recorded with the secrets that it put in.
+
+The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it. For a function or another object that an application passes, it is that of the file that defines the function or the type of the object. Other modules that they import do not count. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. It is `null` if there is no file to read. The files are read right after loading. An extension that could not be loaded is reported, but is not in the list.
 
 **The record explains what happened, but it does not prove it.** Extensions run with the same rights as `ppi`, and can change the file or keep silent about what they do. The same is true for anybody who can write to your files.
 
-If an entry cannot be saved, for example because the disk is full, the run ends with that error like for a message, and no more tools start.
+If an entry cannot be saved, for example because the disk is full, the run ends with that error like for a message, and no more tools start. If it was your answer to a dialog, the extension gets none.
 
 ## Packages
 

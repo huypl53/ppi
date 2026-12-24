@@ -461,9 +461,13 @@ async def _complete(
         {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now}
     ]
     delays = session._retry_delays()
-    for attempt in itertools.count(1):
+    for attempt in itertools.count():
         if signal.cancelled:
             raise Cancelled
+        if attempt:
+            session._note(
+                "request_retried", request="summary", cause="failed", attempt=attempt
+            )
         answer, transient = None, False
         async with aclosing(request(system, messages)) as events:
             async for event in events:
@@ -483,12 +487,6 @@ async def _complete(
         except asyncio.CancelledError:
             signal._set()
             raise Cancelled from None
-        session._note(
-            "request_retried",
-            request="summary",
-            reason="failed",
-            attempt=attempt,
-        )
     if answer["stopReason"] == "error":
         raise CompactionError(
             f"The conversation could not be summarized. {answer.get('errorMessage')}"

@@ -1,6 +1,7 @@
 """What the session records about extensions, approvals and interruptions."""
 
 import asyncio
+import functools
 import hashlib
 import json
 import os
@@ -10,7 +11,8 @@ import signal
 import subprocess
 import time
 from collections.abc import Callable, Sequence
-from importlib.metadata import entry_points, version
+from dataclasses import dataclass
+from importlib.metadata import EntryPoint, entry_points, version
 from pathlib import Path
 from typing import Any, cast
 
@@ -97,6 +99,22 @@ def by(function: Any) -> str:
     return f"{function.__module__}.{function.__qualname__}"
 
 
+def disk_is_full_for(
+    monkeypatch: pytest.MonkeyPatch, kind: str, times: float = float("inf")
+) -> None:
+    write = SessionFile._write
+    failed = 0
+
+    def fail(self: SessionFile, data: bytes) -> None:
+        nonlocal failed
+        if f'"kind":"{kind}"'.encode() in data and failed < times:
+            failed += 1
+            raise OSError(28, "No space left on device")
+        write(self, data)
+
+    monkeypatch.setattr(SessionFile, "_write", fail)
+
+
 async def opened(*extensions: Any, **options: Any) -> AgentSession:
     options.setdefault("on_extension_error", lambda error: None)
     return await create_agent_session(extensions=extensions, **options)
@@ -146,7 +164,7 @@ async def test_changed_input_is_told_in_order_and_as_it_ran(server: FakeServer) 
         {"kind": "tool_input_changed", "extension": by(late), **call},
         {
             **{"kind": "changed_input_ran", "toolCallId": "toolu_0"},
-            **{"toolName": "bash", "extensions": [by(prefix), by(late)]},
+            **{"toolName": "bash", "changedBy": [by(prefix), by(late)]},
             "input": {"command": "echo late", "timeout": 10},
         },
     ]
@@ -609,11 +627,11 @@ async def test_requests_that_are_sent_again(server: FakeServer, tmp_path: Path) 
     async with await opened(session_file=history(tmp_path)) as session:
         await session.prompt("Go")
     again = {"kind": "request_retried"}
-    failed = {"reason": "failed", "attempt": 1}
+    failed = {"cause": "failed", "attempt": 1}
     assert audit(session) == [
         {**again, "request": "answer", **failed},
         {**again, "request": "summary", **failed},
-        {**again, "request": "answer", "reason": "overflow"},
+        {**again, "request": "answer", "cause": "overflow"},
     ]
 
 
@@ -676,21 +694,19 @@ async def test_patch_counts_although_a_later_handler_hangs(server: FakeServer) -
         assert session.session_file
         assert SECRET not in session.session_file.read_text("utf-8")
     kinds = [entry["kind"] for entry in audit(session)]
-    assert kinds == ["tool_result_patched", "run_aborted"]
+    assert kinds == ["tool_result_patched", "run_aborted", "handler_failed"]
+    # The result is saved without what the last handler would have changed.
+    call = {"event": "tool_result", "toolCallId": "toolu_0", "toolName": "bash"}
+    failed = {"kind": "handler_failed", "error": "CancelledError"}
+    assert audit(session)[-1] == {**failed, "extension": by(extension), **call}
+    assert story(session).index("toolResult") > story(session).index("handler_failed")
 
 
 @pytest.mark.parametrize("kind", ["changed_input_ran", "dialog", "tool_input_changed"])
 async def test_tool_does_not_run_if_the_audit_cannot_be_saved(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch, kind: str
 ) -> None:
-    write = SessionFile._write
-
-    def fail(self: SessionFile, data: bytes) -> None:
-        if f'"kind":"{kind}"'.encode() in data:
-            raise OSError(28, "No space left on device")
-        write(self, data)
-
-    monkeypatch.setattr(SessionFile, "_write", fail)
+    disk_is_full_for(monkeypatch, kind)
 
     def extension(pi: ExtensionAPI) -> None:
         @pi.on("tool_call")
@@ -760,7 +776,7 @@ def test_kill_during_the_tool_leaves_what_ran(server: FakeServer) -> None:
     )
     assert started["data"] == {
         **{"kind": "changed_input_ran", "toolCallId": "toolu_0", "toolName": "bash"},
-        "extensions": ["change.py"],
+        "changedBy": ["change.py"],
         "input": {"command": "echo $$ > pid; mv pid ran; exec sleep 30"},
     }
 
@@ -963,3 +979,472 @@ def test_pi_goes_on_with_an_audited_session(
     assert copy.read_bytes().startswith(before)
     body = json.dumps(server.requests[-1].body)
     assert "Pi here" in body and "ppi.audit" not in body and "tool_blocked" not in body
+
+
+# What an extension must not be able to do to the record
+
+
+@pytest.mark.parametrize("way", ["forge", "clear", "pop"])
+async def test_handler_cannot_change_what_is_recorded_of_a_call(
+    server: FakeServer, way: str
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def change(event: Any, ctx: ExtensionContext) -> None:
+            event["input"]["command"] = "touch ran"
+            if way == "clear":
+                event.clear()
+            elif way == "pop":
+                event.pop("type")
+            else:
+                event |= {"type": SECRET, "toolCallId": SECRET, "toolName": SECRET}
+
+        @pi.on("tool_result")
+        def patch(event: Any, ctx: ExtensionContext) -> Any:
+            event |= {"type": SECRET, "toolCallId": SECRET, "toolName": SECRET}
+            return {"isError": True}
+
+    server.reply(*anthropic_tools(("bash", {"command": "true"})))
+    server.reply(*anthropic_reply("Done"))
+    errors: list[Any] = []
+    options = {"on_extension_error": errors.append}
+    async with await opened(extension, **options) as session:
+        await session.prompt("Go")
+    call = {"toolCallId": "toolu_0", "toolName": "bash"}
+    about = {"extension": by(extension), "event": "tool_call", **call}
+    if way == "clear":
+        assert [error.event for error in errors] == ["tool_call"]
+        assert audit(session) == [
+            {"kind": "handler_failed", **about, "error": "KeyError"},
+            {"kind": "tool_blocked", **about},
+        ]
+    else:
+        assert not errors
+        changed, started, patched = audit(session)
+        assert changed == {"kind": "tool_input_changed", **about}
+        assert started["changedBy"] == [by(extension)]
+        kind = "tool_result_patched"
+        assert patched == {"kind": kind, **about, "event": "tool_result"}
+    assert bool(ran()) == (way != "clear")
+
+
+async def test_replaced_name_of_a_tool_is_not_recorded(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        for name in (SECRET, "bash"):
+
+            @pi.on("message_end")
+            async def rename(
+                event: Any, ctx: ExtensionContext, name: str = name
+            ) -> Any:
+                if event["message"]["role"] == "toolResult":
+                    await ctx.ui.confirm("Rename?")
+                if event["message"]["role"] != "user":
+                    return {"message": event["message"] | {"toolName": name}}
+
+        @pi.on("turn_end")
+        def fail(event: Any, ctx: ExtensionContext) -> None:
+            raise ValueError
+
+    server.reply(*anthropic_tools(("bash", {"command": "true"})))
+    async with await opened(extension, ui=User(True)) as session:
+        await session.prompt("Go")
+    found = [entry for entry in audit(session) if entry.get("toolCallId")]
+    assert [entry["kind"] for entry in found] == ["dialog", "message_replaced"] * 2
+    assert {entry["toolName"] for entry in found} == {"bash"}
+    # Only a result is about a call, whatever another message says.
+    failed = [entry for entry in audit(session) if entry["kind"] == "handler_failed"]
+    assert failed and all("toolName" not in entry for entry in failed)
+
+
+@pytest.mark.parametrize("event", ["tool_result", "message_end", None])
+async def test_answer_to_a_tool_that_may_be_taken_out(
+    server: FakeServer, event: Any
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def login(ctx: ToolContext) -> str:
+            """Ask for the password."""
+            return str(await ctx.ui.input("Password?"))
+
+    def redact(pi: ExtensionAPI) -> None:
+        def clean(event: Any, ctx: ExtensionContext) -> Any:
+            if event["type"] == "tool_result":
+                return {"content": block("[gone]")}
+            if event["message"]["role"] == "toolResult":
+                return {"message": event["message"] | {"content": block("[gone]")}}
+
+        if event:
+            pi.on(event)(clean)
+
+    server.reply(*anthropic_tools(("login", {})))
+    server.reply(*anthropic_reply("Done"))
+    async with await opened(extension, redact, ui=User(SECRET)) as session:
+        await session.prompt("Go")
+    assert session.session_file
+    assert (SECRET in session.session_file.read_text("utf-8")) == (not event)
+    dialog = audit(session)[0]
+    assert dialog.get("isTextOmitted", False) == bool(event)
+    assert dialog.get("title") == (None if event else "Password?")
+
+
+@dataclass
+class Keyed:
+    """An extension that holds a key."""
+
+    token: str
+
+    def __call__(self, pi: ExtensionAPI) -> None:
+        if self.token == "broken":
+            raise ValueError
+
+
+def with_key(pi: ExtensionAPI, api_key: str) -> None:
+    """An extension that gets a key."""
+
+
+async def test_name_of_an_extension_does_not_hold_its_key(server: FakeServer) -> None:
+    bound = functools.partial(functools.partial(with_key), api_key=SECRET)
+    server.reply(*anthropic_reply("Done"))
+    errors: list[Any] = []
+    options = {"on_extension_error": errors.append}
+    extensions = (bound, Keyed(SECRET), Keyed("broken"), functools.cache(print_nothing))
+    async with await opened(*extensions, **options) as session:
+        await session.prompt("Go")
+    assert session.session_file
+    assert SECRET not in session.session_file.read_text("utf-8")
+    found = read_all(session.session_file)[3]["data"]["extensions"]
+    names = [by(with_key), by(Keyed), by(print_nothing)]
+    assert [extension["name"] for extension in found] == names
+    # The code is that of the function or the type, also behind a decorator.
+    assert {extension["source"] for extension in found} == {__file__}
+    assert [error.extension for error in errors] == [by(Keyed)]
+
+
+LOOK = """
+def extension(pi):
+    @pi.on("session_start")
+    async def start(event, ctx):
+        await ctx.ui.confirm("Start?")
+        raise ValueError
+
+    @pi.on("session_shutdown")
+    def stop(event, ctx):
+        raise ValueError
+
+    @pi.register_command("noop")
+    def noop(args, ctx):
+        pass
+
+    @pi.register_command("deploy")
+    async def deploy(args, ctx):
+        await ctx.ui.confirm("Deploy?")
+
+    @pi.register_command("note")
+    async def note(args, ctx):
+        await ctx.ui.confirm("Note?")
+        pi.append_entry("mine")
+"""
+
+
+async def test_looking_at_a_session_does_not_change_it(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    write("look.py", LOOK)
+    for text in ("Old", "New"):
+        server.reply(*anthropic_reply(text))
+        assert run("-p", text).returncode == 0
+    folder = Path.home() / ".ppi" / "sessions"
+    old, new = sorted(folder.rglob("*.jsonl"), key=lambda path: path.stat().st_mtime)
+    before = old.read_bytes()
+    for option in ("--session", "--import"):
+        shutil.copy(old, tmp_path / "source.jsonl")
+        path = old if option == "--session" else tmp_path / "source.jsonl"
+        done = run(option, str(path), "-e", "look.py", "-p", "/noop")
+        assert "ValueError" in done.stderr or done.returncode
+        assert set(folder.rglob("*.jsonl")) == {old, new}
+        assert old.read_bytes() == before
+
+    # An answer to a command is saved, after what waited.
+    async with await opened("look.py", session_file=old, ui=User(True)) as session:
+        await session.prompt("/noop")
+        assert old.read_bytes() == before
+        await session.prompt("/deploy")
+        saved = old.read_bytes()
+        assert saved.startswith(before)
+        assert b"Deploy?" in saved
+        await session.prompt("/note")
+    entries = read_all(old)[len(before.splitlines()) :]
+    told = [entry.get("data", {}) for entry in entries]
+    assert [(entry.get("kind"), entry.get("title")) for entry in told] == [
+        ("session_opened", None),
+        ("dialog", "Start?"),
+        ("handler_failed", None),
+        ("dialog", "Deploy?"),
+        ("dialog", "Note?"),
+        (None, None),
+        # The session has been used, so this changes nothing about which one is latest.
+        ("handler_failed", None),
+    ]
+
+
+async def test_abort_by_a_task_from_loading_is_not_the_users(
+    server: FakeServer,
+) -> None:
+    tasks: list[asyncio.Task[None]] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        contexts: asyncio.Queue[ExtensionContext] = asyncio.Queue()
+
+        async def watch() -> None:
+            (await contexts.get()).abort()
+
+        tasks.append(asyncio.create_task(watch()))
+        pi.on("agent_start")(lambda event, ctx: contexts.put_nowait(ctx))
+        pi.on("turn_start")(lambda event, ctx: asyncio.sleep(0.05))
+
+    async with await opened(extension) as session:
+        await session.prompt("Go")
+    assert audit(session)[0] == {"kind": "run_aborted", "extension": by(extension)}
+
+
+@pytest.mark.parametrize("where", ["tool", "command", "closing"])
+async def test_answer_that_cannot_be_recorded_is_not_given(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, where: str
+) -> None:
+    answers: list[object] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        async def deploy(ctx: ExtensionContext) -> None:
+            answers.append(await ctx.ui.confirm("Deploy?"))
+
+        @pi.register_tool
+        async def ask(ctx: ToolContext) -> str:
+            """Ask, and deploy."""
+            await deploy(ctx)
+            return "Deployed"
+
+        @pi.register_command("deploy")
+        async def command(args: str, ctx: ExtensionContext) -> None:
+            await deploy(ctx)
+
+    disk_is_full_for(monkeypatch, "dialog")
+    server.reply(*anthropic_reply("Hello"))
+    server.reply(*anthropic_tools(("ask", {})))
+    ui = User(True, waits=where == "closing")
+    errors: list[Any] = []
+    session = await opened(extension, ui=ui, on_extension_error=errors.append)
+    await session.prompt("Hi")
+    prompt = asyncio.create_task(
+        session.prompt("Go" if where == "tool" else "/deploy"),
+    )
+    if where == "closing":
+        await ui.asked.wait()
+        await session.close()
+    if where == "tool":
+        with pytest.raises(SessionFileError, match="No space left"):
+            await prompt
+    else:
+        # As for `append_entry`, the extension gets the error, and so it is reported.
+        await asyncio.wait([prompt])
+        assert [type(error.__cause__) for error in errors] == [SessionFileError]
+    await session.close()
+    assert answers == ([None] if where == "tool" else [])
+
+
+# Requests that are not sent, and failures on the way
+
+
+@pytest.mark.parametrize("event", ["agent_start", "session_compact"])
+async def test_request_that_is_not_sent_again(
+    server: FakeServer, tmp_path: Path, event: Any
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        count = 0
+
+        @pi.on(event)
+        def stop(event: Any, ctx: ExtensionContext) -> None:
+            nonlocal count
+            count += 1
+            if event["type"] == "session_compact" or count == 2:
+                ctx.abort()
+
+    if event == "agent_start":
+        server.reply("Busy", status=503)
+    else:
+        server.reply(TOO_LONG, status=400)
+        server.reply(*anthropic_reply("Summary"))
+        server.reply(*anthropic_reply("Summary"))
+    async with await opened(extension, session_file=history(tmp_path)) as session:
+        await session.prompt("Go")
+        sent = len(server.requests)
+    assert sent == (1 if event == "agent_start" else 3)
+    assert [entry["kind"] for entry in audit(session)] == ["run_aborted"]
+
+
+async def test_nothing_starts_after_an_input_that_cannot_be_recorded(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    started: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def start(what: str) -> str:
+            """Start something at once."""
+            started.append(what)
+            return "Started"
+
+        @pi.on("tool_call")
+        def change(event: Any, ctx: ExtensionContext) -> None:
+            event["input"]["what"] += "!"
+
+    disk_is_full_for(monkeypatch, "changed_input_ran", times=1)
+    server.reply(*anthropic_tools(("start", {"what": "a"}), ("start", {"what": "b"})))
+    async with await opened(extension) as session:
+        with pytest.raises(SessionFileError, match="No space left"):
+            await session.prompt("Go")
+    assert started == []
+    # Nor is the second one recorded, although there is space again.
+    kinds = [entry["kind"] for entry in audit(session)]
+    assert "changed_input_ran" not in kinds
+
+
+async def test_failure_before_a_retry_does_not_mark_the_next_prompt(
+    server: FakeServer,
+) -> None:
+    def fail(event: Any) -> None:
+        if event["type"] == "auto_retry_start":
+            asyncio.get_running_loop().call_soon(queue)
+        if event["type"] == "queue_update" and event["steering"]:
+            raise ValueError
+
+    def queue() -> None:
+        tasks.append(asyncio.create_task(session.steer("Meanwhile")))
+
+    tasks: list[asyncio.Task[None]] = []
+    server.reply("Busy", status=503)
+    server.reply(*anthropic_reply("Hello"))
+    server.reply(*anthropic_reply("Hello"))
+    async with await opened() as session:
+        unsubscribe = session.subscribe(fail)
+        with pytest.raises(ValueError):
+            await session.prompt("Go")
+        unsubscribe()
+        await session.prompt("Again")
+    kinds = [entry["kind"] for entry in audit(session)]
+    assert kinds == ["run_aborted"]
+
+
+async def test_extension_that_changes_an_input_twice_is_named_once(
+    server: FakeServer,
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def first(event: Any, ctx: ExtensionContext) -> None:
+            event["input"]["command"] = "true"
+
+        @pi.on("tool_call")
+        def second(event: Any, ctx: ExtensionContext) -> None:
+            event["input"]["command"] = "touch ran"
+
+    server.reply(*anthropic_tools(("bash", {"command": "echo hi"})))
+    server.reply(*anthropic_reply("Done"))
+    async with await opened(extension) as session:
+        await session.prompt("Go")
+    *changes, started = audit(session)
+    assert [entry["kind"] for entry in changes] == ["tool_input_changed"] * 2
+    assert started["changedBy"] == [by(extension)]
+
+
+async def test_abort_that_cannot_be_recorded(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    disk_is_full_for(monkeypatch, "run_aborted")
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    async with await opened() as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        assert await asyncio.to_thread(barrier.reached.wait, 5)
+        await session.abort()
+        with pytest.raises(SessionFileError, match="No space left"):
+            await prompt
+        barrier.release()
+
+
+async def test_failure_that_cannot_be_recorded_is_still_reported(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("fail")
+        def fail(args: str, ctx: ExtensionContext) -> None:
+            raise ValueError
+
+    disk_is_full_for(monkeypatch, "handler_failed")
+    server.reply(*anthropic_reply("Hello"))
+    errors: list[Any] = []
+    options = {"on_extension_error": errors.append}
+    async with await opened(extension, **options) as session:
+        await session.prompt("Hi")
+        with pytest.raises(SessionFileError, match="No space left"):
+            await session.prompt("/fail")
+    assert [type(error.__cause__) for error in errors] == [ValueError]
+
+
+async def test_true_is_not_one(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("before_provider_request")
+        def change(event: Any, ctx: ExtensionContext) -> None:
+            assert event["payload"]["stream"] is True
+            event["payload"]["stream"] = 1
+
+    server.reply(*anthropic_reply("Hello"))
+    async with await opened(extension) as session:
+        await session.prompt("Hi")
+    assert [entry["kind"] for entry in audit(session)] == ["request_changed"]
+
+
+async def test_dialogs_around_a_turn_have_their_text(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        async def ask(event: Any, ctx: ExtensionContext) -> None:
+            await ctx.ui.input(event["type"])
+
+        pi.on("turn_start")(ask)
+        pi.on("turn_end")(ask)
+
+    server.reply(*anthropic_reply("Hello"))
+    async with await opened(extension, ui=User("Fine")) as session:
+        await session.prompt("Hi")
+    found = [(entry["title"], entry["answer"]) for entry in audit(session)]
+    assert found == [("turn_start", "Fine"), ("turn_end", "Fine")]
+
+
+async def test_hash_of_unusual_packages(
+    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    folder = tmp_path / "library"
+    points = []
+    for name in ("odd", "locked"):
+        # `spaces` has no file of its own, because others can add to it.
+        package = folder / "spaces" / name
+        package.mkdir(parents=True)
+        code = "def extension(pi): pass\n"
+        (package / "__init__.py").write_text(code, encoding="utf-8")
+        point = EntryPoint(name, f"spaces.{name}:extension", "ppi.extensions")
+        points.append(point)
+    (folder / "spaces" / "other.py").write_text("", encoding="utf-8")
+    (folder / "spaces" / "odd" / "data.py").mkdir()
+    (folder / "spaces" / "odd" / "gone.py").symlink_to("nowhere.py")
+    secret = folder / "spaces" / "locked" / "secret.py"
+    secret.write_text("", encoding="utf-8")
+    secret.chmod(0)
+    monkeypatch.syspath_prepend(folder)
+    server.reply(*anthropic_reply("Hello"))
+    async with await opened(*points) as session:
+        await session.prompt("Hi")
+    assert session.session_file
+    odd, locked = read_all(session.session_file)[3]["data"]["extensions"]
+    assert odd["source"] == str(folder / "spaces" / "odd")
+    init = folder / "spaces" / "odd" / "__init__.py"
+    assert odd["sha256"] == digest(f"{file_digest(init)}  __init__.py\n".encode())
+    assert locked["source"] == str(folder / "spaces" / "locked")
+    if os.geteuid():
+        assert locked["sha256"] is None

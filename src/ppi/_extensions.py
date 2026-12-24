@@ -879,7 +879,7 @@ class ExtensionHost:
     def publish(self, channel: str, data: object) -> None:
         for api, handler in list(self.channels.get(channel, ())):
             # With what the one that calls it is doing.
-            who = {**_audit.actor(), "extension": api._name, "channel": channel}
+            who = {**_audit.actor(), "extension": api._name, "channel": str(channel)}
             with _audit.acting(who):
                 try:
                     with contained():
@@ -948,15 +948,17 @@ class ExtensionHost:
             package = f"{source.dist.name}:" if source.dist else ""
             name = f"{package}{source.name}"
         else:
-            module = getattr(source, "__module__", "")
-            name = f"{module}.{getattr(source, '__qualname__', repr(source))}"
+            code = _audit.code_of(source)
+            name = f"{getattr(code, '__module__', '')}.{code.__qualname__}"
         api, origin = ExtensionAPI(self, name), source
         try:
-            if isinstance(source, str | os.PathLike):
-                source = await _call(_from_file, name)
-            elif isinstance(source, EntryPoint):
-                source = await _call(source.load)
-            await _call(source, api)
+            # Tasks that it starts now inherit this.
+            with _audit.acting({"extension": name}):
+                if isinstance(source, str | os.PathLike):
+                    source = await _call(_from_file, name)
+                elif isinstance(source, EntryPoint):
+                    source = await _call(source.load)
+                await _call(source, api)
         except Exception as error:  # noqa: BLE001, one extension must not stop the agent
             api._has_failed = True
             for handlers in self.channels.values():
@@ -1046,14 +1048,19 @@ class ExtensionHost:
         handler: Handler[E, R],
         event: E,
         ctx: ExtensionContext,
+        about: Mapping[str, Any] | None = None,
     ) -> R | None:
-        with _audit.acting(_audit.handling(api._name, event)):
+        """`about` is the event for the audit, if an extension has changed this one."""
+        with _audit.acting(_audit.handling(api._name, about or event)):
             return await _call(handler, event, ctx)
 
     def _record(
         self, kind: str, api: ExtensionAPI, event: Mapping[str, Any], **more: object
     ) -> None:
-        """Record what the handler of an event has done."""
+        """Record what the handler of an event has done.
+
+        The event must be ppi's own, and not the copy that the handler got.
+        """
         assert self.session
         self.session._note(kind, _audit.handling(api._name, event), **more)
 
@@ -1160,9 +1167,11 @@ class ExtensionHost:
                 self._failed(api, event, error)
 
     async def message_end(self, event: MessageEnd, ctx: ExtensionContext) -> None:
+        # With the message as it was, because a later handler may replace that again.
+        given = event.copy()
         for api, handler in self._handlers("message_end"):
             try:
-                result = await self._handle(api, handler, json_copy(event), ctx)
+                result = await self._handle(api, handler, json_copy(event), ctx, given)
                 if replacement := _checked(_REPLACEMENT, result):
                     message = replacement["message"]
                     for key in ("role", "toolCallId"):
@@ -1172,10 +1181,10 @@ class ExtensionHost:
                     event["message"] = message
                     if is_changed:
                         self._record(
-                            "message_replaced", api, event, role=message["role"]
+                            "message_replaced", api, given, role=message["role"]
                         )
             except Exception as error:  # noqa: BLE001
-                self._failed(api, event, error)
+                self._failed(api, given, error)
 
     async def context(self, event: ContextEvent, ctx: ExtensionContext) -> None:
         for api, handler in self._handlers("context"):
@@ -1230,17 +1239,18 @@ class ExtensionHost:
                 "type": "tool_call",
                 "toolCallId": call_id,
                 "toolName": tool.declaration["name"],
-                "input": json_copy(arguments),
+                "input": arguments,
             }
             try:
+                given = json_copy(event)
                 decision = _checked(
-                    _DECISION, await self._handle(api, handler, event, ctx)
+                    _DECISION, await self._handle(api, handler, given, ctx)
                 )
                 blocked = bool(decision and decision["block"])
                 if not blocked:
                     # Checked after each handler, so that the next one, which may be a
                     # permission gate, sees exactly what would run.
-                    wanted = tool.check(event["input"])
+                    wanted = tool.check(given["input"])
                     if not _audit.is_same(arguments, wanted):
                         # Without the input, because this may not be the last change.
                         self._record("tool_input_changed", api, event)
@@ -1267,12 +1277,14 @@ class ExtensionHost:
         event: ToolResultEvent,
         ctx: ExtensionContext,
         is_wanted: Callable[[], bool],
+        ask: Callable[[_audit.Actor], None],
         take: Callable[[ToolResultEvent], None],
     ) -> None:
-        """`take` gets the event with what each handler replaced in it."""
+        """`ask` gets each handler first, and `take` the event with what it replaced."""
         for api, handler in self._handlers("tool_result"):
             if not is_wanted():
                 break
+            ask(_audit.handling(api._name, event))
             try:
                 patch = _checked(
                     _PATCH, await self._handle(api, handler, json_copy(event), ctx)

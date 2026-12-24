@@ -4,6 +4,7 @@
 recorded, and which code an extension consists of.
 """
 
+import functools
 import hashlib
 import inspect
 import json
@@ -14,6 +15,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import EntryPoint
 from pathlib import Path
+from typing import Any
 
 TYPE = "ppi.audit"
 """The `customType` of the entries."""
@@ -49,9 +51,13 @@ def acting(who: Actor) -> Generator[None]:
 
 
 def handling(extension: str, event: Mapping[str, object]) -> Actor:
-    """The handler of an event, with the tool call that the event is about."""
+    """The handler of an event, with the tool call that the event is about.
+
+    Never pass an event that an extension could change.
+    """
     message = event.get("message")
-    about = {**message, **event} if isinstance(message, Mapping) else event
+    is_result = isinstance(message, Mapping) and message.get("role") == "toolResult"
+    about = {**message, **event} if is_result else event
     return {
         "extension": extension,
         "event": str(event["type"]),
@@ -63,13 +69,16 @@ def handling(extension: str, event: Mapping[str, object]) -> Actor:
     }
 
 
-def may_quote() -> bool:
+def may_quote(*, can_redact_results: bool) -> bool:
     """Whether the text of a dialog can be recorded.
 
-    An extension that redacts something can ask about it, and quote it.
+    An extension that redacts something can ask about it, and quote it. A tool can return
+    the answer, and an extension take it out of the result.
     """
-    event = actor().get("event")
-    return event is None or event in _SAW_ONLY_WHAT_IS_SAVED
+    who = actor()
+    if "event" in who:
+        return who["event"] in _SAW_ONLY_WHAT_IS_SAVED
+    return not (can_redact_results and "toolCallId" in who)
 
 
 def is_same(one: object, other: object) -> bool:
@@ -79,6 +88,16 @@ def is_same(one: object, other: object) -> bool:
 
 def is_audit(entry: Mapping[str, object]) -> bool:
     return entry.get("type") == "custom" and entry.get("customType") == TYPE
+
+
+def code_of(source: Callable[..., object]) -> Any:
+    """The function, or the type of another object.
+
+    An object itself, and what is bound to a function, can hold an API key.
+    """
+    while isinstance(source, functools.partial):
+        source = source.func
+    return source if hasattr(source, "__qualname__") else type(source)
 
 
 def describe_extension(
@@ -104,9 +123,9 @@ def _file(source: str | os.PathLike[str] | Callable[..., object]) -> Path | None
     if isinstance(source, str | os.PathLike):
         return Path(source).expanduser().absolute()
     try:
-        found = inspect.getsourcefile(inspect.unwrap(source))
+        found = inspect.getsourcefile(inspect.unwrap(code_of(source)))
     except (TypeError, ValueError):
-        # It is not a function, or was written in C.
+        # It was written in C.
         return None
     return Path(found).absolute() if found else None
 
@@ -122,7 +141,12 @@ def _package(module: str) -> tuple[Path | None, list[Path]]:
         if file := getattr(found, "__file__", None):
             path = Path(file).absolute()
             if hasattr(found, "__path__"):
-                return path.parent, list(path.parent.rglob("*.py"))
+                return path.parent, [
+                    # A folder can have such a name, and a link lead nowhere.
+                    file
+                    for file in path.parent.rglob("*.py")
+                    if file.is_file()
+                ]
             return path, [path]
     return None, []
 

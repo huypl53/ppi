@@ -339,6 +339,8 @@ class AgentSession:
         """Whether a summary failed since the last prompt."""
         self._retries = 0
         """How often the last request was sent again."""
+        self._repeats: dict[str, object] | None = None
+        """Why the next request is one that is sent again."""
         self._is_active = False
         """Whether the agent works, and will still look at the queues."""
         self._ending: asyncio.Task[None] | None = None
@@ -913,7 +915,13 @@ class AgentSession:
 
         session = ReadonlySession(self._file)
         models = ModelRegistry(self._models, self._extensions, self._client, signal)
-        ui = ExtensionUI(self._ui, signal, self._dialog, self._note)
+        ui = ExtensionUI(
+            self._ui,
+            signal,
+            self._dialog,
+            self._note,
+            lambda: any(map(self._extensions.handles, ("tool_result", "message_end"))),
+        )
         has_ui = self._ui is not None
         return ExtensionContext(
             self._cwd,
@@ -1084,19 +1092,30 @@ class AgentSession:
 
     def _note(
         self, kind: str, actor: _audit.Actor | None = None, **more: object
-    ) -> None:
+    ) -> bool:
         """Record what happened. By default, the extension that acts now did it.
 
-        If that cannot be saved the run ends, as with a message, so no tool starts.
+        If that cannot be saved the run ends, as with a message, so no tool starts. This
+        then returns False, or raises if nothing runs.
         """
+        who = _audit.actor() if actor is None else actor
+        # What extensions do on their own must not change a session that nobody uses.
+        # Something of the opening still waits then.
+        is_unused = (
+            self._file.has_unsaved
+            and not self._is_running
+            and "extension" in who
+            and "command" not in who
+        )
         try:
-            who = _audit.actor() if actor is None else actor
-            self._save_note(kind, {**who, **more})
+            self._save_note(kind, {**who, **more}, save=not is_unused)
         except SessionFileError as error:
-            if self._ending:
+            if self._ending and not (self._is_running or self._commands):
                 self._supervisor.failures.append(error)
             else:
                 self._fail(error)
+            return False
+        return True
 
     def _save_note(
         self, kind: str, fields: Mapping[str, object], *, save: bool = True
@@ -1320,6 +1339,7 @@ class AgentSession:
         """Work until the agent settles. Returns whether it was aborted."""
         self._is_active = True
         self._retries = 0
+        self._repeats = None
         self._has_failed_to_compact = False
         outcome = "done"
         try:
@@ -1413,6 +1433,9 @@ class AgentSession:
             system = request_system_message(self._messages)
             if self._forced_prompt is not None:
                 system["sections"] = {"": self._forced_prompt}
+            if self._repeats and not signal.cancelled:
+                self._note("request_retried", None, **self._repeats)
+            self._repeats = None
             reply = stream(
                 self._client, key, model, level, system, others, self._prepare
             )
@@ -1471,7 +1494,7 @@ class AgentSession:
             # Once for each request, because a second time would not help either.
             self._has_recovered = True
             if await self._compact("overflow", entry_id):
-                self._note("request_retried", request="answer", reason="overflow")
+                self._repeats = {"request": "answer", "cause": "overflow"}
                 return "retry"
             if signal.cancelled and failed:
                 # As when the wait for a retry is interrupted, an aborted answer follows.
@@ -1526,13 +1549,11 @@ class AgentSession:
         except asyncio.CancelledError:
             # The end of the event loop cancels us too.
             self._signal._set()
-        if not self._signal.cancelled:
-            self._note(
-                "request_retried",
-                request="answer",
-                reason="failed",
-                attempt=self._retries,
-            )
+        self._repeats = {
+            "request": "answer",
+            "cause": "failed",
+            "attempt": self._retries,
+        }
         self._supervisor.check()
         return "retry"
 
@@ -1635,6 +1656,8 @@ class AgentSession:
         started: dict[int, float] = {}
         # What tools returned, in case the extensions do not finish with it.
         returned: dict[int, tuple[ToolResult, bool]] = {}
+        asked: dict[int, _audit.Actor] = {}
+        """The last handler that got the result."""
         ready: list[tuple[int, RegisteredTool, dict[str, object], list[str]]] = []
 
         # What subscribers must still get, by identity. A dictionary keeps the order.
@@ -1735,7 +1758,7 @@ class AgentSession:
                 self._note(
                     "changed_input_ran",
                     about,
-                    extensions=changed_by,
+                    changedBy=changed_by,
                     input=arguments,
                 )
             # Whatever an extension made of its own cancellation, nothing starts now. The
@@ -1807,7 +1830,11 @@ class AgentSession:
                 returned[index] = result, event["isError"]
 
             await self._extensions.after_call(
-                event, ctx, lambda: index not in results, take
+                event,
+                ctx,
+                lambda: index not in results,
+                lambda who: asked.update({index: who}),
+                take,
             )
             if index not in results:
                 await tell(conclude(index, *returned[index]))
@@ -1833,6 +1860,10 @@ class AgentSession:
                 publish(item[0], updates, published),
             ]
         await finish(*work)
+        for index, who in asked.items():
+            if index not in results:
+                # It was given up, and the result is saved without its change.
+                self._note("handler_failed", who, error="CancelledError")
         aborted = to_result("Operation aborted"), True
         # All of them have a result before an extension hears of the first one.
         rest = {
