@@ -274,7 +274,7 @@ Semantics that must hold:
 
 ### Configuration
 
-- The command, the import package and the project are all called `ppi`. Only the distribution is called `py-pi-agent`, because an unrelated project owns `ppi` on PyPI.
+- The command, the import package and the project are all called `ppi`. Only the distribution is called `ppi-agent`, because an unrelated project owns `ppi` on PyPI.
 - Global configuration lives in `~/.ppi/` and project configuration in `.ppi/`.
 - Skills load from the global directory, the project directory, packages, `~/.agents/skills`, and `.agents/skills` from the working directory up to the repository root. The project ones need Project Trust and the home one does not.
 - Everything supplied by a project that can run code or steer the agent through configuration, skills or prompt templates needs Project Trust. Instruction files are read as pi reads them.

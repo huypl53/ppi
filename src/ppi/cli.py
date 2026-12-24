@@ -7,7 +7,7 @@ def main() -> None:
         description="A small coding agent for the terminal."
     )
     parser.add_argument(
-        "--version", action="version", version=f"%(prog)s {version('py-pi-agent')}"
+        "--version", action="version", version=f"%(prog)s {version('ppi-agent')}"
     )
     parser.parse_args()
     parser.print_help()

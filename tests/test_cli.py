@@ -16,4 +16,4 @@ def test_version(tmp_path: Path) -> None:
         timeout=30,
     )
     assert result.returncode == 0, result.stderr
-    assert result.stdout == f"ppi {version('py-pi-agent')}\n"
+    assert result.stdout == f"ppi {version('ppi-agent')}\n"
