@@ -24,6 +24,7 @@ from test_abort import started
 from test_cli import PPI, run
 from test_extensions import fail, ran, write
 from test_queue import asked
+from test_sessions import read, read_all
 
 from ppi import (
     AgentEvent,
@@ -72,7 +73,7 @@ class Talk:
 
 
 def entries(path: Path) -> list[dict[str, Any]]:
-    return [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    return read(path)
 
 
 def said(entries: list[dict[str, Any]]) -> list[tuple[str, str]]:
@@ -1562,7 +1563,7 @@ async def test_an_extension_reads_its_session(server: FakeServer, how: str) -> N
     if not file:
         assert how == "memory" and ctx.session.id
         return
-    header, *saved = entries(file)
+    header, *saved = read_all(file)
     assert (ctx.session.id, branch) == (header["id"], saved)
     if how == "new":
         return
@@ -1577,7 +1578,7 @@ async def test_an_extension_reads_its_session(server: FakeServer, how: str) -> N
         assert (ctx.session.name, ctx.session.file) == ("Shopping", second.session_file)
         await second.prompt("More")
     assert seen[1][0] == [0, "settled", 2, "settled"]
-    header, *saved = entries(file)
+    header, *saved = read_all(file)
     assert (ctx.session.id, ctx.session.get_branch()) == (header["id"], saved)
 
 

@@ -25,6 +25,7 @@ from fake_server import (
 )
 from test_abort import started
 from test_cli import PPI, run
+from test_sessions import read
 
 from ppi import (
     AgentEvent,
@@ -70,7 +71,7 @@ def parsed(output: str | bytes) -> list[dict[str, Any]]:
 
 def saved() -> list[dict[str, Any]]:
     [path] = (Path.home() / ".ppi" / "sessions").rglob("*.jsonl")
-    return parsed(path.read_text(encoding="utf-8"))
+    return read(path)
 
 
 def levels(path: Path | None) -> list[str]:

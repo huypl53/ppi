@@ -14,6 +14,7 @@ import pytest
 from fake_server import FakeServer, anthropic_reply, anthropic_tools
 from pydantic import AfterValidator, BaseModel, Field, field_validator
 from test_cli import PPI, run
+from test_sessions import read
 
 from ppi import (
     AgentEvent,
@@ -84,8 +85,7 @@ class Run:
             assert session.last_assistant_text == "Done"
             self.results = results(session)
             assert session.session_file
-        lines = session.session_file.read_text("utf-8").splitlines()
-        self.entries = [json.loads(line) for line in lines]
+        self.entries = read(session.session_file)
         return self
 
     @property

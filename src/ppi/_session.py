@@ -16,13 +16,13 @@ from collections.abc import (
 )
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
-from importlib.metadata import EntryPoint
+from importlib.metadata import EntryPoint, version
 from pathlib import Path
 from typing import Any, Literal, Self, cast, get_args
 
 import httpx
 
-from ppi import _changes, _compaction, _tools
+from ppi import _audit, _changes, _compaction, _tools
 from ppi._context import (
     Restored,
     conversation,
@@ -82,6 +82,7 @@ from ppi._types import (
     QueuedMessages,
     SessionBusyError,
     SessionClosedError,
+    SessionFileError,
     SystemMessage,
     ThinkingLevel,
     ToolCall,
@@ -778,6 +779,7 @@ class AgentSession:
 
     async def _start(self) -> None:
         """Let the extensions begin, and then the runs that they asked for."""
+        self._record_extensions("startup")
         await self._notify({"type": "session_start", "reason": "startup"})
         self._supervisor.check()
         if self._signal.cancelled:
@@ -808,11 +810,13 @@ class AgentSession:
         # A provider can have been registered again since the last run.
         model = self._models.renewed(self._model)
         self._use(model, request_key(model))
-        self._signal = CancelSignal()
+        self._signal = CancelSignal(self._record_abort)
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
         # Its own task, so that the run can record how it ended before the caller goes on.
-        run = self._run = asyncio.create_task(work())
+        # An extension may have started it, but what happens in it is not its doing.
+        with _audit.acting({}):
+            run = self._run = asyncio.create_task(work())
         run.add_done_callback(lambda _, signal=self._signal: signal._end())
         return run
 
@@ -858,7 +862,9 @@ class AgentSession:
     def _emit(self, event: AgentEvent) -> None:
         for listener in list(self._listeners):
             try:
-                listener(event)
+                # An extension may have caused the event, but the listener acts itself.
+                with _audit.acting({}):
+                    listener(event)
             except Exception as error:  # noqa: BLE001
                 self._fail(error)
 
@@ -907,7 +913,7 @@ class AgentSession:
 
         session = ReadonlySession(self._file)
         models = ModelRegistry(self._models, self._extensions, self._client, signal)
-        ui = ExtensionUI(self._ui, signal, self._dialog)
+        ui = ExtensionUI(self._ui, signal, self._dialog, self._note)
         has_ui = self._ui is not None
         return ExtensionContext(
             self._cwd,
@@ -1076,6 +1082,58 @@ class AgentSession:
             "custom", save=self._file.exists, customType=custom_type, **fields
         )
 
+    def _note(
+        self, kind: str, actor: _audit.Actor | None = None, **more: object
+    ) -> None:
+        """Record what happened. By default, the extension that acts now did it.
+
+        If that cannot be saved the run ends, as with a message, so no tool starts.
+        """
+        try:
+            who = _audit.actor() if actor is None else actor
+            self._save_note(kind, {**who, **more})
+        except SessionFileError as error:
+            if self._ending:
+                self._supervisor.failures.append(error)
+            else:
+                self._fail(error)
+
+    def _save_note(
+        self, kind: str, fields: Mapping[str, object], *, save: bool = True
+    ) -> None:
+        self._file.append(
+            "custom",
+            save=save and self._file.exists,
+            customType=_audit.TYPE,
+            data={"kind": kind, **fields},
+        )
+
+    def _record_extensions(self, reason: Literal["startup"]) -> None:
+        """Record the code that acts in the session from now on.
+
+        It waits for the next entry, so that a session that is only looked at stays as it
+        is. A reload has to call this again, before `session_start`.
+        """
+        self._save_note(
+            "session_opened",
+            {
+                "reason": reason,
+                "ppi": version("ppi-agent"),
+                "extensions": self._extensions.descriptions(),
+            },
+            save=False,
+        )
+
+    def _record_abort(self) -> None:
+        """Record who aborted the run: an extension, or else the user or a failure."""
+        supervisor, fields = self._supervisor, _audit.actor()
+        if supervisor.failures:
+            fields = {"error": type(supervisor.failures[0]).__name__}
+        try:
+            self._save_note("run_aborted", fields)
+        except SessionFileError as error:
+            supervisor.failures.append(error)
+
     def _append_usage(self, record: UsageRecord) -> None:
         self._file.append("usage", save=self._file.exists, **record)
         self._usage = total_usage([self._usage, record["usage"]])
@@ -1136,7 +1194,6 @@ class AgentSession:
                 self._extensions.message_end(event, self._context())
             )
             if event["message"] is not message:
-                # The audit (ticket 18) can record here that it was replaced.
                 replaced = with_unique_ids(event["message"], self._messages)
                 message = cast(M, replaced)
         entry_id = self._save(message)
@@ -1283,6 +1340,9 @@ class AgentSession:
             self._forced_prompt = None
             self._add_waiting()
         aborted = outcome == "aborted" or self._signal.cancelled
+        if aborted and not self._signal.cancelled:
+            # The end of the event loop reached the provider first.
+            self._record_abort()
         await self._tell({"type": "agent_settled", "aborted": aborted})
         return aborted
 
@@ -1411,6 +1471,7 @@ class AgentSession:
             # Once for each request, because a second time would not help either.
             self._has_recovered = True
             if await self._compact("overflow", entry_id):
+                self._note("request_retried", request="answer", reason="overflow")
                 return "retry"
             if signal.cancelled and failed:
                 # As when the wait for a retry is interrupted, an aborted answer follows.
@@ -1465,6 +1526,13 @@ class AgentSession:
         except asyncio.CancelledError:
             # The end of the event loop cancels us too.
             self._signal._set()
+        if not self._signal.cancelled:
+            self._note(
+                "request_retried",
+                request="answer",
+                reason="failed",
+                attempt=self._retries,
+            )
         self._supervisor.check()
         return "retry"
 
@@ -1567,7 +1635,7 @@ class AgentSession:
         started: dict[int, float] = {}
         # What tools returned, in case the extensions do not finish with it.
         returned: dict[int, tuple[ToolResult, bool]] = {}
-        ready: list[tuple[int, RegisteredTool, dict[str, object]]] = []
+        ready: list[tuple[int, RegisteredTool, dict[str, object], list[str]]] = []
 
         # What subscribers must still get, by identity. A dictionary keeps the order.
         unsent: dict[int, _ToolExecutionEvent] = {}
@@ -1643,7 +1711,7 @@ class AgentSession:
                 await tell(announce(index))
                 try:
                     tool = self._tool(call, truncated)
-                    arguments = await self._extensions.before_call(
+                    arguments, changed_by = await self._extensions.before_call(
                         tool, call["id"], tool.check(call["arguments"]), ctx
                     )
                 except ToolError as error:
@@ -1651,20 +1719,30 @@ class AgentSession:
                     if index not in results:
                         await tell(conclude(index, to_result(str(error)), True))
                 else:
-                    ready.append((index, tool, arguments))
+                    ready.append((index, tool, arguments, changed_by))
 
         async def run(
             index: int,
             tool: RegisteredTool,
             arguments: dict[str, object],
+            changed_by: list[str],
             updates: asyncio.Queue[ToolExecutionUpdate | None],
             published: asyncio.Event,
         ) -> None:
-            # Whatever an extension made of its own cancellation, nothing starts now.
+            call = calls[index]
+            about = {"toolCallId": call["id"], "toolName": call["name"]}
+            if changed_by and not signal.cancelled:
+                self._note(
+                    "changed_input_ran",
+                    about,
+                    extensions=changed_by,
+                    input=arguments,
+                )
+            # Whatever an extension made of its own cancellation, nothing starts now. The
+            # same is true if the changed input could not be saved.
             if signal.cancelled:
                 updates.put_nowait(None)
                 return
-            call = calls[index]
             loop = asyncio.get_running_loop()
 
             def progress(partial: str | ToolResult) -> None:
@@ -1687,10 +1765,12 @@ class AgentSession:
             result: ToolResult
             is_error = False
             try:
-                result = await tool.run(
-                    arguments,
-                    ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
-                )
+                who = {"extension": tool.extension, **about} if tool.extension else {}
+                with _audit.acting(who):
+                    result = await tool.run(
+                        arguments,
+                        ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
+                    )
             except ToolError as error:
                 result, is_error = to_result(str(error)), True
             except asyncio.CancelledError as error:
@@ -1715,16 +1795,22 @@ class AgentSession:
                 **result,
                 "isError": is_error,
             }
-            event = await self._extensions.after_call(
-                event, ctx, lambda: index not in results
+
+            def take(event: ToolResultEvent) -> None:
+                result: ToolResult = {"content": event["content"]}
+                if "details" in event:
+                    result["details"] = event["details"]
+                if "usage" in event:
+                    result["usage"] = event["usage"]
+                # At once, so that it counts although a later handler is given up. The
+                # audit says so, and it may have taken out a secret.
+                returned[index] = result, event["isError"]
+
+            await self._extensions.after_call(
+                event, ctx, lambda: index not in results, take
             )
-            result = {"content": event["content"]}
-            if "details" in event:
-                result["details"] = event["details"]
-            if "usage" in event:
-                result["usage"] = event["usage"]
             if index not in results:
-                await tell(conclude(index, result, event["isError"]))
+                await tell(conclude(index, *returned[index]))
 
         async def publish(
             index: int,

@@ -25,6 +25,7 @@ from fake_server import (
     sse,
 )
 from test_cli import run
+from test_sessions import read
 
 from ppi import (
     AgentEvent,
@@ -263,7 +264,7 @@ async def test_unreachable_endpoint_is_named(settings: dict[str, Any]) -> None:
 
 def saved_entries(path: Path | None) -> list[dict[str, Any]]:
     assert path
-    return [json.loads(line) for line in path.read_text(encoding="utf-8").splitlines()]
+    return read(path)
 
 
 async def test_model_can_be_switched_during_a_session(

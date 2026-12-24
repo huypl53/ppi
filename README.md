@@ -45,7 +45,7 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
-Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, and what the tools returned. Only your user account can read the files. Use `--no-session` to save nothing.
+Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. It also tells what extensions changed: see [Audit](#audit). Only your user account can read the files. Use `--no-session` to save nothing.
 
 - `ppi -c` continues the latest session of the current directory. `-r` lets you choose one, and `--session` takes a path or the start of an ID. `-n` gives a session a name.
 - `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
@@ -138,7 +138,7 @@ def extension(pi: ExtensionAPI) -> None:
 ```
 
 - `send_message` adds a message that the model reads, and `send_user_message` one that it answers as if you had typed it. While the agent works, `deliver_as` says when: as a steering message, as a follow-up, or with the next prompt.
-- `append_entry` saves data that the model does not see. It is part of the session file, also after you continue or fork the session.
+- `append_entry` saves data that the model does not see, under any type but `ppi.audit`. It is part of the session file, also after you continue or fork the session.
 - `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
 - `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`.
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
@@ -305,6 +305,64 @@ On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers 
 Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Its actions work only on the event loop, so make a tool `async` if it uses them, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
 
 A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.
+
+## Audit
+
+What the model asked for and what really happened can differ, because extensions can change almost everything. So the session file also holds entries that tell what extensions did and what you approved. They have the type `custom` and the `customType` `ppi.audit`. The model never gets them, and pi keeps them and ignores them.
+
+The entries are in the order in which things happened. A change counts once the handler has returned, so it comes after what the handler asked you. With [jq](https://jqlang.org), you can read them from the file of a session, here `session.jsonl`:
+
+```sh
+# Everything, in order: when, what, which extension and which tool call
+jq -c 'select(.type == "custom" and .customType == "ppi.audit") | [.timestamp, .data.kind, .data.extension, .data.toolCallId]' session.jsonl
+# The input that really ran, where an extension had changed it
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "changed_input_ran") | .data | [.toolCallId, .extensions, .input]' session.jsonl
+# The calls that an extension blocked
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "tool_blocked") | .data | [.extension, .toolCallId, .toolName]' session.jsonl
+# What extensions asked you, and what you answered
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "dialog") | .data | [.extension, .title, .message, .outcome, .answer]' session.jsonl
+# The handlers that failed
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "handler_failed") | .data | [.extension, .event // .channel // .command, .error]' session.jsonl
+# The code of the extensions, each time the session was opened
+jq -c 'select(.customType == "ppi.audit" and .data.kind == "session_opened") | .data.extensions[] | [.name, .version, .sha256]' session.jsonl
+```
+
+The `data` of each entry has a `kind`. What an extension did also has the `extension`, and what it was doing: the `event` it handled, its `command`, or the `channel` of the event bus. If it was about a tool call, it has the `toolCallId` and the `toolName`.
+
+| `kind` | What happened | Other fields |
+| --- | --- | --- |
+| `session_opened` | The session was created or continued. It is saved together with what happens next, so just looking at a session does not add one. | `reason`, `ppi` with the version, `extensions` with the `name`, `source`, `version` and `sha256` of each |
+| `tool_input_changed` | An extension changed the input of a call. | |
+| `changed_input_ran` | The call then ran, with this input. It is saved before the tool starts. If this is missing, the call did not run. | `extensions`, `input` |
+| `tool_blocked` | An extension blocked a call, or its handler failed, which also blocks it. The result of the call has the reason. | |
+| `tool_result_patched` | An extension changed the result of a call. | |
+| `message_replaced` | An extension replaced a message before it was saved: the next one in the file with this role and, if it is a result, this `toolCallId`. | `role` |
+| `input_rewritten`, `input_handled` | An extension changed what you wrote, or took care of it, so the agent did not see it. | |
+| `context_changed`, `request_changed`, `system_prompt_changed` | An extension changed what the model gets, but not the session. The first two come once for each request. | |
+| `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
+| `handler_failed` | A handler or command of an extension failed. | `error` with the type of the exception |
+| `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |
+| `run_aborted` | The run was stopped, by the `extension` if there is one, by the failure of `ppi` or an application if there is an `error`, and otherwise by you or the application. | `error` |
+| `request_retried` | A request was sent again. | `request` with `answer` or `summary`, `reason` with `failed` or `overflow`, `attempt` |
+
+The `outcome` of a dialog tells an answer from none:
+
+- `answered`: the `answer` is what you chose or typed, or `true` or `false` for yes or no.
+- `dismissed`: you closed it without an answer.
+- `ended`: the run, the command or the session ended first. You may not have seen it yet.
+- `withdrawn`: the extension stopped waiting. You may not have seen it yet.
+- `no_user`: nobody was there to ask, as with `ppi -p`.
+- `failed`: the application could not show it, or gave an answer that is none.
+
+**The entries never hold what an extension took out.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`.
+
+**A session can still contain secrets.** All other dialogs are recorded with their title, message, options and answer, also what you type, so do not ask for a password with `input`. A tool input that an extension changed is recorded with the secrets that it put in.
+
+The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it, and also for a function that an application passes: that of the file that defines it, without other modules that it imports. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. It is `null` if there is no file to read. The files are read right after loading. An extension that could not be loaded is reported, but is not in the list.
+
+**The record explains what happened, but it does not prove it.** Extensions run with the same rights as `ppi`, and can change the file or keep silent about what they do. The same is true for anybody who can write to your files.
+
+If an entry cannot be saved, for example because the disk is full, the run ends with that error like for a message, and no more tools start.
 
 ## Packages
 
