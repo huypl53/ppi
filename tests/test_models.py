@@ -1420,7 +1420,7 @@ async def test_output_limit_counts_tools(
     system = session.messages[0]
     assert system["role"] == "system"
     declared = json.dumps(system["toolsAdded"], separators=(",", ":"))
-    prompt = len("".join(system["sections"].values()))
+    prompt = len("".join(filter(None, system["sections"].values())))
     expected = 8000 - 4096 - 1 - -(-prompt // 4) - -(-len(declared) // 4)
     assert first == min(4000, expected)
 

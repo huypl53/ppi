@@ -318,7 +318,7 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
     result: list[dict[str, object]] = []
     for message in messages:
         if message["role"] == "system":
-            text = "\n\n".join(message["sections"].values())
+            text = "\n\n".join(filter(None, message["sections"].values()))
             result.append({"role": "system", "content": text})
         elif message["role"] == "user":
             result.append({"role": "user", "content": message["content"]})

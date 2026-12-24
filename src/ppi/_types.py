@@ -63,12 +63,12 @@ class ToolReference(TypedDict):
 class SystemMessage(TypedDict):
     """The system prompt, in named sections that together are what the model gets.
 
-    A later one holds only the sections and tools that changed.
+    A later one holds only the sections and tools that changed. None removes a section.
     """
 
     role: Literal["system"]
     content: str
-    sections: dict[str, str]
+    sections: dict[str, str | None]
     toolsAdded: NotRequired[list[Tool]]
     toolsRemoved: NotRequired[list[ToolReference]]
     timestamp: int
@@ -284,7 +284,7 @@ class SessionBusyError(PpiError):
 
 
 class SessionFileError(PpiError):
-    """An entry could not be written to the session file."""
+    """A session file could not be written, or cannot be read or continued."""
 
 
 class SessionClosedError(PpiError):
