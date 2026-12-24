@@ -19,6 +19,7 @@ from ppi._http import (
     events,
     explain,
     failure_kind,
+    is_overflow,
     is_transient,
     stream_error,
     with_arguments,
@@ -85,7 +86,7 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = transient = False
+    started = transient = overflow = False
     finish_reason = None
     calls: list[_Call] = []
     details: list[dict[str, Any]] = []
@@ -163,12 +164,18 @@ async def stream(
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}
         transient = is_transient(error)
+        overflow = is_overflow(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     message = _with_details(_with_calls(message, calls), details)
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message, "transient": transient}
+    yield {
+        "type": "message_end",
+        "message": message,
+        "transient": transient,
+        "overflow": overflow,
+    }
 
 
 def _chunks(

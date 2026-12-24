@@ -141,7 +141,7 @@ class ModelRegistry:
         # A task of its own, because a provider makes an answer of its cancellation.
         reply = self._host.start(
             None,
-            _answer(stream(self._client, key, model, level, system, given, _unchanged)),
+            _answer(stream(self._client, key, model, level, system, given, unchanged)),
         )
         interrupted = self._host.start(None, self._signal.wait())
         try:
@@ -168,5 +168,5 @@ async def _answer(
     raise AssertionError("a provider always ends its reply")
 
 
-async def _unchanged(payload: dict[str, Any]) -> dict[str, Any]:
+async def unchanged(payload: dict[str, Any]) -> dict[str, Any]:
     return payload

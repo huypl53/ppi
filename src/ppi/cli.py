@@ -562,6 +562,8 @@ async def _run_prompt(
             # An extension may have started one of its own.
             await session.wait_for_idle()
             await session.prompt(prompt)
+            # It may also have asked for a compaction at the very end.
+            await session.wait_for_idle()
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
         if terminal:
@@ -595,6 +597,16 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
             if message["stopReason"] == "error":
                 # It cannot be taken back, and that of a retry would seem to continue it.
                 _report("The text above is incomplete, because the request failed.")
+    elif event["type"] == "compaction_start":
+        why = "" if event["reason"] == "manual" else "The conversation is long. "
+        _report(f"{why}Summarizing the older part of the conversation.")
+    elif event["type"] == "compaction_end":
+        if "errorMessage" in event:
+            _report(event["errorMessage"])
+        elif event["willRetry"]:
+            _report(
+                "Sending the request again. It replaces an answer that was cut off."
+            )
     elif event["type"] == "auto_retry_start":
         _report(
             f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "

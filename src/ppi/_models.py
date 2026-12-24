@@ -606,34 +606,45 @@ def unique_ids(answer: AssistantMessage, used: set[str]) -> AssistantMessage:
     return answer
 
 
+def input_tokens(messages: Iterable[AgentMessage]) -> int:
+    """About how many tokens the conversation has, by pi's rule."""
+    total = 0
+    for message in messages:
+        if message["role"] == "assistant" and message["usage"]["totalTokens"]:
+            # What the provider counted last includes everything before it.
+            total = message["usage"]["totalTokens"]
+        else:
+            total += estimated_tokens(message)
+    return total
+
+
+def estimated_tokens(message: AgentMessage) -> int:
+    """An estimate: four characters are about one token."""
+    tools = 0
+    if message["role"] == "system":
+        texts = [text for text in message["sections"].values() if text]
+        if declared := message.get("toolsAdded"):
+            # Rounded up on its own, as in pi.
+            tools = (len(_compact(declared)) + 3) // 4
+    elif message["role"] == "assistant":
+        texts = [
+            block["name"] + _compact(block["arguments"])
+            if block["type"] == "toolCall"
+            else block["thinking"]
+            if block["type"] == "thinking"
+            else block["text"]
+            for block in message["content"]
+        ]
+    else:
+        texts = [block["text"] for block in message["content"]]
+    return tools + (sum(map(len, texts)) + 3) // 4
+
+
 def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
     """Lower the limit to the room that the input leaves, by pi's rule."""
     if window is None:
         return limit
-    input_ = 0
-    for message in messages:
-        if message["role"] == "system":
-            texts = [text for text in message["sections"].values() if text]
-            if tools := message.get("toolsAdded"):
-                # Rounded up on its own, as in pi.
-                input_ += (len(_compact(tools)) + 3) // 4
-        elif message["role"] == "assistant":
-            # What the provider counted last includes everything before it.
-            if message["usage"]["totalTokens"]:
-                input_ = message["usage"]["totalTokens"]
-                continue
-            texts = [
-                block["name"] + _compact(block["arguments"])
-                if block["type"] == "toolCall"
-                else block["thinking"]
-                if block["type"] == "thinking"
-                else block["text"]
-                for block in message["content"]
-            ]
-        else:
-            texts = [block["text"] for block in message["content"]]
-        # An estimate: four characters are about one token.
-        input_ += (sum(map(len, texts)) + 3) // 4
+    input_ = input_tokens(messages)
     room = window - input_ - max(4096, math.ceil(input_ * 0.15))
     if room < 32_768:
         room = min(32_768, window - input_ - 4096)

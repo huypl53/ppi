@@ -27,6 +27,8 @@ from fake_server import (
     anthropic_tools,
 )
 from test_cli import PPI, run
+from test_compaction import TOO_LONG, history, prompt_of
+from test_compaction import conversation as sent
 from test_resume import answer, text, user, write
 from test_sessions import read
 from test_tools import LINGER, Alive
@@ -794,7 +796,9 @@ def test_conversation_goes_on_after_a_failure(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     server.reply("no such model", status=400, content_type="text/plain")
-    server.reply(*anthropic_reply("Half", stop_reason="max_tokens"))
+    # Its own limit. If the answer is shorter, the context is full instead.
+    half = "".join(map(str, anthropic_reply("Half", stop_reason="max_tokens")))
+    server.reply(half.replace('"output_tokens": 15', '"output_tokens": 128000'))
     server.reply(*anthropic_reply("Back"))
     with opened() as window:
         window.send("One")
@@ -1098,3 +1102,87 @@ def test_extension_can_provide_and_change_the_model(tmp_path: Path) -> None:
         assert window.wait_until_idle().count(warning) == 1
     answers = [m["model"] for m in messages(tmp_path) if m["role"] == "assistant"]
     assert answers == ["one", "one", "two"]
+
+
+def test_compact_with_instructions(server: FakeServer, tmp_path: Path) -> None:
+    barrier = Barrier()
+    path = history(tmp_path)
+    server.reply(*anthropic_reply("Sum", barrier, "mary"))
+    server.reply(*anthropic_reply("Four"))
+    with opened("--session", path) as window:
+        window.send("/compact Keep the  names")
+        shown = window.wait("… Summarizing the older part")
+        assert "Working, Ctrl-C to stop" in shown
+        # What is typed meanwhile is sent afterwards.
+        window.send("Fourth")
+        window.wait("Steering: Fourth")
+        barrier.release()
+        shown = window.wait("Four\n")
+        window.wait_until_idle()
+        assert re.search(r"Summarized the older part .*: about [0-9,]+ → 20,", shown)
+        assert "… Summarizing" not in window.text
+    assert prompt_of(server.requests[0].body).endswith("focus: Keep the  names")
+    assert "Summary" in sent(server)[0][1]
+    assert sent(server)[-1] == ("user", "Fourth")
+    kinds = [entry["type"] for entry in read(path)[7:]]
+    assert kinds[-4:] == ["compaction", "message", "message", "message"]
+
+
+def test_ctrl_c_stops_a_compaction(server: FakeServer, tmp_path: Path) -> None:
+    path = history(tmp_path)
+    server.reply(*anthropic_reply("Sum", Barrier()))
+    server.reply(*anthropic_reply("Four"))
+    with opened("--session", path) as window:
+        window.send("/compact")
+        window.wait("… Summarizing the older part")
+        window.send("Fourth")
+        window.wait("Steering: Fourth")
+        window.type(CTRL_C)
+        shown = window.wait_until_idle()
+        assert "The compaction was cancelled." in shown
+        assert "\n> Fourth\n" in shown
+        window.type("\r")
+        window.wait("Four\n")
+    assert "compaction" not in [entry["type"] for entry in read(path)]
+    assert sent(server)[0][1].startswith("First")
+
+
+def test_compact_stops_the_answer_first(server: FakeServer, tmp_path: Path) -> None:
+    server.reply(*anthropic_reply("Hel", Barrier()))
+    server.reply(*anthropic_reply("Summary"))
+    with opened("--session", history(tmp_path)) as window:
+        window.send("Go")
+        window.wait("Hel")
+        window.send("/compact")
+        window.wait("Summarized the older part")
+        shown = window.wait_until_idle()
+        assert "Interrupted." in shown
+
+
+def test_automatic_compaction_is_shown(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello " + "z" * 400))
+    server.reply(TOO_LONG, status=400)
+    server.reply(*anthropic_reply("Summary"))
+    server.reply(*anthropic_reply("Again"))
+    server.reply(TOO_LONG, status=400)
+    server.reply("Not now", status=400)
+    with opened() as window:
+        window.send("Hi")
+        window.wait("Hello")
+        window.wait_until_idle()
+        window.send("More")
+        window.wait("tokens. Sending the request again.")
+        window.wait("Again")
+        window.wait_until_idle()
+        window.send("Even more")
+        window.wait("could not be summarized")
+        shown = window.wait_until_idle()
+        assert "Not now" in shown
+
+
+def test_compact_without_a_conversation_says_why(server: FakeServer) -> None:
+    with opened() as window:
+        window.send("/compact")
+        window.wait("There is nothing to compact")
+        shown = window.wait_until_idle()
+        assert shown.count("nothing to compact") == 1

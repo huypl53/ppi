@@ -19,6 +19,7 @@ from ppi._http import (
     events,
     explain,
     failure_kind,
+    is_overflow,
     is_transient,
     with_arguments,
 )
@@ -65,7 +66,7 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = transient = False
+    started = transient = overflow = False
     positions: dict[int, int] = {}
     """Where the content has each output item that is not done yet."""
     arguments: dict[int, str] = {}
@@ -178,6 +179,7 @@ async def stream(
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}
         transient = is_transient(error)
+        overflow = is_overflow(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     for position, text in arguments.items():
@@ -186,7 +188,12 @@ async def stream(
             message = _with_block(message, position, with_arguments(block, text))
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message, "transient": transient}
+    yield {
+        "type": "message_end",
+        "message": message,
+        "transient": transient,
+        "overflow": overflow,
+    }
 
 
 def _events(

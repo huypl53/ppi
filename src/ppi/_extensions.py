@@ -39,6 +39,7 @@ from ppi._types import (
     BeforeAgentStartEvent,
     BeforeAgentStartResult,
     BeforeProviderRequestEvent,
+    CompactionResult,
     ContextEvent,
     ContextReplacement,
     CustomMessage,
@@ -51,7 +52,10 @@ from ppi._types import (
     MessageUpdate,
     NewCustomMessage,
     PpiError,
+    SessionBeforeCompactEvent,
+    SessionBeforeCompactResult,
     SessionClosedError,
+    SessionCompactEvent,
     SessionShutdownEvent,
     SessionStartEvent,
     ToolCallDecision,
@@ -77,6 +81,7 @@ type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
 type Notice = (
     SessionStartEvent
     | SessionShutdownEvent
+    | SessionCompactEvent
     | AgentStart
     | AgentEndEvent
     | AgentSettled
@@ -93,6 +98,8 @@ type Notice = (
 EVENTS = (
     "session_start",
     "session_shutdown",
+    "session_before_compact",
+    "session_compact",
     "input",
     "before_agent_start",
     "agent_start",
@@ -112,6 +119,7 @@ EVENTS = (
     "tool_execution_end",
 )
 
+_COMPACTION = TypeAdapter(SessionBeforeCompactResult | None)
 _DECISION = TypeAdapter(ToolCallDecision | None)
 _PATCH = TypeAdapter(ToolResultPatch | None)
 _INPUT = TypeAdapter(InputDecision | None)
@@ -318,6 +326,21 @@ class ExtensionAPI:
 
     @overload
     def on(
+        self, event: Literal["session_before_compact"], /
+    ) -> Callable[
+        [Handler[SessionBeforeCompactEvent, SessionBeforeCompactResult]],
+        Handler[SessionBeforeCompactEvent, SessionBeforeCompactResult],
+    ]: ...
+
+    @overload
+    def on(
+        self, event: Literal["session_compact"], /
+    ) -> Callable[
+        [Handler[SessionCompactEvent, None]], Handler[SessionCompactEvent, None]
+    ]: ...
+
+    @overload
+    def on(
         self, event: Literal["input"], /
     ) -> Callable[
         [Handler[InputEvent, InputDecision]], Handler[InputEvent, InputDecision]
@@ -438,6 +461,12 @@ class ExtensionAPI:
         - `session_start`: the session is ready. `session_shutdown`: it closes, also after
           Ctrl-C or a termination signal. Release processes and connections there. All
           handlers of it together get two seconds.
+        - `session_before_compact`: the older part of the conversation is about to be
+          summarized. Return `{"cancel": True}` to prevent that, or your own summary as
+          `{"compaction": {"summary": "...", "firstKeptEntryId": "...",
+          "tokensBefore": 0}}`, with the last two from `event["preparation"]`. As in pi,
+          the last summary counts, and `before_provider_request` does not get the
+          request that ppi makes for its own. `session_compact`: the summary is saved.
         - `input`: the user, or `send_user_message`, sent a text. Return
           `{"action": "transform", "text": "..."}` to change it, or
           `{"action": "handled"}` so that the agent does not see it.
@@ -666,6 +695,14 @@ def _fitting[T](value: T, what: str) -> T:
 
 
 @dataclass
+class CompactionDecision:
+    """What `session_before_compact` handlers want."""
+
+    cancel: bool = False
+    result: CompactionResult | None = None
+
+
+@dataclass
 class AgentStartChanges:
     """What `before_agent_start` handlers want."""
 
@@ -837,6 +874,33 @@ class ExtensionHost:
             except Exception as error:  # noqa: BLE001
                 self._report(ExtensionError(api._name, "input", error))
         return False
+
+    async def before_compact(
+        self,
+        event: SessionBeforeCompactEvent,
+        ctx: ExtensionContext,
+        decision: CompactionDecision,
+    ) -> None:
+        for api, handler in self._handlers("session_before_compact"):
+            try:
+                result = _checked(
+                    _COMPACTION, await _call(handler, json_copy(event), ctx)
+                )
+                if result and result.get("cancel"):
+                    decision.cancel = True
+                    return
+                if result and "compaction" in result:
+                    given = result["compaction"]
+                    if not given["summary"].strip():
+                        raise ValueError("the summary is empty")
+                    first = given["firstKeptEntryId"]
+                    if all(entry["id"] != first for entry in event["branchEntries"]):
+                        raise ValueError(
+                            f"the firstKeptEntryId {first!r} is not in branchEntries"
+                        )
+                    decision.result = given
+            except Exception as error:  # noqa: BLE001
+                self._report(ExtensionError(api._name, "session_before_compact", error))
 
     async def before_agent_start(
         self,

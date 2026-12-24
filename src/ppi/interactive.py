@@ -11,7 +11,7 @@ import termios
 import threading
 import time
 from collections import deque
-from collections.abc import Callable
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from importlib.metadata import version
 from typing import Literal, NamedTuple, TextIO
@@ -38,7 +38,7 @@ from prompt_toolkit.renderer import Renderer, print_formatted_text
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
 
-from ppi import AgentEvent, AgentSession, PpiError, TextContent
+from ppi import AgentEvent, AgentSession, CompactionError, PpiError, TextContent
 from ppi.cli import printable
 
 DOUBLE_PRESS_SECONDS = 0.5
@@ -302,7 +302,8 @@ class Terminal:
 
 class Command(NamedTuple):
     description: str
-    run: Callable[[], None]
+    run: Callable[[str], None]
+    """Gets what follows the name."""
 
 
 class Conversation:
@@ -310,8 +311,12 @@ class Conversation:
 
     def __init__(self, terminal: Terminal, session: AgentSession) -> None:
         self.commands = {
-            "/help": Command("Show the commands and keys", self._help),
-            "/quit": Command("Leave", self._quit),
+            "/compact": Command(
+                "Summarize the older part. What follows says what matters",
+                self._compact,
+            ),
+            "/help": Command("Show the commands and keys", lambda _: self._help()),
+            "/quit": Command("Leave", lambda _: self._quit()),
         }
         self._terminal = terminal
         self._session = session
@@ -332,6 +337,7 @@ class Conversation:
         self._tools: dict[str, str] = {}
         """What each tool that runs now does, by the ID of the call."""
         self._progress: dict[str, str] = {}
+        self._is_compacting = False
         self._cost = ""
 
         self._editor = TextArea(
@@ -440,7 +446,13 @@ class Conversation:
         return keys
 
     def _command(self, text: str) -> str | None:
-        """The command that it names. As in pi, the start of the name is enough."""
+        """The command that it names. As in pi, the start of the name is enough.
+
+        Not if more follows, because that can also be a message about a path.
+        """
+        first = text.split(maxsplit=1)[0]
+        if first in self.commands:
+            return first
         return next((name for name in self.commands if name.startswith(text)), None)
 
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
@@ -451,21 +463,24 @@ class Conversation:
         buffer.append_to_history()
         buffer.reset()
         if name := self._command(text):
-            self.commands[name].run()
+            self.commands[name].run(text.partition(name)[2].strip())
             return
+        self._start(self._session.prompt(text, streaming_behavior=behavior))
+
+    def _start(self, work: Coroutine[None, None, object]) -> None:
         # At once, because Ctrl-C can come before the event loop would start it.
         loop = asyncio.get_running_loop()
-        task = asyncio.Task(self._prompt(text, behavior), loop=loop, eager_start=True)
+        task = asyncio.Task(self._finish(work), loop=loop, eager_start=True)
         if not task.done():
             self._prompting = task
             task.add_done_callback(self._settle)
         self._app.invalidate()
 
-    async def _prompt(self, text: str, behavior: Literal["steer", "followUp"]) -> None:
+    async def _finish(self, work: Coroutine[None, None, object]) -> None:
         try:
-            await self._session.prompt(text, streaming_behavior=behavior)
-        except asyncio.CancelledError:
-            # The answer says that it was interrupted.
+            await work
+        except (asyncio.CancelledError, CompactionError):
+            # An event has told of it.
             pass
         except Exception as error:  # noqa: BLE001, the conversation goes on
             self._finish_line()
@@ -490,6 +505,7 @@ class Conversation:
 
     def _end_run(self) -> None:
         self._is_stopping = False
+        self._is_compacting = False
         if not self._session.is_idle:
             # An extension, or the user, has already started another one.
             self._wait_for_extension()
@@ -538,6 +554,9 @@ class Conversation:
         if self._app.is_running and not self._app.is_done:
             self._app.exit()
 
+    def _compact(self, instructions: str) -> None:
+        self._start(self._session.compact(instructions or None))
+
     def _help(self) -> None:
         commands = {
             name: command.description for name, command in self.commands.items()
@@ -577,6 +596,24 @@ class Conversation:
                 f"{event['maxAttempts']})",
                 "ansired",
             )
+        elif event["type"] == "compaction_start":
+            self._is_compacting = True
+            self._wait_for_extension()
+        elif event["type"] == "compaction_end":
+            self._is_compacting = False
+            self._count()
+            if result := event.get("result"):
+                after = result.get("estimatedTokensAfter", 0)
+                again = ". Sending the request again" if event["willRetry"] else ""
+                self._terminal.show(
+                    f"\nSummarized the older part of the conversation: about "
+                    f"{result['tokensBefore']:,} → {after:,} tokens{again}.",
+                    "dim",
+                )
+            else:
+                self._show_error(
+                    event.get("errorMessage", "The compaction was cancelled.")
+                )
         elif event["type"] == "agent_start":
             self._wait_for_extension()
         elif event["type"] == "tool_execution_start":
@@ -677,6 +714,8 @@ class Conversation:
         for call, what in self._tools.items():
             progress = self._progress.get(call)
             notes.append(f"… {what}" + (f": {progress}" if progress else ""))
+        if self._is_compacting:
+            notes.append("… Summarizing the older part of the conversation")
         for note in notes[-max(1, size.rows // 3) :]:
             lines.append(("dim", _shorten(_flat(note), size.columns - 1) + "\n"))
         if lines:
