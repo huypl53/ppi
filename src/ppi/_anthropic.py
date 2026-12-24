@@ -57,7 +57,7 @@ async def stream(
         "role": "assistant",
         "content": [],
         "api": "anthropic-messages",
-        "provider": "anthropic",
+        "provider": model.provider,
         "model": model.id,
         "usage": _usage({}, model),
         "stopReason": "pending",
@@ -124,14 +124,15 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise stream_error("Anthropic", event.get("error") or event)
+                    raise stream_error(_name(model), event.get("error") or event)
         if message["stopReason"] == "pending":
             raise ProviderError(
-                "The Anthropic stream ended before the reply did.", kind="transient"
+                f"The {_name(model)} stream ended before the reply did.",
+                kind="transient",
             )
     except FAILURES as error:
         failure = explain(
-            *(error, "Anthropic", "Anthropic", address(model)[1], key),
+            *(error, _name(model), "Anthropic", address(model)[1], key),
             model.key_variable,
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}
@@ -178,7 +179,9 @@ def _events(
             }
             for tool in tools
         ]
-    headers = {"x-api-key": key, "anthropic-version": "2026-10-21"}
+    headers = {"anthropic-version": "2026-10-21"}
+    if key:
+        headers["x-api-key"] = key
     if level != "off":
         # shortcut: models before Claude 4.6 refuse this, add their token budgets when
         # somebody still needs a level for one of them.
@@ -194,7 +197,7 @@ def _events(
         request["thinking"] = {"type": "disabled"}
     return events(
         client,
-        "Anthropic",
+        _name(model),
         key,
         f"{address(model)[0].rstrip('/')}/v1/messages",
         headers,
@@ -203,9 +206,16 @@ def _events(
     )
 
 
+def _name(model: Model) -> str:
+    return "Anthropic" if model.provider == "anthropic" else model.provider
+
+
 def address(model: Model) -> tuple[str, str]:
     """The base URL, and what to call it in an error."""
-    if url := os.environ.get("ANTHROPIC_BASE_URL"):
+    # As with the official clients, an address in the code comes first. The variable is
+    # not meant for the keys of other providers.
+    is_theirs = model.provider != "anthropic" or model._has_registered_address
+    if not is_theirs and (url := os.environ.get("ANTHROPIC_BASE_URL")):
         check_address(url, "ANTHROPIC_BASE_URL")
         return url, "ANTHROPIC_BASE_URL"
     return model.base_url, model.address_setting

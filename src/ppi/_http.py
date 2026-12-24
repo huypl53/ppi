@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import urllib.parse
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any, Literal
@@ -298,6 +299,7 @@ def explain(
     key: str,
     key_variable: str | None,
 ) -> str:
+    """`address` is what to check, or empty if ppi does not know the address."""
     if isinstance(error, ProviderError):
         text = error.words + quote(error.quoted, key)
         match error.kind:
@@ -323,7 +325,7 @@ def explain(
             case "proxy":
                 advice = PROXY_ADVICE
             case "refused":
-                advice = f"Check the model and {address}."
+                advice = f"Check the model{address and f' and {address}'}."
             case _:
                 return text
         return f"{text.rstrip().removesuffix('.')}. {advice}"
@@ -351,9 +353,12 @@ def quote(words: object, key: str) -> str:
 
 def without_key(text: str, key: str) -> str:
     """Some servers quote the key they reject, and sessions store the error."""
-    # JSON and repr() put backslashes before some characters.
-    pattern = r"\\*".join(map(re.escape, key))
-    return re.sub(pattern, "[API key]", text) if key else text
+    if not key:
+        return text
+    # JSON and repr() put backslashes before some characters, and URLs encode them.
+    forms = (key, urllib.parse.quote(key, safe=""))
+    pattern = "|".join(r"\\*".join(map(re.escape, form)) for form in forms)
+    return re.sub(pattern, "[API key]", text)
 
 
 def with_arguments(call: ToolCall, text: str) -> ToolCall:
