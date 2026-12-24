@@ -39,6 +39,8 @@ class ExtensionContext:
 
     Return soon after that. What still runs two seconds later is cancelled.
     """
+    abort: Callable[[], None]
+    """Stop the run as the user can. It returns at once, and does not wait for the end."""
 
 
 @dataclass(frozen=True)
@@ -100,7 +102,7 @@ class RegisteredTool:
                 with contained():
                     self.convert(given)
         except ValidationError as error:
-            errors = _problems(error)
+            errors = problems(error)
         except RecursionError:
             raise ToolError(
                 f'Validation failed for tool "{name}": the arguments are nested too deeply'
@@ -340,7 +342,7 @@ def to_result(output: object) -> ToolResult:
     except ValidationError as error:
         raise TypeError(
             "The tool ran, but did not return a string or a valid ToolResult: "
-            + "; ".join(_problems(error)[:MAX_ERRORS])
+            + "; ".join(problems(error)[:MAX_ERRORS])
         ) from None
     except (TypeError, ValueError) as error:
         raise TypeError(
@@ -496,7 +498,7 @@ def _coerce(
                 break
 
 
-def _problems(error: ValidationError) -> list[str]:
+def problems(error: ValidationError) -> list[str]:
     return [
         ".".join(map(str, problem["loc"])) + f": {problem['msg']}"
         if problem["loc"]

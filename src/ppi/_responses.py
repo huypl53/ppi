@@ -13,6 +13,7 @@ import httpx
 from ppi._http import (
     ABORTED,
     FAILURES,
+    Prepare,
     ProviderError,
     events,
     explain,
@@ -40,7 +41,11 @@ type _Block = TextContent | ThinkingContent | ToolCall
 
 
 async def stream(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -62,7 +67,7 @@ async def stream(
     arguments: dict[int, str] = {}
     """The JSON text of each tool call, by its position in the content."""
     try:
-        async with aclosing(_events(client, key, model, messages)) as replies:
+        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
             # Read past the last event to the end, so that the connection is reused.
             async for event in replies:
                 kind = event.get("type")
@@ -174,7 +179,11 @@ async def stream(
 
 
 def _events(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     # shortcut: no prompt_cache_key, which could find more of the input in the cache, add
     # it when the cache is missed too often: a provider does not know the session ID.
@@ -208,6 +217,7 @@ def _events(
         f"{model.base_url}/responses",
         {"Authorization": f"Bearer {key}"} if key else {},
         request,
+        prepare,
     )
 
 

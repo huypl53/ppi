@@ -12,7 +12,9 @@ from typing import cast
 from ppi._models import total_usage, unique_ids
 from ppi._session_file import Entry, content_text, session_name
 from ppi._types import (
+    AgentMessage,
     AssistantMessage,
+    CustomMessage,
     Message,
     SystemMessage,
     TextContent,
@@ -30,7 +32,7 @@ EDITABLE = ("user", "assistant", "toolResult", "custom")
 class Restored:
     """What a session goes on with. A new one starts with the defaults."""
 
-    messages: list[Message] = field(default_factory=list)
+    messages: list[AgentMessage] = field(default_factory=list)
     usage: Usage = field(default_factory=lambda: total_usage([]))
     model: str | None = None
     """As provider/id."""
@@ -65,7 +67,7 @@ def restore(entries: list[Entry], branch: list[Entry]) -> Restored:
     )
 
 
-def current_system_message(messages: Iterable[Message]) -> SystemMessage:
+def current_system_message(messages: Iterable[AgentMessage]) -> SystemMessage:
     """What all system messages together say."""
     contents: list[str] = []
     sections: dict[str, str | None] = {}
@@ -94,7 +96,7 @@ def current_system_message(messages: Iterable[Message]) -> SystemMessage:
 
 
 def system_change(
-    messages: list[Message], wanted: SystemMessage
+    messages: list[AgentMessage], wanted: SystemMessage
 ) -> SystemMessage | None:
     """The message that turns the current prompt and tools into the wanted ones."""
     now = current_system_message(messages)
@@ -127,17 +129,22 @@ def system_change(
     return change
 
 
-def with_one_system_message(messages: list[Message]) -> list[Message]:
-    """The conversation with the current prompt and tools at its start."""
+def request_system_message(messages: Iterable[AgentMessage]) -> SystemMessage:
+    """The current prompt and tools, where the providers look for them."""
     system = current_system_message(messages)
     if system["content"]:
-        # Where the providers look for the prompt.
         system["sections"] = {"": system["content"], **system["sections"]}
-    others = [message for message in messages if message["role"] != "system"]
-    return [system, *others]
+    return system
 
 
-def _messages(branch: list[Entry]) -> list[Message]:
+def for_provider(message: AgentMessage) -> Message:
+    """Providers know nothing of custom messages. As in pi, the user speaks."""
+    if message["role"] == "custom":
+        return _user(message["content"], message["timestamp"])
+    return message
+
+
+def _messages(branch: list[Entry]) -> list[AgentMessage]:
     """The messages of the entries that are still part of the context."""
     selected, kept = branch, list[Entry]()
     places = [i for i, e in enumerate(branch) if e.get("type") == "compaction"]
@@ -157,7 +164,7 @@ def _messages(branch: list[Entry]) -> list[Message]:
         if entry.get("type") == "context_edit" and "replacement" in entry:
             edits[str(entry.get("targetId"))] = entry["replacement"]
 
-    messages: list[Message] = []
+    messages: list[AgentMessage] = []
     for index, entry in enumerate(selected):
         edit = edits.get(entry["id"], {})
         if edit is None:
@@ -181,7 +188,9 @@ def _raw_messages(entry: Entry) -> list[Entry]:
         case "message":
             return [_object(entry.get("message"))]
         case "custom_message":
-            return [{"role": "custom", "content": entry.get("content")}]
+            names = ("customType", "content", "display", "details")
+            fields = {name: entry[name] for name in names if name in entry}
+            return [{"role": "custom", **fields}]
         case "branch_summary" if entry.get("summary"):
             return [{"role": "branchSummary", "summary": entry["summary"]}]
         case "compaction":
@@ -190,7 +199,7 @@ def _raw_messages(entry: Entry) -> list[Entry]:
     return []
 
 
-def _message(raw: Entry) -> Message | None:
+def _message(raw: Entry) -> AgentMessage | None:
     """The message with everything that ppi relies on, or None if it is not for models."""
     content = raw.get("content")
     timestamp = _count(raw.get("timestamp"))
@@ -217,11 +226,20 @@ def _message(raw: Entry) -> Message | None:
                 "timestamp": timestamp,
             }
             return system
-        case "user" | "custom":
-            return _user(
-                _texts(content, "(image omitted: model does not support images)"),
-                timestamp,
-            )
+        case "user" | "custom" as role:
+            texts = _texts(content, "(image omitted: model does not support images)")
+            if role == "user":
+                return _user(texts, timestamp)
+            custom: CustomMessage = {
+                "role": "custom",
+                "customType": _text(raw.get("customType")),
+                "content": texts,
+                "display": raw.get("display") is True,
+                "timestamp": timestamp,
+            }
+            if "details" in raw:
+                custom["details"] = raw["details"]
+            return custom
         case "bashExecution" if not raw.get("excludeFromContext"):
             return _user([_block(_shell_text(raw))], timestamp)
         case "branchSummary":
@@ -270,13 +288,13 @@ def _message(raw: Entry) -> Message | None:
     return None
 
 
-def _valid(messages: list[Message]) -> list[Message]:
+def _valid(messages: list[AgentMessage]) -> list[AgentMessage]:
     """The conversation as every provider accepts it, with the prompt at its start.
 
     An ID stands for one call only, and results directly follow the answer with their
     call. A result without one, for example because an edit removed it, is left out.
     """
-    result: list[Message] = []
+    result: list[AgentMessage] = []
     used: set[str] = set()
     calls: list[tuple[str, str]] = []
     place = 0

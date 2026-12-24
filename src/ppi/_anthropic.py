@@ -13,6 +13,7 @@ import httpx
 from ppi._http import (
     ABORTED,
     FAILURES,
+    Prepare,
     ProviderError,
     check_address,
     events,
@@ -38,7 +39,11 @@ MAX_TOKENS = 32_000
 
 
 async def stream(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -59,7 +64,7 @@ async def stream(
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages)) as replies:
+        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
                 kind = event["type"]
@@ -131,7 +136,11 @@ async def stream(
 
 
 def _events(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
     request: dict[str, object] = {
@@ -164,6 +173,7 @@ def _events(
         f"{address(model)[0].rstrip('/')}/v1/messages",
         {"x-api-key": key, "anthropic-version": "2026-10-21"},
         request,
+        prepare,
     )
 
 

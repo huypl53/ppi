@@ -48,6 +48,10 @@ _Avoid_: Permission, sandbox
 A message sent while the agent works, which the model gets before its next answer.
 _Avoid_: Interrupt, interjection
 
+**Custom Message**:
+A message from an **Extension**, which the model reads as if the user had sent it. A user interface may hide it.
+_Avoid_: Extension message, system message, note
+
 **Follow-up Message**:
 A message sent while the agent works, which waits until the agent would otherwise stop.
 _Avoid_: Next prompt, pending prompt

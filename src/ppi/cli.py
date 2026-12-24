@@ -13,6 +13,7 @@ from typing import NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
+    AssistantMessage,
     ExtensionError,
     PpiError,
     SessionInfo,
@@ -337,15 +338,19 @@ async def _run_prompt(
     extensions: list[str],
 ) -> int:
     unloaded: list[ExtensionError] = []
+    answers: list[AssistantMessage] = []
 
     def report(error: ExtensionError) -> None:
         _report(str(error))
         if error.event is None:
             unloaded.append(error)
 
-    def note_start(event: AgentEvent) -> None:
-        if event["type"] == "message_end" and event["message"]["role"] == "user":
-            unused.clear()
+    def note(event: AgentEvent) -> None:
+        if event["type"] == "message_end":
+            if event["message"]["role"] in ("user", "assistant"):
+                unused.clear()
+            if event["message"]["role"] == "assistant":
+                answers.append(event["message"])
 
     if isinstance(source, Path | None):
         session_file = source
@@ -379,15 +384,16 @@ async def _run_prompt(
                 "conversation goes on without them."
             )
         session.subscribe(partial(_print_event, answer))
-        session.subscribe(note_start)
+        session.subscribe(note)
         await session.prompt(prompt)
-        last = session.messages[-1]
         if show_usage:
             print(
                 _describe(session.usage, session.model.cost is not None),
                 file=sys.stderr,
             )
-    if last["role"] == "assistant":
+    # There is none if an extension took care of the prompt.
+    if answers:
+        last = answers[-1]
         if last["stopReason"] in ("error", "aborted"):
             _report(last.get("errorMessage", ""))
             return 1

@@ -710,7 +710,7 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
         ("raise SystemExit(2)", "it tried to exit with status 2"),
         (
             "pi.on('tool_cal')",
-            'There is no event "tool_cal". The events are: tool_call',
+            'There is no event "tool_cal". The events are: session_start',
         ),
         (
             "pi.register_tool(lambda: 1, description='x')",

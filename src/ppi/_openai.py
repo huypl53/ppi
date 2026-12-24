@@ -10,7 +10,15 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._http import ABORTED, FAILURES, ProviderError, events, explain, with_arguments
+from ppi._http import (
+    ABORTED,
+    FAILURES,
+    Prepare,
+    ProviderError,
+    events,
+    explain,
+    with_arguments,
+)
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
@@ -53,7 +61,11 @@ class _Call:
 
 
 async def stream(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -73,7 +85,7 @@ async def stream(
     finish_reason = None
     calls: list[_Call] = []
     try:
-        async with aclosing(_chunks(client, key, model, messages)) as chunks:
+        async with aclosing(_chunks(client, key, model, messages, prepare)) as chunks:
             # Read past the finish reason to the end: the usage comes after it.
             async for chunk in chunks:
                 if error := chunk.get("error"):
@@ -144,7 +156,11 @@ async def stream(
 
 
 def _chunks(
-    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
+    client: httpx.AsyncClient,
+    key: str,
+    model: Model,
+    messages: list[Message],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     request: dict[str, object] = {
         "model": model.id,
@@ -172,6 +188,7 @@ def _chunks(
         f"{model.base_url}/chat/completions",
         {"Authorization": f"Bearer {key}"} if key else {},
         request,
+        prepare,
     )
 
 

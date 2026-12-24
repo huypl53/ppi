@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ppi._http import check_address
 from ppi._types import (
+    AgentMessage,
     AssistantMessage,
     Cost,
     Message,
@@ -434,7 +435,7 @@ def _short_id(id_: str) -> str:
     return re.sub("[^a-zA-Z0-9_-]", "_", id_)[:31] + "_" + digest
 
 
-def with_unique_ids(answer: Message, earlier: list[Message]) -> Message:
+def with_unique_ids(answer: AgentMessage, earlier: list[AgentMessage]) -> AgentMessage:
     """Give each tool call an ID that no other call has, here or in any request."""
     if answer["role"] != "assistant":
         return answer
