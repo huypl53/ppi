@@ -13,7 +13,7 @@ from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
 from ppi_launcher import normal_name
-from ppi_launcher._contents import contents
+from ppi_launcher._contents import declared
 
 _BESIDE = {
     *("__init__", "__main__", "setup", "conftest"),
@@ -52,7 +52,7 @@ def hidden_code(environment: Path) -> str | None:
     ignores_case = (site.parent / "SITE-PACKAGES").exists()
     parts: dict[str, list[_Part]] = {}
     packages = sorted(distributions(path=[str(site)]), key=lambda one: one.name)
-    entries = [entry.value for package in packages for entry in contents(package)]
+    entries = [entry.value for package in packages for entry in declared(package)]
     # A value can be wrong, which is explained later.
     names = [re.match(r"\w+", value) for value in ("ppi", "ppi_launcher", *entries)]
     vital = {name[0].casefold() for name in names if name}
