@@ -724,11 +724,13 @@ def test_what_extensions_print_is_shown_above_the_prompt(server: FakeServer) -> 
         assert "loading?[2J\nppi" in window.text
         window.type("Go\rdraft")
         window.wait("Done")
+        # It comes a bit later, before or after the answer.
+        window.wait("no newline\n")
         shown = window.wait_until_idle()
         assert "child\nproblem\n" in shown
         # Not the keys of the user.
         assert "✗ ask\n  EOF" in shown
-        assert "Done\n\n> draft\nanthropic" in shown
+        assert "\n\n> draft\nanthropic" in shown
         time.sleep(STOP)
         window.type(CTRL_C + CTRL_C)
         assert window.leave() == 0
