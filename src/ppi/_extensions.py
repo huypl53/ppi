@@ -1060,7 +1060,8 @@ class ExtensionHost:
         if isinstance(source, ExtensionFile):
             name = source.name
         elif isinstance(source, EntryPoint):
-            package = f"{source.dist.name}:" if source.dist else ""
+            dist = source.dist
+            package = f"{_audit.package_identity(dist)[0]}:" if dist else ""
             name = f"{package}{source.name}"
         else:
             code = _audit.code_of(source)

@@ -6,7 +6,6 @@ import py_compile
 import stat
 import subprocess
 from collections.abc import Callable
-from importlib.metadata import EntryPoint
 from pathlib import Path
 from typing import Any
 
@@ -15,6 +14,7 @@ from fake_server import FakeServer, anthropic_reply, openai_reply
 from test_cli import run
 from test_interactive import CTRL_C, PPI, opened, started
 from test_resume import user, write
+from wheels import put_package
 
 from ppi import (
     PpiError,
@@ -82,11 +82,15 @@ async def test_sdk_loads_in_order(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    make(tmp_path / "installed" / "ppi_test_package.py", leaves("package"))
-    monkeypatch.syspath_prepend(tmp_path / "installed")
-    package = EntryPoint("one", "ppi_test_package:extension", "ppi.extensions")
+    files = {"ppi_test_package.py": leaves("package")}
+    entry = "[ppi.extensions]\none = ppi_test_package:extension\n"
+    folder = put_package(tmp_path / "installed", "ppi-test", files, entry)
+    monkeypatch.syspath_prepend(folder)
     async with await create_agent_session(
-        extensions=[one_of_each], discover=True, trust_project=True, packages=[package]
+        extensions=[one_of_each],
+        discover=True,
+        trust_project=True,
+        packages=["ppi-test"],
     ):
         assert notes() == ["given.py", "b.py", "c/__init__.py", "a.py", "package"]
 

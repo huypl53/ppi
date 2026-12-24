@@ -6,7 +6,6 @@ import json
 import re
 import sys
 from collections.abc import Iterator
-from importlib.metadata import EntryPoint
 from importlib.util import resolve_name
 from pathlib import Path
 from typing import Any
@@ -17,6 +16,7 @@ from test_cli import run
 from test_extension_events import until
 from test_extension_ui import User
 from test_interactive import opened
+from wheels import put_package
 
 import ppi
 from ppi import (
@@ -148,14 +148,15 @@ async def test_it_loads_once_and_after_all_others(
         "    @pi.register_tool\n"
         "    def delegate(): 'Of the package.'\n"
     )
-    put(tmp_path / "installed" / "ppi_test_other.py", code)
-    monkeypatch.syspath_prepend(tmp_path / "installed")
-    package = EntryPoint("other", "ppi_test_other:extension", "ppi.extensions")
+    entry = "[ppi.extensions]\nother = ppi_test_other:extension\n"
+    files = {"ppi_test_other.py": code}
+    folder = put_package(tmp_path / "installed", "pack", files, entry)
+    monkeypatch.syspath_prepend(folder)
     server.reply(*anthropic_reply("Hello"))
     async with await create_agent_session(
-        extensions=["builtin:sample"], settings=ON, packages=[package]
+        extensions=["builtin:sample"], settings=ON, packages=["pack"]
     ) as session:
-        assert session.extensions == ["other", "builtin:sample"]
+        assert session.extensions == ["pack:other", "builtin:sample"]
         await session.prompt("Hi")
     (tool,) = (t for t in server.requests[0].body["tools"] if t["name"] == "delegate")
     assert tool["description"] == "Of the package."
@@ -352,7 +353,7 @@ def is_ours(module: str) -> bool:
         "from ppi import *",
         "from ppi._session import AgentSession",
         "from ppi.interactive import Dialogs",
-        "from ppi_launcher._managed import package_extensions",
+        "from ppi_launcher._managed import installed_packages",
         "from ... import _session",
         "from ..._session import AgentSession",
         "def extension(pi):\n    from ppi import _session",

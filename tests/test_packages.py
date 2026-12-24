@@ -263,7 +263,7 @@ def test_other_settings_their_link_and_permissions_are_kept(
         ({"needs": '"pydantic<2"'}, "ppi-agent"),
         ({"code": "import missing_module"}, "No module named 'missing_module'"),
         ({"code": "raise SystemExit(0)"}, "SystemExit"),
-        ({"code": "import os; os._exit(0)"}, "was not installed"),
+        ({"code": "import os; os._exit(0)"}, "ended the process"),
         ({"code": "extension = 1"}, "is not a function"),
         ({"entry": ""}, "ppi.extensions"),
         ({"entry": ENTRY + 'bad = "missing_module:extension"'}, "bad/pyproject.toml"),
@@ -428,7 +428,8 @@ def test_help_and_version_work_without_the_packages(
         for args in (["-p", "Hi", "--name=--help"], ["-p", "--", "--version"]):
             result = run(*args)
             assert (result.returncode, result.stdout) == (1, "")
-            assert "settings.json" in result.stderr
+            assert ("settings.json" in result.stderr) == (packages == "text")
+            assert ("ppi remove" in result.stderr) == (packages != "text")
 
 
 def test_a_name_that_stdout_cannot_show(
@@ -566,8 +567,7 @@ def test_a_package_whose_directory_disappears_is_named(
     package.rename(tmp_path / "elsewhere")
     for result in (run("-p", "Hi"), install(make_package(tmp_path / "one", "one"))):
         assert (result.returncode, result.stdout) == (1, "")
-        assert str(package) in result.stderr
-        assert "settings.json" in result.stderr
+        assert f"ppi remove {package}\n" in result.stderr
     assert server.requests == []
     (ppi_home / "settings.json").write_text("{}", "utf-8")
     server.reply(*anthropic_reply("Hello"))
@@ -592,7 +592,7 @@ def test_an_edited_list_and_another_agent_get_a_new_environment(
     result = run("-p", "Hi")
     assert (result.returncode, result.stdout) == (1, "")
     assert "missing_module" in result.stderr
-    assert f'"packages" in {ppi_home / "settings.json"}' in result.stderr
+    assert f"  ppi remove {bad}\n" in result.stderr
     (ppi_home / "settings.json").write_text(text, "utf-8")
     assert Path(use(server, "words")).is_relative_to(SOURCES)
 
