@@ -3,6 +3,7 @@ import asyncio
 import io
 import json
 import os
+import re
 import signal
 import sys
 import traceback
@@ -11,7 +12,7 @@ from contextlib import suppress
 from functools import partial
 from importlib.metadata import EntryPoint, version
 from pathlib import Path
-from typing import NoReturn, TextIO, get_args
+from typing import TYPE_CHECKING, NoReturn, TextIO, get_args
 
 from ppi import (
     AgentEvent,
@@ -32,8 +33,16 @@ from ppi import (
 )
 from ppi_launcher._managed import package_extensions
 
+if TYPE_CHECKING:
+    from ppi.interactive import Terminal
+
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
+
+_CONTROL = re.compile(
+    r"\x1b\[[0-9;:]*m|"
+    r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
+)
 
 
 def main() -> int:
@@ -140,17 +149,27 @@ def main() -> int:
         if not args.prompt:
             parser.error("--mode json needs a prompt")
         args.print = True
-    if len(sys.argv) == 1:
-        parser.print_help()
-        return 0
-    if not (args.print and args.prompt):
+    interactive = not args.print and args.prompt is None
+    if not interactive and not (args.print and args.prompt):
         parser.error("-p and a prompt must be given together")
+    if interactive and not _has_terminal():
+        parser.error(
+            "a conversation needs a terminal for its input and output. Without one, "
+            'ask a single question: ppi -p "..."'
+        )
     # A character that stdout cannot show must not end the run and lose the answer.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
+    extensions = [*args.extensions, *package_extensions()]
+    terminal = None
     try:
         source = _session(args)
+        if interactive and answer:
+            # Here, because `ppi -p` does not need it and should start fast.
+            from ppi.interactive import Terminal
+
+            terminal = Terminal(answer)
     except PpiError as error:
         _report(str(error))
         return 1
@@ -160,14 +179,15 @@ def main() -> int:
     asyncio.run(
         _answer_and_exit(
             _print_answer(
-                args.prompt,
+                args.prompt or "",
                 answer,
+                terminal,
                 source=source,
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
-                extensions=[*args.extensions, *package_extensions()],
+                extensions=extensions,
                 as_json=args.mode == "json",
                 tools=args.tools,
                 thinking_level=args.thinking,
@@ -200,6 +220,12 @@ async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
         with suppress(OSError, ValueError):
             stream.flush()
     os._exit(status)
+
+
+def _has_terminal() -> bool:
+    streams = (sys.stdin, sys.stdout)
+    can_move_cursor = os.environ.get("TERM") != "dumb"
+    return can_move_cursor and all(stream and stream.isatty() for stream in streams)
 
 
 def _reserve_stdout() -> TextIO | None:
@@ -290,17 +316,23 @@ def _title(info: SessionInfo) -> str:
 
 def _one_line(text: str) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    return _printable(" ".join(text[:500].split())[:80])
+    return printable(" ".join(text[:500].split())[:80])
 
 
-def _printable(text: str) -> str:
-    return "".join(char if char.isprintable() else "?" for char in text)
+def printable(text: str) -> str:
+    """The text without anything that could control the terminal.
+
+    Colours are dropped. All else becomes visible, also what would show the text in
+    another order than it has.
+    """
+    text = text.replace("\r\n", "\n").replace("\r", "\n")
+    return _CONTROL.sub(lambda match: "" if len(match[0]) > 1 else "?", text)
 
 
 def _report(text: str) -> None:
     """Show an error or a warning, which can quote a server or an imported file."""
     try:
-        print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+        print(printable(text), file=sys.stderr)
     except OSError:
         # Nobody can read it, which must not end the run. Python would fail again when it
         # flushes stderr at exit.
@@ -325,6 +357,7 @@ def _choose(what: str, options: list[str]) -> int:
 async def _print_answer(
     prompt: str,
     answer: TextIO | None,
+    terminal: "Terminal | None",
     *,
     source: Path | Callable[[], Path] | None,
     name: str | None,
@@ -360,7 +393,15 @@ async def _print_answer(
 
     def force(*_: object) -> None:
         discard()
-        _die(received[0])
+        signal.signal(signal.SIGALRM, lambda *_: _die(received[0]))
+        if terminal:
+            # Nobody may read what it writes.
+            signal.setitimer(signal.ITIMER_REAL, STUCK_SECONDS)
+        try:
+            if terminal:
+                terminal.close()
+        finally:
+            _die(received[0])
 
     def stop() -> None:
         signal.setitimer(signal.ITIMER_REAL, 0)
@@ -385,6 +426,7 @@ async def _print_answer(
         return await _run_prompt(
             prompt,
             answer,
+            terminal,
             source=source,
             unused=unused,
             name=name,
@@ -402,6 +444,8 @@ async def _print_answer(
             raise
     finally:
         discard()
+        if terminal:
+            terminal.close()
         signal.setitimer(signal.ITIMER_REAL, 0)
         for number in numbers:
             loop.remove_signal_handler(number)
@@ -420,6 +464,7 @@ def _die(number: int) -> NoReturn:
 async def _run_prompt(
     prompt: str,
     answer: TextIO | None,
+    terminal: "Terminal | None",
     *,
     source: Path | Callable[[], Path] | None,
     unused: list[Path],
@@ -480,8 +525,8 @@ async def _run_prompt(
             return 1
         if name is not None:
             session.set_name(name)
-        first = session.model
-        _warn_about_prices(first)
+        warned: set[str] = set()
+        _warn_about_prices(session.model, warned)
         if session.lost_lines:
             _report(
                 f"Warning: the last {session.lost_lines} line(s) of "
@@ -498,17 +543,29 @@ async def _run_prompt(
             waiting, early = early, None
             for event in waiting or []:
                 write(event)
-        else:
+        elif not terminal:
             session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
-        # An extension may have started one of its own.
-        await session.wait_for_idle()
-        await session.prompt(prompt)
-        if session.model != first:
-            # An extension chose another one.
-            _warn_about_prices(session.model)
+
+        def check_model(event: AgentEvent) -> None:
+            # An extension can choose another one at any time. Not in the middle of an
+            # answer, because the warning would be part of its text.
+            if event["type"] == "message_end":
+                _warn_about_prices(session.model, warned)
+
+        session.subscribe(check_model)
+        if terminal:
+            from ppi.interactive import Conversation
+
+            status = await Conversation(terminal, session).run()
+        else:
+            # An extension may have started one of its own.
+            await session.wait_for_idle()
+            await session.prompt(prompt)
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
+        if terminal:
+            return status
     # There is none if an extension took care of the prompt.
     if answers:
         last = answers[-1]
@@ -571,10 +628,12 @@ def _write(answer: TextIO | None, text: str) -> None:
         raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
 
 
-def _warn_about_prices(model: Model) -> None:
-    if model.cost is None:
+def _warn_about_prices(model: Model, warned: set[str]) -> None:
+    name = f"{model.provider}/{model.id}"
+    if model.cost is None and name not in warned:
+        warned.add(name)
         _report(
-            f"Warning: the prices of {model.provider}/{model.id} are not known, so its "
+            f"Warning: the prices of {name} are not known, so its "
             "cost is recorded as zero. Set them in ~/.ppi/settings.json, or in the "
             "extension that adds the provider."
         )
