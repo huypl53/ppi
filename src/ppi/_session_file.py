@@ -248,7 +248,7 @@ class SessionFile:
     def exists(self) -> bool:
         return self._descriptor is not None
 
-    def append(self, kind: str, *, save: bool = True, **fields: object) -> str:
+    def append(self, kind: str, /, *, save: bool = True, **fields: object) -> str:
         """Add an entry after the last one, and return its ID.
 
         Without `save` it waits for the next save.

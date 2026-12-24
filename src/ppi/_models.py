@@ -4,10 +4,10 @@ import hashlib
 import json
 import math
 import re
-from collections.abc import Iterable, Mapping
-from dataclasses import dataclass, replace
+from collections.abc import Callable, Iterable, Mapping
+from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict
 from uuid import uuid4
 
 from ppi._http import check_address
@@ -22,6 +22,9 @@ from ppi._types import (
     ThinkingLevel,
     Usage,
 )
+
+if TYPE_CHECKING:
+    from ppi._custom import StreamFunction
 
 
 class Rates(TypedDict):
@@ -56,7 +59,12 @@ class Model:
     max_tokens: int | None = None
     cost: ModelCost | None = None
     api: str = "openai-completions"
-    """Or "openai-responses" or "anthropic-messages"."""
+    """Or "openai-responses" or "anthropic-messages", or what the extension calls it that
+    streams the replies."""
+    stream_simple: "StreamFunction | None" = field(default=None, repr=False)
+    """Of the extension that does so."""
+    has_registered_address: bool = field(default=False, repr=False)
+    """Whether the address comes from an extension."""
 
     @property
     def is_known(self) -> bool:
@@ -66,6 +74,8 @@ class Model:
     @property
     def address_setting(self) -> str:
         """What to check if the address does not work."""
+        if self.has_registered_address:
+            return f"{self.provider}'s baseUrl"
         built_in = _PROVIDERS.get(self.provider)
         if built_in and built_in.base_url == self.base_url:
             return f"the address {self.base_url}"
@@ -150,7 +160,9 @@ class Models:
         self._known: dict[tuple[str, str], Model] = {}
         configured = _object(self._settings.get("providers", {}), "providers")
         for name, value in configured.items():
-            self._providers[name] = _provider(name, value)
+            self._providers[name] = _provider(
+                name, value, self._providers.get(name) or Model(name, "", "")
+            )
         for name, provider in self._providers.items():
             for id_, (window, limit, prices) in _TABLE.get(name, {}).items():
                 self._known[name, id_] = replace(
@@ -162,6 +174,71 @@ class Models:
                 )
         for name, value in configured.items():
             self._add_models(name, _object(value, f"providers.{name}"))
+        self._unregistered = dict(self._providers), dict(self._known)
+
+    def registration(
+        self,
+        name: str,
+        config: Mapping[str, object],
+        stream_simple: "StreamFunction | None",
+    ) -> Callable[[], None]:
+        """Check the provider of an extension, and return the function that adds it.
+
+        It changes what is built in or set, and not what another extension registered:
+        the key of one could go to the address of the other.
+        """
+        if not (isinstance(name, str) and name):
+            raise SettingsError("A provider needs a name.")
+        settings = _object(config, f"providers.{name}")
+        accepted = ("baseUrl", "apiKey", "api", "models")
+        if unknown := [key for key in settings if key not in accepted]:
+            raise SettingsError(
+                f"providers.{name} cannot have {', '.join(unknown)}, only "
+                f"{', '.join(accepted)}."
+            )
+        if stream_simple is not None and not callable(stream_simple):
+            raise TypeError(f"stream_simple must be a function, not {stream_simple!r}")
+        providers, known = self._unregistered
+        provider = _provider(
+            name,
+            settings,
+            providers.get(name) or Model(name, "", ""),
+            by_extension=True,
+            stream_simple=stream_simple,
+        )
+        # Built like the others, but not in use yet.
+        new = Models({})
+        new._providers = {name: provider}
+        new._known = {}
+        if "models" in settings:
+            new._add_models(name, settings)
+        else:
+            new._known = {
+                key: replace(
+                    model,
+                    base_url=provider.base_url,
+                    key_variable=provider.key_variable,
+                    api=provider.api,
+                    stream_simple=stream_simple,
+                    has_registered_address=provider.has_registered_address,
+                )
+                for key, model in known.items()
+                if model.provider == name
+            }
+
+        def add() -> None:
+            self._providers |= new._providers
+            others = {k: m for k, m in self._known.items() if m.provider != name}
+            self._known = others | new._known
+
+        return add
+
+    def known(self) -> list[Model]:
+        return list(self._known.values())
+
+    def renewed(self, model: Model) -> Model:
+        """The model as its provider has it now."""
+        return self._model(model.provider, model.id)
 
     def _add_models(self, provider: str, settings: dict[str, object]) -> None:
         where = f"providers.{provider}.models"
@@ -245,22 +322,45 @@ def load_settings() -> dict[str, object]:
     return settings
 
 
-def _provider(name: str, value: object) -> Model:
+def _provider(
+    name: str,
+    value: object,
+    provider: Model,
+    *,
+    by_extension: bool = False,
+    stream_simple: "StreamFunction | None" = None,
+) -> Model:
+    """What the value makes of a provider."""
     where = f"providers.{name}"
     settings = _object(value, where)
-    provider = _PROVIDERS.get(name) or Model(name, "", "")
     api = settings.get("api", provider.api)
     accepted = ["openai-completions", "openai-responses"]
     if name == "anthropic":
         accepted = ["anthropic-messages"]
-    if not (isinstance(api, str) and api in accepted):
+    elif by_extension:
+        accepted.append("anthropic-messages")
+    if stream_simple:
+        api = settings.get("api")
+        if not (isinstance(api, str) and api):
+            raise SettingsError(
+                f"{where}.api must name the protocol that stream_simple speaks, such as "
+                f'"{name}-chat". The session records it with each answer.'
+            )
+    elif not (isinstance(api, str) and api in accepted):
         options = " or ".join(f'"{option}"' for option in accepted)
         raise SettingsError(f"{where}.api must be {options}.")
     base_url = settings.get("baseUrl", provider.base_url)
     if not isinstance(base_url, str):
         raise SettingsError(f"{where}.baseUrl must be text.")
-    check_address(base_url, f"{where}.baseUrl")
-    provider = replace(provider, base_url=base_url.rstrip("/"), api=api)
+    if base_url or not stream_simple:
+        check_address(base_url, f"{where}.baseUrl")
+    provider = replace(
+        provider,
+        base_url=base_url.rstrip("/"),
+        api=api,
+        stream_simple=stream_simple,
+        has_registered_address=by_extension and ("baseUrl" in settings or not base_url),
+    )
     if "apiKey" in settings:
         key = settings["apiKey"]
         # Never quote the value: it may be a key.
@@ -443,7 +543,7 @@ def _sent_id(id_: str, api: str, model: Model, is_foreign: bool) -> str:
     own = _own_id(id_, api)
     if is_foreign:
         return _call_id(own, model)
-    if model.api == "openai-completions":
+    if model.api == "openai-completions" or model.stream_simple:
         # Only OpenAI has a rule. The other servers accept what they gave.
         return id_
     return _call_id(own, model) + id_.removeprefix(own)

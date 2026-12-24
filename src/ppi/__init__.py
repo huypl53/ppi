@@ -1,8 +1,10 @@
 """A small terminal coding agent, extended through Python extensions and packages."""
 
 from ppi._contract import ExtensionContext, ToolContext
+from ppi._custom import StreamRequest
 from ppi._extensions import EventBus, Extension, ExtensionAPI
 from ppi._models import Model, ModelCost, load_settings
+from ppi._providers import ModelRegistry
 from ppi._session import AgentSession, create_agent_session
 from ppi._session_file import (
     ReadonlySession,
@@ -47,6 +49,7 @@ from ppi._types import (
     SessionShutdownEvent,
     SessionStartEvent,
     SettingsError,
+    StreamEvent,
     SystemMessage,
     TextContent,
     ThinkingContent,
@@ -65,6 +68,7 @@ from ppi._types import (
     TurnEndEvent,
     TurnStartEvent,
     Usage,
+    UsageRecord,
     UserMessage,
 )
 
@@ -100,6 +104,7 @@ __all__ = [
     "Model",
     "ModelCost",
     "ModelNotFoundError",
+    "ModelRegistry",
     "NewCustomMessage",
     "PpiError",
     "QueuedMessages",
@@ -111,6 +116,8 @@ __all__ = [
     "SessionShutdownEvent",
     "SessionStartEvent",
     "SettingsError",
+    "StreamEvent",
+    "StreamRequest",
     "SystemMessage",
     "TextContent",
     "ThinkingContent",
@@ -130,6 +137,7 @@ __all__ = [
     "TurnEndEvent",
     "TurnStartEvent",
     "Usage",
+    "UsageRecord",
     "UserMessage",
     "create_agent_session",
     "fork_session",

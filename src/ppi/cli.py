@@ -17,6 +17,7 @@ from ppi import (
     AgentEvent,
     AssistantMessage,
     ExtensionError,
+    Model,
     PpiError,
     SessionInfo,
     ThinkingLevel,
@@ -479,12 +480,8 @@ async def _run_prompt(
             return 1
         if name is not None:
             session.set_name(name)
-        if session.model.cost is None:
-            _report(
-                f"Warning: the prices of {session.model.provider}/{session.model.id} "
-                "are not known, so its cost is recorded as zero. Set them in "
-                "~/.ppi/settings.json."
-            )
+        first = session.model
+        _warn_about_prices(first)
         if session.lost_lines:
             _report(
                 f"Warning: the last {session.lost_lines} line(s) of "
@@ -507,6 +504,9 @@ async def _run_prompt(
         # An extension may have started one of its own.
         await session.wait_for_idle()
         await session.prompt(prompt)
+        if session.model != first:
+            # An extension chose another one.
+            _warn_about_prices(session.model)
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
     # There is none if an extension took care of the prompt.
@@ -569,6 +569,15 @@ def _write(answer: TextIO | None, text: str) -> None:
         raise
     except OSError as error:
         raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
+
+
+def _warn_about_prices(model: Model) -> None:
+    if model.cost is None:
+        _report(
+            f"Warning: the prices of {model.provider}/{model.id} are not known, so its "
+            "cost is recorded as zero. Set them in ~/.ppi/settings.json, or in the "
+            "extension that adds the provider."
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

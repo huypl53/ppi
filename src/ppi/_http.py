@@ -4,6 +4,7 @@ import json
 import math
 import os
 import re
+import urllib.parse
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any, Literal
@@ -351,9 +352,12 @@ def quote(words: object, key: str) -> str:
 
 def without_key(text: str, key: str) -> str:
     """Some servers quote the key they reject, and sessions store the error."""
-    # JSON and repr() put backslashes before some characters.
-    pattern = r"\\*".join(map(re.escape, key))
-    return re.sub(pattern, "[API key]", text) if key else text
+    if not key:
+        return text
+    # JSON and repr() put backslashes before some characters, and URLs encode them.
+    forms = (key, urllib.parse.quote(key, safe=""))
+    pattern = "|".join(r"\\*".join(map(re.escape, form)) for form in forms)
+    return re.sub(pattern, "[API key]", text)
 
 
 def with_arguments(call: ToolCall, text: str) -> ToolCall:
