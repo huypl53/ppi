@@ -241,6 +241,23 @@ def openai_reply(
     ]
 
 
+def openai_tools(
+    *deltas: list[dict[str, Any]], finish_reason: str = "tool_calls"
+) -> list[str | Barrier]:
+    """An answer that calls tools, with one chunk for each list of partial calls."""
+    start, *_, stop, usage, done = openai_reply("", finish_reason=finish_reason)
+    chunks = [openai_chunk({"tool_calls": delta}) for delta in deltas]
+    return [start, *chunks, stop, usage, done]
+
+
+def openai_call(
+    name: str | None = None, arguments: object = "", **more: Any
+) -> dict[str, Any]:
+    """A call, or the next part of one if it has no name."""
+    function = {"arguments": arguments} | ({"name": name} if name else {})
+    return {"type": "function", "function": function} | more
+
+
 def anthropic_tools(
     *calls: tuple[str, dict[str, Any] | str],
     stop_reason: str = "tool_use",

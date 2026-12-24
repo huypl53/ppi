@@ -1,5 +1,6 @@
 import asyncio
 import json
+import re
 from pathlib import Path
 from typing import Any
 
@@ -13,8 +14,11 @@ from fake_server import (
     anthropic_reply,
     anthropic_stop,
     anthropic_text,
+    anthropic_tools,
+    openai_call,
     openai_chunk,
     openai_reply,
+    openai_tools,
     sse,
 )
 from test_cli import run
@@ -27,6 +31,7 @@ from ppi import (
     SessionClosedError,
     SessionFileError,
     SettingsError,
+    ToolResultMessage,
     create_agent_session,
     load_settings,
 )
@@ -116,6 +121,11 @@ async def test_openai_compatible_endpoint_streams_an_answer(
         {"role": "assistant", "content": "Hello"},
         {"role": "user", "content": [{"type": "text", "text": "Leave"}]},
     ]
+    read, bash = request.body.pop("tools")
+    assert bash["function"]["name"] == "bash"
+    assert read["type"] == "function"
+    assert read["function"].keys() == {"name", "description", "parameters"}
+    assert read["function"]["parameters"]["required"] == ["path"]
     assert request.body == {
         "model": "local-1",
         "stream": True,
@@ -199,7 +209,7 @@ async def test_reasoning_and_the_model_that_answered_are_recorded(
         (200, ['data: {"error":"local-secret"}\n\n'], "error: [API key]"),
         (200, [openai_chunk({"content": "Half"})], "ended before the reply"),
         (200, openai_reply("", finish_reason="content_filter"), "content_filter"),
-        (200, openai_reply("", finish_reason="tool_calls"), "tool_calls"),
+        (200, openai_reply("", finish_reason="network_error"), "network_error"),
         (200, ["data: {oops\n\n"], "unexpected response"),
         (200, ["data: []\n\n"], "ended before the reply"),
         (200, ['{"choices":[]}'], "providers.local.baseUrl is an OpenAI-compatible"),
@@ -371,11 +381,13 @@ async def test_failed_switch_changes_nothing(
         session.set_model("local/other")
 
 
-async def test_switch_during_an_answer_applies_to_the_next_prompt(
+async def test_switch_during_a_prompt_applies_from_the_next_turn(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:
     barrier = Barrier()
-    server.reply(*openai_reply("Hel", barrier, "lo"))
+    call = openai_call("bash", '{"command": "echo hi"}', index=0, id="call_1")
+    start, *rest = openai_tools([call])
+    server.reply(start, barrier, *rest)
     server.reply(*anthropic_reply("Bye"))
     async with await create_agent_session(settings=settings) as session:
         prompt = asyncio.create_task(session.prompt("Hi"))
@@ -383,12 +395,13 @@ async def test_switch_during_an_answer_applies_to_the_next_prompt(
         session.set_model("claude-opus-5-6")
         barrier.release()
         await prompt
-        await session.prompt("Leave")
     models = [m["model"] for m in session.messages if m["role"] == "assistant"]
     assert models == ["local-1", "claude-opus-5-6"]
-    assert [request.path for request in server.requests] == [
-        *("/v1/chat/completions", "/v1/messages")
-    ]
+    first, second = server.requests
+    assert (first.path, second.path) == ("/v1/chat/completions", "/v1/messages")
+    assert first.headers["authorization"] == "Bearer local-secret"
+    assert second.headers["x-api-key"] == "dummy-key"
+    assert "local-secret" not in str(second)
 
 
 @pytest.mark.parametrize(
@@ -656,9 +669,9 @@ async def test_output_limit_leaves_room_for_the_input(
         server.requests[0].body["max_completion_tokens"],
         server.requests[1].body["max_tokens"],
     )
-    # The system prompt takes some of the room.
+    # The system prompt and the tools take some of the room.
     for limit in sent:
-        assert expected - 200 <= limit <= expected
+        assert expected - 600 <= limit <= expected
 
 
 async def test_output_limit_counts_what_the_last_answer_reported(
@@ -836,3 +849,343 @@ async def test_built_in_model_matches_pis_catalog(name: str) -> None:
     assert (model.context_window, model.max_tokens) == (window, limit)
     assert [model.cost[key] for key in names] == prices
     assert tiers == ([long] if long else [])
+
+
+@pytest.fixture
+def fruit(tmp_path: Path) -> None:
+    (tmp_path / "project" / "a.txt").write_text("Apple", encoding="utf-8")
+    (tmp_path / "project" / "b.txt").write_text("Banana", encoding="utf-8")
+
+
+READ_A, READ_B = ('{"path": "a.txt"}', '{"path": "b.txt"}')
+
+
+@pytest.mark.parametrize(
+    "deltas",
+    [
+        pytest.param(
+            [
+                [openai_call("read", index=0, id="one")],
+                [openai_call(None, READ_A[:9], index=0)],
+                [openai_call("read", index=1, id="two")],
+                [
+                    openai_call(None, READ_B[:4], index=1),
+                    openai_call(None, READ_A[9:], index=0),
+                ],
+                [openai_call(None, READ_B[4:], index=1)],
+            ],
+            id="split and mixed",
+        ),
+        pytest.param(
+            [
+                [
+                    openai_call("read", READ_A, index=0, id="one"),
+                    openai_call("read", READ_B, index=1, id="two"),
+                ]
+            ],
+            id="whole",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A[:5], id="one")],
+                [openai_call(None, READ_A[5:], id="one")],
+                [openai_call("read", READ_B[:5], id="two")],
+                [openai_call(None, READ_B[5:])],
+            ],
+            id="no index",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A[:5], index=0)],
+                [openai_call(None, READ_A[5:], index=0, id="")],
+                [openai_call("read", READ_B, index=1, id=None)],
+            ],
+            id="no ID",
+        ),
+        pytest.param(
+            [[openai_call("read", READ_A), openai_call("read", READ_B)]],
+            id="no ID and no index",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A, index=0, id="same")],
+                [openai_call("read", READ_B, index=1, id="same")],
+            ],
+            id="repeated ID",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", READ_A, index=0, id="one")],
+                [openai_call("read", READ_B, index=0, id="two")],
+            ],
+            id="repeated index",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", index=0)],
+                [openai_call(None, READ_A, index=0, id="late")],
+                [openai_call("read", READ_B, index=1, id="two")],
+            ],
+            id="ID comes later",
+        ),
+        pytest.param(
+            [
+                [openai_call("read", json.loads(READ_A), index=0, id="one")],
+                [openai_call("read", json.loads(READ_B), index=1, id="two")],
+            ],
+            id="arguments as an object",
+        ),
+    ],
+)
+@pytest.mark.parametrize("finish_reason", ["tool_calls", "stop"])
+@pytest.mark.usefixtures("fruit")
+async def test_tool_calls_work_however_a_server_sends_them(
+    server: FakeServer,
+    settings: dict[str, Any],
+    deltas: list[list[dict[str, Any]]],
+    finish_reason: str,
+) -> None:
+    server.reply(*openai_tools(*deltas, finish_reason=finish_reason))
+    # The same IDs come again in the next turn, as from a server that counts from zero.
+    server.reply(*openai_tools(*deltas, finish_reason=finish_reason))
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+    calls = [
+        block
+        for message in session.messages
+        if message["role"] == "assistant"
+        for block in message["content"]
+        if block["type"] == "toolCall"
+    ]
+    assert [call["arguments"] for call in calls] == [
+        *({"path": "a.txt"}, {"path": "b.txt"}),
+        *({"path": "a.txt"}, {"path": "b.txt"}),
+    ]
+    ids = [call["id"] for call in calls]
+    assert all(ids)
+    assert len(set(ids)) == 4
+    # An ID that can be kept is the server's own.
+    given = {call.get("id") for delta in deltas for call in delta} - {None, ""}
+    assert given <= set(ids)
+    assert [
+        (message["tool_call_id"], message["content"])
+        for message in server.requests[2].body["messages"]
+        if message["role"] == "tool"
+    ] == list(zip(ids, ["Apple", "Banana"] * 2, strict=True))
+
+
+async def test_tool_call_and_result_go_back_to_the_server(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    start, *rest = openai_tools([openai_call("bash", index=0, id="call_1")])
+    server.reply(start, openai_chunk({"reasoning_content": "Hm"}), *rest)
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+    answer, result = session.messages[2:4]
+    assert answer["role"] == "assistant"
+    assert answer["stopReason"] == "toolUse"
+    assert answer["content"][1] == {
+        **{"type": "toolCall", "id": "call_1", "name": "bash", "arguments": {}}
+    }
+    assert result["role"] == "toolResult"
+    assert server.requests[1].body["messages"][2:] == [
+        {
+            "role": "assistant",
+            "content": None,
+            "reasoning_content": "Hm",
+            "tool_calls": [
+                {
+                    "id": "call_1",
+                    "type": "function",
+                    "function": {"name": "bash", "arguments": "{}"},
+                }
+            ],
+        },
+        {
+            "role": "tool",
+            "tool_call_id": "call_1",
+            "content": result["content"][0]["text"],
+        },
+    ]
+
+
+@pytest.mark.parametrize(
+    "arguments",
+    [
+        *("", "  ", '{"path": ', "[]", '"text"', '{"path": NaN}', '{"path": 1e999}'),
+        *('{"path": 5}', '{"path": "a\nb"}', '{"path": "a"}{"path": "b"}'),
+        '{"path": ' + "[" * 2_000 + "]" * 2_000 + "}",
+        '{"path": ' + "[" * 9_985 + "]" * 9_985 + "}",
+        '{"path": "\\ud800"}',
+    ],
+)
+async def test_malformed_arguments_are_treated_as_with_anthropic(
+    server: FakeServer, settings: dict[str, Any], arguments: str
+) -> None:
+    server.reply(*openai_tools([openai_call("read", arguments, index=0, id="one")]))
+    server.reply(*openai_reply("Done"))
+    server.reply(*anthropic_tools(("read", arguments)))
+    server.reply(*anthropic_reply("Done"))
+    outcomes: list[tuple[dict[str, Any], ToolResultMessage]] = []
+    for model in ("local/local-1", "claude-opus-5-6"):
+        async with await create_agent_session(
+            model=model, settings=settings
+        ) as session:
+            await session.prompt("Go")
+            assert session.last_assistant_text == "Done"
+        answer, result = session.messages[2:4]
+        assert answer["role"] == "assistant"
+        assert result["role"] == "toolResult"
+        (call,) = answer["content"]
+        same = {"id": "", "toolCallId": "", "timestamp": 0, "durationMs": 0}
+        outcomes.append((dict(call) | same, result | same))  # ty: ignore[invalid-argument-type]
+    assert outcomes[0] == outcomes[1]
+    assert outcomes[0][1]["isError"]
+
+
+@pytest.mark.parametrize(
+    ("ending", "stop_reason"),
+    [
+        ([], "error"),
+        (['data: {"error":{"message":"Overloaded"}}\n\n'], "error"),
+        ([openai_chunk(finish_reason="length")], "length"),
+    ],
+)
+async def test_call_in_an_answer_that_broke_off_does_not_run(
+    server: FakeServer, settings: dict[str, Any], ending: list[str], stop_reason: str
+) -> None:
+    call = openai_call("bash", '{"command": "touch ran"}', index=0, id="call_1")
+    server.reply(openai_chunk({"tool_calls": [call]}), *ending)
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+        if stop_reason == "error":
+            await session.prompt("Again")
+        assert session.last_assistant_text == "Done"
+    answer = session.messages[2]
+    assert answer["role"] == "assistant"
+    assert answer["stopReason"] == stop_reason
+    # What did arrive is recorded.
+    (block,) = answer["content"]
+    assert block["type"] == "toolCall"
+    assert block["arguments"] == {"command": "touch ran"}
+    assert not await asyncio.to_thread(Path("ran").exists)
+    sent = [m["role"] for m in server.requests[1].body["messages"][1:]]
+    assert sent == (
+        ["user", "user"] if stop_reason == "error" else ["user", "assistant", "tool"]
+    )
+
+
+@pytest.mark.parametrize(
+    "id_",
+    ["call_1", "functions.bash:0", "x" * 41, "x" * 65, "call|item+/=", "chatcmpl-é"],
+)
+async def test_conversation_with_tools_goes_on_with_another_provider(
+    server: FakeServer, settings: dict[str, Any], id_: str
+) -> None:
+    calls = [
+        openai_call("bash", '{"command": "echo one"}', index=0, id=id_),
+        # Shortening or cleaning must not make two IDs the same.
+        openai_call("bash", '{"command": "echo two"}', index=1, id=id_ + "."),
+    ]
+    server.reply(*openai_tools(calls))
+    server.reply(*anthropic_tools(("bash", '{"command": "echo three"}')))
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+
+        def switch(event: AgentEvent) -> None:
+            if event["type"] == "turn_end" and event["toolResults"]:
+                other = session.model.provider == "local"
+                session.set_model("claude-opus-5-6" if other else "local-1")
+
+        session.subscribe(switch)
+        await session.prompt("Go")
+        assert session.last_assistant_text == "Done"
+
+    _, assistant, user = server.requests[1].body["messages"]
+    uses = [block["id"] for block in assistant["content"]]
+    assert uses == [block["tool_use_id"] for block in user["content"]]
+    assert len(set(uses)) == 2
+    assert all(re.fullmatch("[a-zA-Z0-9_-]{1,64}", use) for use in uses)
+    assert [b["input"]["command"] for b in assistant["content"]] == [
+        *("echo one", "echo two")
+    ]
+    assert [b["content"] for b in user["content"]] == ["one\n", "two\n"]
+
+    _, _, *sent = server.requests[2].body["messages"]
+    assert [message["role"] for message in sent] == [
+        *("assistant", "tool", "tool", "assistant", "tool")
+    ]
+    # Its own IDs go back unchanged to the provider that gave them.
+    assert [call["id"] for call in sent[0]["tool_calls"]] == [id_, id_ + "."]
+    assert [message["tool_call_id"] for message in sent[1:3]] == [id_, id_ + "."]
+    assert sent[3]["tool_calls"][0]["id"] == sent[4]["tool_call_id"] == "toolu_0"
+    assert sent[4]["content"] == "three\n"
+
+    recorded = [
+        entry["message"]["toolCallId"]
+        for entry in saved_entries(session.session_file)
+        if entry["type"] == "message" and entry["message"]["role"] == "toolResult"
+    ]
+    assert recorded == [id_, id_ + ".", "toolu_0"]
+
+
+async def test_long_id_of_another_provider_is_shortened_for_chat_completions(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    long = "toolu_" + "x" * 40
+    reply = "".join(map(str, anthropic_tools(("bash", '{"command": "echo hi"}'))))
+    server.reply(reply.replace("toolu_0", long))
+    server.reply(*anthropic_reply("Done"))
+    server.reply(*openai_reply("Done"))
+    opus = "claude-opus-5-6"
+    async with await create_agent_session(model=opus, settings=settings) as session:
+        await session.prompt("Go")
+        session.set_model("local-1")
+        await session.prompt("More")
+    assistant, tool = server.requests[2].body["messages"][2:4]
+    # OpenAI accepts 40 characters.
+    assert len(tool["tool_call_id"]) <= 40
+    assert assistant["tool_calls"][0]["id"] == tool["tool_call_id"]
+
+
+async def test_deepseek_always_gets_the_reasoning_field(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    settings["providers"]["deepseek"] = settings["providers"]["local"]
+    server.reply(*anthropic_tools(("bash", '{"command": "echo hi"}')))
+    server.reply(*anthropic_reply("Done"))
+    server.reply(*openai_reply("Done"))
+    opus = "claude-opus-5-6"
+    async with await create_agent_session(model=opus, settings=settings) as session:
+        await session.prompt("Go")
+        session.set_model("deepseek/local-1")
+        await session.prompt("More")
+    sent = server.requests[2].body["messages"]
+    fields = [m.get("reasoning_content") for m in sent if m["role"] == "assistant"]
+    assert fields == ["", ""]
+
+
+async def test_output_limit_counts_tools(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    settings["providers"]["local"]["models"][0]["contextWindow"] = 8000
+    command = "printf %0400d 0 #" + "x" * 383
+    call = openai_call("bash", json.dumps({"command": command}), index=0, id="call_1")
+    # Without usage from the server, everything is estimated.
+    server.reply(openai_chunk({"tool_calls": [call]}, "tool_calls"))
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Go")
+    first, second = (r.body["max_completion_tokens"] for r in server.requests)
+    # "bash" and {"command":"..."} are 418 characters, and the output is 400.
+    assert first - second == 105 + 100
+    system = session.messages[0]
+    assert system["role"] == "system"
+    declared = json.dumps(system["toolsAdded"], separators=(",", ":"))
+    prompt = len("".join(system["sections"].values()))
+    expected = 8000 - 4096 - 1 - -(-prompt // 4) - -(-len(declared) // 4)
+    assert first == min(4000, expected)

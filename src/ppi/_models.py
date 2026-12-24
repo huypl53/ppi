@@ -1,5 +1,6 @@
 """Known models, with their limits and prices, and how a model is chosen."""
 
+import hashlib
 import json
 import math
 import re
@@ -346,21 +347,41 @@ def total_usage(usages: Iterable[Usage]) -> Usage:
 
 
 def for_model(messages: list[Message], model: Model) -> list[Message]:
-    """Leave out what other models thought. As in pi, only its author gets it back."""
+    """The conversation as this model can take it, where others wrote parts of it.
+
+    As in pi, only its author gets thinking back, and the IDs of tool calls are changed
+    if the API would refuse them.
+    """
     result: list[Message] = []
+    is_foreign = False
     for message in messages:
-        if message["role"] == "assistant" and (
-            (message["api"], message["provider"], message["model"])
-            != (model.api, model.provider, model.id)
-        ):
-            others = message.copy()
-            others["content"] = [
-                b for b in message["content"] if b["type"] != "thinking"
-            ]
-            result.append(others)
-        else:
-            result.append(message)
+        if message["role"] == "assistant":
+            author = (message["api"], message["provider"], message["model"])
+            is_foreign = author != (model.api, model.provider, model.id)
+            if is_foreign:
+                message = message.copy()
+                message["content"] = [
+                    {**block, "id": _call_id(block["id"], model)}
+                    if block["type"] == "toolCall"
+                    else block
+                    for block in message["content"]
+                    if block["type"] != "thinking"
+                ]
+        elif message["role"] == "toolResult" and is_foreign:
+            # Results follow the answer that asked for them.
+            message = message.copy()
+            message["toolCallId"] = _call_id(message["toolCallId"], model)
+        result.append(message)
     return result
+
+
+def _call_id(id_: str, model: Model) -> str:
+    is_anthropic = model.api == "anthropic-messages"
+    if re.fullmatch("[a-zA-Z0-9_-]{1,64}" if is_anthropic else "[^|]{1,40}", id_):
+        return id_
+    # Unlike pi's, it always ends in a hash, so that two IDs never become the same one.
+    digest = hashlib.sha256(id_.encode(errors="surrogatepass")).hexdigest()[:8]
+    return re.sub("[^a-zA-Z0-9_-]", "_", id_)[:31] + "_" + digest
 
 
 def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
@@ -371,13 +392,20 @@ def output_limit(limit: int, window: int | None, messages: list[Message]) -> int
     for message in messages:
         if message["role"] == "system":
             texts = list(message["sections"].values())
+            if tools := message.get("toolsAdded"):
+                # Rounded up on its own, as in pi.
+                input_ += (len(_compact(tools)) + 3) // 4
         elif message["role"] == "assistant":
             # What the provider counted last includes everything before it.
             if message["stopReason"] != "error" and message["usage"]["totalTokens"]:
                 input_ = message["usage"]["totalTokens"]
                 continue
             texts = [
-                block["thinking"] if block["type"] == "thinking" else block["text"]
+                block["name"] + _compact(block["arguments"])
+                if block["type"] == "toolCall"
+                else block["thinking"]
+                if block["type"] == "thinking"
+                else block["text"]
                 for block in message["content"]
             ]
         else:
@@ -388,3 +416,7 @@ def output_limit(limit: int, window: int | None, messages: list[Message]) -> int
     if room < 32_768:
         room = min(32_768, window - input_ - 4096)
     return min(limit, max(1, room))
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))
