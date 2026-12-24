@@ -1222,3 +1222,16 @@ def test_programs_of_an_extension_get_a_stderr_without_one(server: FakeServer) -
     result = subprocess.run(command, capture_output=True, text=True, check=False)
     assert (result.returncode, result.stdout) == (0, "Done\n")
     assert not Path("lost").exists()
+
+
+def test_programs_of_an_extension_get_a_stdout_without_one(server: FakeServer) -> None:
+    write(
+        "echoes.py",
+        "import subprocess\ndef extension(pi):\n"
+        "    subprocess.run(['sh', '-c', '/bin/echo hi || touch lost'])\n",
+    )
+    server.reply(*anthropic_reply("Done"))
+    command = ["sh", "-c", '"$0" -e echoes.py -p Go >&-', PPI]
+    result = subprocess.run(command, capture_output=True, text=True, check=False)
+    assert (result.returncode, result.stdout, result.stderr) == (0, "", "hi\n")
+    assert not Path("lost").exists()
