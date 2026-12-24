@@ -2,13 +2,13 @@ import asyncio
 import os
 import time
 from collections.abc import Callable, Generator, Mapping
-from contextlib import aclosing, contextmanager
+from contextlib import aclosing, contextmanager, suppress
 from pathlib import Path
 from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _tools
+from ppi import _anthropic, _openai, _responses, _tools
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
@@ -26,6 +26,12 @@ from ppi._types import (
     Usage,
     UserMessage,
 )
+
+PROVIDERS = {
+    "anthropic-messages": _anthropic,
+    "openai-completions": _openai,
+    "openai-responses": _responses,
+}
 
 type Listener = Callable[[AgentEvent], None]
 
@@ -270,7 +276,7 @@ class AgentSession:
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
-            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            provider = PROVIDERS[model.api]
             messages = for_model(_tools.with_missing_results(self._messages), model)
             stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):
@@ -376,7 +382,7 @@ class AgentSession:
 
         now = asyncio.get_running_loop().time
         deadline: float | None = None
-        running = {asyncio.create_task(run(*item)) for item in ready}
+        running = {asyncio.create_task(run(*item), name=item[1]) for item in ready}
         while running and (deadline is None or now() < deadline):
             try:
                 done, running = await asyncio.wait(
@@ -396,6 +402,13 @@ class AgentSession:
                     deadline = deadline or now() + GRACE_SECONDS
         for task in running:
             task.cancel()
+        # Only a change that has begun goes on after that.
+        for task in running:
+            while task.get_name() in _tools.CHANGES and not task.done():
+                with suppress(asyncio.CancelledError):
+                    await asyncio.wait([task])
+            if task.done() and not task.cancelled() and (error := task.exception()):
+                failures.append(error)
         for index in range(len(calls)):
             if index not in results:
                 with keep_going():
@@ -431,6 +444,12 @@ def _system_message(cwd: str) -> SystemMessage:
             "tools": f"<tools>\n{snippets}\n</tools>",
             "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
             "- Use read to examine files instead of cat or sed.\n"
+            "- Use edit for targeted changes. Batch changes to one file in a single "
+            "call.\n"
+            "- Each edits[].oldText must exactly and uniquely match the original file. "
+            "Keep matches short and non-overlapping; merge nearby changes without "
+            "including large unchanged regions.\n"
+            "- Use write only for new files or complete rewrites.\n"
             "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n</rules>",
             "cwd": f"<cwd>\n{cwd}\n</cwd>",

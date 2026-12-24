@@ -1,4 +1,4 @@
-"""What both providers share: keys, streamed requests, failures and tool arguments."""
+"""What the providers share: keys, streamed requests, failures and tool arguments."""
 
 import json
 import math
@@ -86,7 +86,7 @@ async def events(
 
 
 async def read_events(response: httpx.Response) -> AsyncGenerator[dict[str, Any]]:
-    """Yield the data of each server-sent event, which both APIs send as an object."""
+    """Yield the data of each server-sent event, which every API sends as an object."""
     # Not aiter_lines(): it also splits at characters such as U+2028, which may appear
     # unescaped inside the JSON.
     is_stream, is_empty = False, True

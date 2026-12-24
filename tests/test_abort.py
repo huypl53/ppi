@@ -239,6 +239,46 @@ def drive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[HungDrive
     drive.answer.set()
 
 
+async def test_change_that_has_begun_finishes_although_tools_are_given_up(
+    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    begun, disk = threading.Event(), threading.Event()
+    sync = os.fsync
+
+    def slow(descriptor: int) -> None:
+        begun.set()
+        disk.wait(20)
+        sync(descriptor)
+
+    monkeypatch.setattr(os, "fsync", slow)
+    first, second = (tmp_path / "project" / name for name in ("first", "second"))
+    server.reply(
+        *anthropic_tools(
+            ("write", {"path": "first", "content": "new"}),
+            ("write", {"path": "second", "content": "new"}),
+        )
+    )
+    async with await create_agent_session() as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        try:
+            assert await asyncio.to_thread(begun.wait, 5)
+            for _ in range(3):
+                prompt.cancel()
+                # Longer than the tools get after the second time.
+                await asyncio.wait([prompt], timeout=0.2)
+            assert not prompt.done()
+        finally:
+            disk.set()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+        recorded(session)
+        changed, waiting = results(session)
+    assert first.read_text("utf-8") == "new"
+    assert (text(changed), changed["isError"]) == ("Successfully wrote to first", False)
+    assert (text(waiting), waiting["isError"]) == ("Operation aborted", True)
+    assert not second.exists()
+
+
 async def test_tool_that_does_not_return_is_given_up(
     server: FakeServer, drive: HungDrive
 ) -> None:
