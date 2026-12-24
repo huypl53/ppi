@@ -25,7 +25,7 @@ Built-in extensions are left out. So none of them needs to know whether it runs 
 
 ## Consequences
 
-The parent and a child session have the same time to stop, so the parent would give up first, and a file could still change after that. So it waits for the child sessions of a running tool that are already stopping. These limit their time themselves, and the parent has a limit of its own. After a second interrupt it waits only until their run is over, which takes longer than usual only if a change to a file has begun.
+The parent and a child session have the same time to stop, so the parent would give up first, and a file could still change after that. So, while a tool, a handler or a command still runs, it waits for all its child sessions that are already stopping, also those that are only being created. It does not ask which of them the tool uses: a tool can keep one for later calls, and the wait is limited anyway. These limit their time themselves, and the parent has a limit of its own. After a second interrupt it waits only until their run or creation is over, which takes longer than usual only if a change to a file has begun.
 
 An extension that registers handlers or replaces tools later, for example in a command, prevents child sessions until the next reload. The comparison counts handlers and does not look into them: one that has only remembered that a mode is on is not noticed, and has to pass that on itself. What an extension reads from other files, or imports by other means than `import` and `importlib.import_module`, is read again. The comparison is made when the child session starts and reloads, so what the parent registers after that does not count.
 

@@ -295,6 +295,7 @@ def extension(pi: ExtensionAPI) -> None:
         answer: AssistantMessage | None = None
         id_ = file = None
         label = ""
+        has_begun = False
         missing: list[str] = []
         began = time.perf_counter()
 
@@ -307,7 +308,7 @@ def extension(pi: ExtensionAPI) -> None:
                     answer = event["message"]
 
         async def delegate() -> None:
-            nonlocal child, answer, id_, file, label, began
+            nonlocal child, answer, id_, file, label, began, has_begun
             async with slots:
                 began = time.perf_counter()
                 tools = [tool for tool in pi.get_active_tools() if tool not in NEVER]
@@ -330,6 +331,7 @@ def extension(pi: ExtensionAPI) -> None:
                 }
                 about = line(task, 40).replace('"', "'")
                 user = Voice(ctx.ui, f'{chosen.name} {label} "{about}"')
+                has_begun = True
                 try:
                     child = await pi.create_child_session(
                         session_dir=ctx.session.file and folder_of(ctx.session.file),
@@ -402,6 +404,8 @@ def extension(pi: ExtensionAPI) -> None:
             )
         elif status != "done":
             text = f"The sub-agent did not start. {text}"
+            if has_begun:
+                text += "\nWhat its extensions have changed until then stays."
             if chosen.model:
                 text += f"\n{chosen.path} asks for the model {chosen.model}."
         elif missing:

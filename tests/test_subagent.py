@@ -5,6 +5,7 @@ import json
 import os
 import signal
 import subprocess
+import threading
 import time
 from functools import partial
 from pathlib import Path
@@ -31,6 +32,7 @@ from test_interactive import started as terminal
 import ppi._changes
 from ppi import (
     AgentSession,
+    CommandContext,
     ExtensionAPI,
     ExtensionContext,
     InputDecision,
@@ -790,6 +792,187 @@ async def test_a_parent_waits_for_a_change_that_has_begun(
             await asyncio.wait([prompt])
         # Now, and not only once the session is closed.
         assert written() == "All"
+
+
+# How an extension can use a child session. Each lets it write a file.
+
+
+def keeping(pi: ExtensionAPI) -> None:
+    kept: list[AgentSession] = []
+
+    @pi.register_tool
+    async def make() -> str:
+        """Make."""
+        kept.append(await pi.create_child_session())
+        return "made"
+
+    @pi.register_tool
+    async def ask() -> str:
+        """Ask."""
+        await kept[0].prompt("Write")
+        return "asked"
+
+
+async def hand_over(pi: ExtensionAPI) -> None:
+    async with await pi.create_child_session() as child:
+        await child.prompt("Write")
+
+
+def handling(pi: ExtensionAPI) -> None:
+    pi.register_tool(name="ask", description="Ask.")(lambda: "asked")
+
+    @pi.on("tool_call")
+    async def handle(event: Any, ctx: ExtensionContext) -> None:
+        if event["toolName"] == "ask":
+            await hand_over(pi)
+
+
+def commanding(pi: ExtensionAPI) -> None:
+    @pi.register_command("ask")
+    async def ask(args: str, ctx: CommandContext) -> None:
+        await hand_over(pi)
+
+
+@pytest.mark.parametrize("extension", [keeping, handling, commanding])
+async def test_a_parent_waits_for_each_child_session_that_stops(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, extension: Any
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.1)
+    written = partial(Path("new.txt").read_text, "utf-8")
+    begun = threading.Event()
+    fill = ppi._changes._fill
+
+    def slowly(*args: Any) -> None:
+        begun.set()
+        time.sleep(1)
+        fill(*args)
+
+    monkeypatch.setattr("ppi._changes._fill", slowly)
+    if extension is keeping:
+        server.reply(*anthropic_tools(("make", {})), to="Go")
+    server.reply(*anthropic_tools(("ask", {}), first_id=3), to="Go")
+    server.reply(
+        *anthropic_tools(("write", {"path": "new.txt", "content": "All"})), to="Write"
+    )
+    async with await create_agent_session(extensions=[extension]) as session:
+        text = "/ask" if extension is commanding else "Go"
+        prompt = asyncio.create_task(session.prompt(text))
+        await until(begun.is_set)
+        prompt.cancel()
+        await asyncio.wait([prompt])
+        # Now, and not only once the session is closed.
+        assert written() == "All"
+
+
+async def test_a_tool_that_hangs_is_stopped_after_the_child_of_another(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also its own child session, which only stops then, gets the time to stop."""
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.1)
+    begun: list[str] = []
+    ended: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def ask() -> None:
+            """Does not look at the signal."""
+            async with await pi.create_child_session() as child:
+                await child.prompt("Nap")
+
+        @pi.register_tool
+        async def nap() -> None:
+            """Takes a moment to stop."""
+            begun.append("nap")
+            try:
+                await asyncio.sleep(60)
+            finally:
+                await asyncio.sleep(0.05)
+                ended.append("nap")
+
+    calls = [("subagent", {"agent": "general", "task": "Nap"}), ("ask", {})]
+    server.reply(*anthropic_tools(*calls), to="Go")
+    for _ in range(2):
+        server.reply(*anthropic_tools(("nap", {})), to="Nap")
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await until(lambda: len(begun) == 2)
+        await session.abort()
+        await prompt
+        assert ended == ["nap", "nap"]
+        assert outcomes(session)[0]["details"]["status"] == "aborted"
+
+
+@pytest.mark.parametrize("hurried", [False, True])
+async def test_a_parent_waits_for_the_end_of_a_creation(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, *, hurried: bool
+) -> None:
+    """With the extensions that run already, and may change files."""
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 60 if hurried else 0.5)
+    begun = asyncio.Event()
+    ended: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        async def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                begun.set()
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    ended.append("start")
+
+        @pi.on("session_shutdown")
+        async def leave(event: Any, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                try:
+                    await asyncio.sleep(60)
+                finally:
+                    ended.append("shutdown")
+
+    delegate(server, "Look")
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await begun.wait()
+        prompt.cancel()
+        if hurried:
+            await asyncio.sleep(0.05)
+            assert not ended
+            prompt.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.wait([prompt])
+        assert ended == ["start", "shutdown"]
+        assert started(session)[0]["error"] == "It was interrupted."
+        if not hurried:
+            assert results(session) == [
+                "The sub-agent did not start. It was interrupted.\n"
+                "What its extensions have changed until then stays."
+            ]
+
+
+async def test_a_second_cancel_hurries_a_creation(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """Also for an application, which no run of the parent waits for."""
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 60)
+    begun = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        async def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+            if in_child(pi):
+                begun.set()
+                await asyncio.sleep(60)
+
+    async with await create_agent_session(extensions=[extension, ON]) as session:
+        creation = asyncio.create_task(session.create_child_session())
+        await begun.wait()
+        creation.cancel()
+        await asyncio.sleep(0.05)
+        assert not creation.done()
+        creation.cancel()
+        async with asyncio.timeout(5):
+            await asyncio.wait([creation])
+        assert creation.cancelled()
 
 
 async def test_a_parent_does_not_wait_for_ever(
