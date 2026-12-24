@@ -1,5 +1,6 @@
 """OpenAI's Responses API, streamed over plain HTTP. OpenAI stores nothing."""
 
+import asyncio
 import json
 import re
 import time
@@ -9,7 +10,14 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._http import FAILURES, ProviderError, events, explain, with_arguments
+from ppi._http import (
+    ABORTED,
+    FAILURES,
+    ProviderError,
+    events,
+    explain,
+    with_arguments,
+)
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
@@ -34,7 +42,10 @@ type _Block = TextContent | ThinkingContent | ToolCall
 async def stream(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
-    """Stream one reply. As in pi, a failure ends it with an "error" message."""
+    """Stream one reply. As in pi, a failure ends it with an "error" message.
+
+    Cancelling it ends it with an "aborted" message, which holds the reply so far.
+    """
     message: AssistantMessage = {
         "role": "assistant",
         "content": [],
@@ -151,6 +162,8 @@ async def stream(
     except FAILURES as error:
         failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
+    except asyncio.CancelledError:
+        message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     for position, text in arguments.items():
         block = message["content"][position]
         if block["type"] == "toolCall":

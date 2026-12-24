@@ -1,6 +1,9 @@
 """Messages and events in pi's own shape, which is also what a session file stores."""
 
+import traceback
 from typing import Any, Literal, NotRequired, TypedDict
+
+from pydantic import ConfigDict, with_config
 
 
 class TextContent(TypedDict):
@@ -97,6 +100,8 @@ class ToolResultMessage(TypedDict):
     toolCallId: str
     toolName: str
     content: list[TextContent]
+    details: NotRequired[object]
+    usage: NotRequired[Usage]
     isError: bool
     durationMs: NotRequired[int]
     """How long the tool ran. Missing if it did not run."""
@@ -143,8 +148,25 @@ class ToolExecutionStart(TypedDict):
     args: dict[str, object]
 
 
+# A misspelt field must be an error: ignoring it could let through what it should stop.
+@with_config(ConfigDict(extra="forbid"))
 class ToolResult(TypedDict):
+    """What a tool returns if it has more to say than plain text."""
+
     content: list[TextContent]
+    """What the model sees."""
+    details: NotRequired[object]
+    """Data for extensions and applications, stored in the session. Must fit in JSON."""
+    usage: NotRequired[Usage]
+    """What the tool itself spent on model calls."""
+
+
+class ToolExecutionUpdate(TypedDict):
+    type: Literal["tool_execution_update"]
+    toolCallId: str
+    toolName: str
+    args: dict[str, object]
+    partialResult: ToolResult
 
 
 class ToolExecutionEnd(TypedDict):
@@ -169,6 +191,7 @@ class AgentEnd(TypedDict):
 
 class AgentSettled(TypedDict):
     type: Literal["agent_settled"]
+    aborted: bool
 
 
 type AgentEvent = (
@@ -178,11 +201,53 @@ type AgentEvent = (
     | MessageUpdate
     | MessageEnd
     | ToolExecutionStart
+    | ToolExecutionUpdate
     | ToolExecutionEnd
     | TurnEnd
     | AgentEnd
     | AgentSettled
 )
+
+
+class ToolCallEvent(TypedDict):
+    """Sent to extensions before a tool runs. They may change the input in place."""
+
+    type: Literal["tool_call"]
+    toolCallId: str
+    toolName: str
+    input: dict[str, Any]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class ToolCallDecision(TypedDict):
+    """What a `tool_call` handler returns to block the call."""
+
+    block: bool
+    reason: NotRequired[str]
+    """Told to the model."""
+
+
+class ToolResultEvent(TypedDict):
+    """Sent to extensions after a tool has run, before the model sees the result."""
+
+    type: Literal["tool_result"]
+    toolCallId: str
+    toolName: str
+    input: dict[str, Any]
+    content: list[TextContent]
+    details: NotRequired[object]
+    usage: NotRequired[Usage]
+    isError: bool
+
+
+@with_config(ConfigDict(extra="forbid"))
+class ToolResultPatch(TypedDict, total=False):
+    """What a `tool_result` handler returns: the fields to replace."""
+
+    content: list[TextContent]
+    details: object
+    usage: Usage
+    isError: bool
 
 
 class PpiError(Exception):
@@ -203,6 +268,49 @@ class SessionFileError(PpiError):
 
 class SessionClosedError(PpiError):
     """The session was used after it was closed, or closed during a prompt."""
+
+
+def _leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for inner in error.exceptions for leaf in _leaves(inner)]
+    return [error]
+
+
+def describe(error: BaseException, *, with_type: bool = False) -> str:
+    """What an exception says, with its type if you ask for it or it says little."""
+    texts = []
+    for leaf in _leaves(error):
+        try:
+            text = str(leaf).strip()
+        except Exception:  # noqa: BLE001, extensions bring their own exceptions
+            text = ""
+        # A single word is often only the name of what is missing.
+        if with_type or isinstance(leaf, KeyError) or " " not in text:
+            text = f"{type(leaf).__name__}: {text}".removesuffix(": ")
+        texts.append(text)
+    return "; ".join(texts)
+
+
+class ExtensionError(PpiError):
+    """An extension failed. The exception that it raised is the `__cause__`."""
+
+    def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
+        self.extension = extension
+        """The path of its file, or the full name of its function."""
+        self.event = event
+        """The event it was handling, or None if it failed to load."""
+        doing = f"failed in {event}" if event else "could not be loaded"
+        where = ""
+        for error in (*_leaves(cause), cause, *_leaves(cause.__cause__ or cause)):
+            frames = traceback.extract_tb(error.__traceback__)
+            # In its own file, and not in a library that it called.
+            if own := [frame for frame in frames if frame.filename == extension]:
+                where = f" ({own[-1].filename}, line {own[-1].lineno})"
+                break
+        super().__init__(
+            f'Extension "{extension}" {doing}: {describe(cause, with_type=True)}{where}'
+        )
+        self.__cause__ = cause
 
 
 class SettingsError(PpiError):

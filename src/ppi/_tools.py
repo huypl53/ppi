@@ -2,20 +2,22 @@
 
 import asyncio
 import codecs
-import json
 import os
 import shlex
 import shutil
 import signal
+import subprocess
 import tempfile
+import threading
 import time
-from asyncio.subprocess import DEVNULL, STDOUT, Process
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
-from dataclasses import dataclass
-from typing import Any, BinaryIO
+from dataclasses import replace
+from typing import BinaryIO
 
 from ppi import _changes
+from ppi._contract import RegisteredTool, ToolContext, ToolError, define_tool
+from ppi._signal import CancelSignal
 from ppi._types import Message, Tool, ToolCall
 
 MAX_LINES = 2000
@@ -23,98 +25,45 @@ MAX_BYTES = 50 * 1024
 MAX_TIMEOUT = 2_147_483.647
 """In seconds, the same as in pi."""
 
+HUNG_CHANGE = (
+    "The change had begun, but did not finish in time after the abort. It may still take "
+    "effect: read the file before you go on."
+)
+
 IDLE_SECONDS = 0.1
 """How long the output must be silent, once the shell has exited, to count as over."""
 
 
-class ToolError(Exception):
-    """A failure whose message is the tool's result."""
+def _builtin(
+    declaration: Tool,
+    snippet: str,
+    run: Callable[..., Awaitable[str]],
+    guidelines: list[str] | tuple[str, ...] = (),
+    *,
+    changes_files: bool = False,
+) -> RegisteredTool:
+    async def call(arguments: dict[str, object], ctx: ToolContext) -> str:
+        # As in pi, what the schema does not name is ignored.
+        known = declaration["parameters"]["properties"]
+        given = {key: value for key, value in arguments.items() if key in known}
+        return await run(ctx.cwd, ctx.signal, **given)
 
-
-@dataclass(frozen=True)
-class _BuiltinTool:
-    declaration: Tool
-    snippet: str
-    run: Callable[..., Awaitable[str]]
-
-
-def check_arguments(call: ToolCall) -> dict[str, object]:
-    """The arguments to run the call with. Raises ToolError if it cannot run."""
-    name = call["name"]
-    if name not in TOOLS:
-        raise ToolError(f"Tool {name} not found. Available tools: {', '.join(TOOLS)}")
-    if "argumentsError" in call:
-        raise ToolError(
-            f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
-        )
-    # shortcut: knows only the strings, numbers and lists of the built-in tools, replace
-    # it with a schema validator when extensions bring their own (issue #7).
-    parameters = TOOLS[name].declaration["parameters"]
-    arguments: dict[str, object] = {}
-    errors: list[str] = []
-    for key, schema in parameters["properties"].items():
-        value = call["arguments"].get(key)
-        if schema["type"] in ("number", "array") and isinstance(value, str):
-            # As in pi, because models often send "5" for 5.
-            with suppress(ValueError, RecursionError):
-                value = json.loads(value)
-        if schema["type"] == "array" and isinstance(value, dict):
-            # Also as in pi, for models that send a single item without its list.
-            value = [value]
-        if value is None:
-            if key in parameters["required"]:
-                errors.append(f"  - {key}: is required")
-        elif schema["type"] == "string" and not isinstance(value, str):
-            errors.append(f"  - {key}: must be a string")
-        elif schema["type"] == "number" and (
-            isinstance(value, bool) or not isinstance(value, int | float)
-        ):
-            errors.append(f"  - {key}: must be a number")
-        elif schema["type"] == "array" and (wrong := _wrong_items(key, value, schema)):
-            errors += wrong
-        else:
-            arguments[key] = value
-    if errors:
-        raise ToolError(
-            f'Validation failed for tool "{name}":\n'
-            + "\n".join(errors)
-            + f"\n\nReceived arguments:\n{json.dumps(call['arguments'])}"
-        )
-    return arguments
-
-
-def _wrong_items(key: str, items: object, schema: dict[str, Any]) -> list[str]:
-    if not isinstance(items, list):
-        return [f"  - {key}: must be an array"]
-    errors: list[str] = []
-    for index, item in enumerate(items):
-        if not isinstance(item, dict):
-            errors.append(f"  - {key}.{index}: must be an object")
-            continue
-        errors += [
-            f"  - {key}.{index}.{name}: must be a string"
-            for name in schema["items"]["required"]
-            if not isinstance(item.get(name), str)
-        ]
-    return errors
-
-
-async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
-    """Raises ToolError with what to tell the model if the tool fails."""
-    try:
-        return await TOOLS[name].run(cwd, **arguments)
-    except ToolError:
-        raise
-    # Whatever goes wrong in a tool is for the model to read and work around.
-    except Exception as error:  # noqa: BLE001
-        raise ToolError(str(error) or type(error).__name__) from error
+    tool = define_tool(
+        call,
+        **declaration,
+        prompt_snippet=snippet,
+        prompt_guidelines=guidelines,
+        sequential=False,
+    )
+    return replace(tool, changes_files=changes_files)
 
 
 def with_missing_results(messages: list[Message]) -> list[Message]:
     """The conversation as providers accept it, with a result for every call.
 
     A call has none if its prompt ended before the tools did, as in a crash. As in pi,
-    a failed or aborted answer is left out, and so are its calls, which never ran.
+    a failed or aborted answer is left out, and so are its calls, which never ran, and
+    results that a session file has for them.
     """
     complete: list[Message] = []
     waiting: dict[str, ToolCall] = {}
@@ -135,7 +84,8 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
 
     for message in messages:
         if message["role"] == "toolResult":
-            waiting.pop(message["toolCallId"], None)
+            if not waiting.pop(message["toolCallId"], None):
+                continue
         else:
             fill()
         if message["role"] == "assistant":
@@ -150,7 +100,11 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
 
 
 async def _read(
-    cwd: str, path: str, offset: float | None = None, limit: float | None = None
+    cwd: str,
+    signal: CancelSignal,
+    path: str,
+    offset: float | None = None,
+    limit: float | None = None,
 ) -> str:
     if limit is not None and limit < 0:
         raise ToolError("Invalid limit: must not be negative")
@@ -165,6 +119,8 @@ async def _read(
     with await asyncio.to_thread(_open, cwd, path) as stream:
         # shortcut: holds each line whole, read it in pieces if gigabyte lines matter.
         while lines := await asyncio.to_thread(stream.readlines, 1 << 20):
+            if signal.cancelled:
+                raise ToolError("Operation aborted")
             ends_with_newline = lines[-1].endswith(b"\n")
             for line in lines:
                 if start <= count and (end is None or count < end) and not cut:
@@ -219,6 +175,7 @@ def _open(cwd: str, name: str) -> BinaryIO:
 
 async def _bash(
     cwd: str,
+    signal: CancelSignal,
     command: str,
     timeout: float | None = None,  # noqa: ASYNC109, the model sets it
 ) -> str:
@@ -229,6 +186,7 @@ async def _bash(
     loop = asyncio.get_running_loop()
     output = _Output()
     ended = asyncio.Event()
+    exited = asyncio.Event()
     # Our own pipe, because on some Python versions a process with asyncio's pipes does
     # not count as finished while a background process still holds them.
     read_end, write_end = os.pipe()
@@ -240,30 +198,59 @@ async def _bash(
             loop.remove_reader(read_end)
             ended.set()
 
+    def reap() -> None:
+        process.wait()
+        # The event loop is gone if it did not wait for us.
+        with suppress(RuntimeError):
+            loop.call_soon_threadsafe(exited.set)
+
+    async def finish() -> None:
+        await exited.wait()
+        size = -1
+        while not ended.is_set() and size != output.size:
+            size = output.size
+            await _wait(ended)
+
+    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
+    try:
+        # Not asyncio's way to start it, which loses the process if it is cancelled.
+        process = subprocess.Popen(  # noqa: ASYNC220
+            [shell, "-c", command],
+            cwd=cwd,
+            stdin=subprocess.DEVNULL,
+            stdout=write_end,
+            stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+    except BaseException:
+        os.close(read_end)
+        raise
+    finally:
+        os.close(write_end)
+    threading.Thread(target=reap, daemon=True).start()
     loop.add_reader(read_end, receive)
-    starting = asyncio.create_task(_start_shell(command, cwd, write_end))
-    timed_out = ""
+    finishing = asyncio.create_task(finish())
+    tasks = [finishing, asyncio.create_task(signal.wait())]
     finished = False
+    aborted = False
     try:
         try:
-            # Shielded, so that a shell that has just started cannot be lost.
-            process = await asyncio.shield(starting)
-            async with asyncio.timeout(timeout):
-                await process.wait()
-                size = -1
-                while not ended.is_set() and size != output.size:
-                    size = output.size
-                    await _wait(ended)
-            finished = True
-        except TimeoutError:
-            timed_out = f"Command timed out after {timeout} seconds"
+            await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            finished = finishing.done()
+            aborted = not finished and signal.cancelled
+        except asyncio.CancelledError:
+            # The event loop is shutting down, which ends every task at once.
+            aborted = True
         finally:
-            process = await starting
+            for task in tasks:
+                task.cancel()
             status = process.returncode
             # As in pi, a command that ends by itself leaves its background processes
             # running, for later commands to use.
             alive = not finished and _kill_group(process.pid)
-            await process.wait()
+            await exited.wait()
             # Again, because macOS misses a process that is just being forked. Bounded,
             # because nothing can end a process that hangs in the kernel.
             for _ in range(100):
@@ -273,13 +260,21 @@ async def _bash(
                 alive = _kill_group(process.pid)
             if not finished:
                 await _wait(ended)
+    except asyncio.CancelledError:
+        # Given up while cleaning up, so nobody will read the result that names the file.
+        output.close()
+        output.delete()
+        raise
     finally:
         loop.remove_reader(read_end)
         os.close(read_end)
         output.close()
 
     text = output.text()
-    if timed_out:
+    if aborted:
+        raise ToolError(f"{text}\n\nCommand aborted" if text else "Command aborted")
+    if not finished:
+        timed_out = f"Command timed out after {timeout} seconds"
         if status is not None:
             timed_out += (
                 f". The shell itself exited with code {status}, but processes it left "
@@ -292,21 +287,6 @@ async def _bash(
         code = status if status > 0 else 128 - status
         raise ToolError(f"{text}\n\nCommand exited with code {code}")
     return text
-
-
-async def _start_shell(command: str, cwd: str, output: int) -> Process:
-    shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
-    try:
-        return await asyncio.create_subprocess_exec(
-            *(shell, "-c", command),
-            cwd=cwd,
-            stdin=DEVNULL,
-            stdout=output,
-            stderr=STDOUT,
-            start_new_session=True,
-        )
-    finally:
-        os.close(output)
 
 
 async def _wait(event: asyncio.Event) -> None:
@@ -408,12 +388,16 @@ class _Output:
                 rest = rest[self._file.write(rest) :]
         except OSError as error:
             # Half a copy would pass for the full output.
-            path = self._saved.removeprefix("Full output: ")
+            self.delete()
+            self._fail(error)
+
+    def delete(self) -> None:
+        """Delete the full copy, if there is one."""
+        if self._file:
             self._file.close()
             self._file = None
             with suppress(OSError):
-                os.unlink(path)
-            self._fail(error)
+                os.unlink(self._saved.removeprefix("Full output: "))
 
     def _fail(self, error: OSError) -> None:
         self._saved = f"Could not save the full output: {error.strerror or error}"
@@ -428,7 +412,7 @@ def _size(count: int) -> str:
 TOOLS = {
     tool.declaration["name"]: tool
     for tool in [
-        _BuiltinTool(
+        _builtin(
             declaration={
                 "name": "read",
                 "description": "Read the contents of a text file. Output is truncated to "
@@ -457,9 +441,10 @@ TOOLS = {
                 },
             },
             snippet="Read file contents",
+            guidelines=["Use read to examine files instead of cat or sed."],
             run=_read,
         ),
-        _BuiltinTool(
+        _builtin(
             declaration={
                 "name": "bash",
                 "description": "Execute a bash command in the current working directory. "
@@ -486,16 +471,26 @@ TOOLS = {
             snippet="Execute bash commands (ls, grep, find, etc.)",
             run=_bash,
         ),
-        _BuiltinTool(
+        _builtin(
             declaration=_changes.EDIT,
             snippet="Make precise file edits with exact text replacement, including "
             "multiple disjoint edits in one call",
+            guidelines=[
+                "Use edit for targeted changes. Batch changes to one file in a single "
+                "call.",
+                "Each edits[].oldText must exactly and uniquely match the original file. "
+                "Keep matches short and non-overlapping; merge nearby changes without "
+                "including large unchanged regions.",
+            ],
             run=_changes.edit,
+            changes_files=True,
         ),
-        _BuiltinTool(
+        _builtin(
             declaration=_changes.WRITE,
             snippet="Create or overwrite files",
+            guidelines=["Use write only for new files or complete rewrites."],
             run=_changes.write,
+            changes_files=True,
         ),
     ]
 }

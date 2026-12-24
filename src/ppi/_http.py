@@ -36,6 +36,10 @@ FAILURES = (
 """What a request can raise. Pass it to `explain`."""
 
 
+ABORTED = "This operation was aborted"
+"""The error message of an aborted answer, the same as in pi."""
+
+
 def api_key(provider: str, variable: str) -> str:
     key = os.environ.get(variable, "").strip()
     if not key:

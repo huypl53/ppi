@@ -4,12 +4,16 @@ import io
 import os
 import signal
 import sys
+from collections.abc import Callable
 from contextlib import suppress
+from functools import partial
 from importlib.metadata import version
 from pathlib import Path
+from typing import NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
+    ExtensionError,
     PpiError,
     SessionInfo,
     Usage,
@@ -22,8 +26,14 @@ from ppi import (
     session_info,
 )
 
+STUCK_SECONDS = 1.0
+"""How long the event loop may not answer after a second signal before we are killed."""
+
 
 def main() -> int:
+    if signal.getsignal(signal.SIGINT) == signal.default_int_handler:
+        # Until there is something to save, Ctrl-C ends us without a traceback.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
     parser = argparse.ArgumentParser(
         description="A small coding agent for the terminal."
     )
@@ -77,6 +87,14 @@ def main() -> int:
     parser.add_argument(
         "--usage", action="store_true", help="show the tokens and cost on stderr"
     )
+    parser.add_argument(
+        *("-e", "--extension"),
+        action="append",
+        default=[],
+        dest="extensions",
+        metavar="FILE",
+        help="load an extension from a Python file (can be repeated)",
+    )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
     if len(sys.argv) == 1:
@@ -87,24 +105,49 @@ def main() -> int:
     # A character that stdout cannot show must not end the run and lose the answer.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
+    answer = _reserve_stdout()
     try:
         return asyncio.run(
             _print_answer(
                 args.prompt,
-                session_file=_session_file(args),
-                is_copy=args.source is not None or args.fork is not None,
+                answer,
+                source=_session(args),
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
+                extensions=args.extensions,
             )
         )
     except PpiError as error:
         _report(str(error))
     except BrokenPipeError:
         # The reader has gone. Python would fail again when it flushes stdout at exit.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        if answer:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
     return 1
+
+
+def _reserve_stdout() -> TextIO | None:
+    """The stdout, for the answer alone. As in pi, all else that is printed goes to stderr.
+
+    So does the output of other programs that an extension runs, unlike in pi.
+    """
+    if not sys.stderr:
+        sys.stderr = open(os.devnull, "w", encoding="utf-8")  # noqa: SIM115
+        # Otherwise the next file that is opened would get what programs print there.
+        os.dup2(sys.stderr.fileno(), 2)
+        # It may already be 2, and then dup2 does not make programs inherit it.
+        os.set_inheritable(2, True)
+    answer = sys.stdout
+    if isinstance(answer, io.TextIOWrapper):
+        number = answer.fileno()
+        answer = open(  # noqa: SIM115, open until the end
+            os.dup(number), "w", encoding=answer.encoding, errors=answer.errors
+        )
+        os.dup2(sys.stderr.fileno(), number)
+        sys.stdout = sys.stderr
+    return answer
 
 
 def _not_empty(value: str) -> str:
@@ -114,17 +157,17 @@ def _not_empty(value: str) -> str:
     return value
 
 
-def _session_file(args: argparse.Namespace) -> Path | None:
-    """The session to continue, or None for a new one."""
+def _session(args: argparse.Namespace) -> Path | Callable[[], Path] | None:
+    """The session to continue, or how to copy it, or None for a new one."""
     if args.source is not None:
-        return import_session(args.source)
+        return partial(import_session, args.source)
     if args.session is not None:
         return _find_session(args.session)
     if args.fork is not None:
         info = session_info(_find_session(args.fork))
         options = [_one_line(text) for text in info.user_messages.values()]
         index = _choose("message", [*options, "(the whole session)"])
-        return fork_session(info.path, [*info.user_messages, None][index])
+        return partial(fork_session, info.path, [*info.user_messages, None][index])
     if args.resume:
         found = list(list_sessions())
         if not found:
@@ -182,7 +225,7 @@ def _choose(what: str, options: list[str]) -> int:
     try:
         # It is None if it was closed.
         chosen = int(sys.stdin.readline()) if sys.stdin else 0
-    except (KeyboardInterrupt, OSError, ValueError):
+    except (OSError, ValueError):
         chosen = 0
     if 1 <= chosen <= len(options):
         return chosen - 1
@@ -191,100 +234,160 @@ def _choose(what: str, options: list[str]) -> int:
 
 async def _print_answer(
     prompt: str,
+    answer: TextIO | None,
     *,
-    session_file: Path | None,
-    is_copy: bool,
+    source: Path | Callable[[], Path] | None,
     name: str | None,
     model: str | None,
     persist: bool,
     show_usage: bool,
+    extensions: list[str],
 ) -> int:
-    # Dying at once would leave the shell commands of the agent running.
+    # Dying at once would leave the shell commands of the agent running, and the end of
+    # the conversation unsaved.
     received: list[int] = []
+    unused: list[Path] = []
+    """The copy that was made for this prompt, until the prompt is part of it."""
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    assert task
 
-    def stop(number: int) -> None:
+    def receive(number: int, _: object) -> None:
         received.append(number)
-        if task:
+        # The event loop may be stuck, for example if nobody reads our output. A second
+        # signal ends us then, unless the loop calls stop() in time.
+        if len(received) > 1 and not signal.getitimer(signal.ITIMER_REAL)[0]:
+            signal.setitimer(signal.ITIMER_REAL, STUCK_SECONDS)
+
+    def discard() -> None:
+        # It would be the latest session, and hold nothing that its source lacks.
+        for copy in unused:
+            with suppress(OSError):
+                os.unlink(copy)
+
+    def force(*_: object) -> None:
+        discard()
+        _die(received[0])
+
+    def stop() -> None:
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        if task.cancelling():
+            # Not at once, because two cancels at the same time count as one.
+            loop.call_soon(task.cancel)
+        else:
             task.cancel()
 
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        # Under nohup the signal is ignored, and has to stay so.
-        if signal.getsignal(number) != signal.SIG_IGN:
-            loop.add_signal_handler(number, stop, number)
+    # Under nohup a signal is ignored, and has to stay so.
+    numbers = [
+        number
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(number) != signal.SIG_IGN
+    ]
+    signal.signal(signal.SIGALRM, force)
+    for number in numbers:
+        # This wakes the event loop up, and the other one also runs while it is stuck.
+        loop.add_signal_handler(number, stop)
+        signal.signal(number, receive)
     try:
         return await _run_prompt(
             prompt,
-            session_file=session_file,
-            is_copy=is_copy,
+            answer,
+            source=source,
+            unused=unused,
             name=name,
             model=model,
             persist=persist,
             show_usage=show_usage,
+            extensions=extensions,
         )
     except asyncio.CancelledError:
-        if received:
-            return 128 + received[0]
-        raise
+        if not received:
+            raise
+    finally:
+        discard()
+        signal.setitimer(signal.ITIMER_REAL, 0)
+        for number in numbers:
+            loop.remove_signal_handler(number)
+            signal.signal(number, signal.SIG_DFL)
+    # Returning would first wait for the threads of tools that hang.
+    _die(received[0])
+
+
+def _die(number: int) -> NoReturn:
+    if number == signal.SIGINT:
+        # As in pi. A shell script that runs us stops only if the signal ended us.
+        signal.signal(signal.SIGINT, signal.SIG_DFL)
+        signal.raise_signal(signal.SIGINT)
+    os._exit(128 + number)
 
 
 async def _run_prompt(
     prompt: str,
+    answer: TextIO | None,
     *,
-    session_file: Path | None,
-    is_copy: bool,
+    source: Path | Callable[[], Path] | None,
+    unused: list[Path],
     name: str | None,
     model: str | None,
     persist: bool,
     show_usage: bool,
+    extensions: list[str],
 ) -> int:
-    has_started = False
+    unloaded: list[ExtensionError] = []
+
+    def report(error: ExtensionError) -> None:
+        _report(str(error))
+        if error.event is None:
+            unloaded.append(error)
 
     def note_start(event: AgentEvent) -> None:
-        nonlocal has_started
         if event["type"] == "message_end" and event["message"]["role"] == "user":
-            has_started = True
+            unused.clear()
 
-    try:
-        async with await create_agent_session(
-            model=model,
-            settings=load_settings(),
-            persist=persist,
-            session_file=session_file,
-        ) as session:
-            if name is not None:
-                session.set_name(name)
-            if session.model.cost is None:
-                _report(
-                    f"Warning: the prices of {session.model.provider}/{session.model.id} "
-                    "are not known, so its cost is recorded as zero. Set them in "
-                    "~/.ppi/settings.json."
-                )
-            if session.lost_lines:
-                _report(
-                    f"Warning: the last {session.lost_lines} line(s) of "
-                    f"{session.session_file} cannot be read. They stay there, but the "
-                    "conversation goes on without them."
-                )
-            session.subscribe(_print_event)
-            session.subscribe(note_start)
-            await session.prompt(prompt)
-            answer = session.messages[-1]
-            if show_usage:
-                print(
-                    _describe(session.usage, session.model.cost is not None),
-                    file=sys.stderr,
-                )
-    finally:
-        if is_copy and session_file and not has_started:
-            # It would be the latest session, and hold nothing that its source lacks.
-            with suppress(OSError):
-                os.unlink(session_file)
-    if answer["role"] == "assistant":
-        if answer["stopReason"] == "error":
-            _report(answer.get("errorMessage", ""))
+    if isinstance(source, Path | None):
+        session_file = source
+    else:
+        # Only now, because from here on a signal cannot leave the copy behind.
+        session_file = source()
+        unused.append(session_file)
+    async with await create_agent_session(
+        model=model,
+        settings=load_settings(),
+        persist=persist,
+        session_file=session_file,
+        extensions=extensions,
+        on_extension_error=report,
+    ) as session:
+        if unloaded:
+            # As in pi. One of them may be the gate that the user relies on.
             return 1
-        if answer["stopReason"] == "length":
+        if name is not None:
+            session.set_name(name)
+        if session.model.cost is None:
+            _report(
+                f"Warning: the prices of {session.model.provider}/{session.model.id} "
+                "are not known, so its cost is recorded as zero. Set them in "
+                "~/.ppi/settings.json."
+            )
+        if session.lost_lines:
+            _report(
+                f"Warning: the last {session.lost_lines} line(s) of "
+                f"{session.session_file} cannot be read. They stay there, but the "
+                "conversation goes on without them."
+            )
+        session.subscribe(partial(_print_event, answer))
+        session.subscribe(note_start)
+        await session.prompt(prompt)
+        last = session.messages[-1]
+        if show_usage:
+            print(
+                _describe(session.usage, session.model.cost is not None),
+                file=sys.stderr,
+            )
+    if last["role"] == "assistant":
+        if last["stopReason"] in ("error", "aborted"):
+            _report(last.get("errorMessage", ""))
+            return 1
+        if last["stopReason"] == "length":
             print(
                 "The answer was truncated: the model reached its output "
                 "limit. Ask for a shorter one.",
@@ -294,17 +397,17 @@ async def _run_prompt(
     return 0
 
 
-def _print_event(event: AgentEvent) -> None:
+def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     if event["type"] == "message_update":
         update = event["assistantMessageEvent"]
         if update["type"] == "text_delta":
-            print(update["delta"], end="", flush=True)
+            print(update["delta"], end="", file=answer, flush=True)
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
             block["type"] == "text" for block in message["content"]
         ):
-            print(flush=True)
+            print(file=answer, flush=True)
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

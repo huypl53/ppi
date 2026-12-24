@@ -1,15 +1,17 @@
 import asyncio
+import logging
+import math
 import os
 import re
 import time
-from collections.abc import Callable, Mapping
-from contextlib import aclosing
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
+from contextlib import aclosing, contextmanager, suppress
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _responses, _tools
+from ppi import _anthropic, _changes, _openai, _responses, _tools
 from ppi._context import (
     Restored,
     restore,
@@ -17,19 +19,34 @@ from ppi._context import (
     with_one_system_message,
     with_user_first,
 )
+from ppi._contract import (
+    ExtensionContext,
+    RegisteredTool,
+    ToolContext,
+    ToolError,
+    to_result,
+)
+from ppi._extensions import Extension, ExtensionHost
 from ppi._http import api_key
 from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile, current_directory
+from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     AssistantMessage,
+    ExtensionError,
     Message,
     ModelNotFoundError,
     PpiError,
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    ToolCall,
     ToolExecutionEnd,
+    ToolExecutionStart,
+    ToolExecutionUpdate,
+    ToolResult,
+    ToolResultEvent,
     ToolResultMessage,
     Usage,
     UserMessage,
@@ -42,6 +59,20 @@ PROVIDERS = {
 }
 
 type Listener = Callable[[AgentEvent], None]
+type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
+
+GRACE_SECONDS = 2.0
+"""How long tools may take to clean up and return once the run is cancelled."""
+
+HURRY_SECONDS = 0.1
+"""How long they get when the prompt is cancelled a second time."""
+
+CHANGE_SECONDS = 5.0
+"""How much longer a change to a file may take that has begun and cannot be stopped."""
+
+
+def _log_error(error: ExtensionError) -> None:
+    logging.getLogger("ppi").error("%s", error, exc_info=error.__cause__)
 
 
 async def create_agent_session(
@@ -50,6 +81,8 @@ async def create_agent_session(
     settings: Mapping[str, object] | None = None,
     persist: bool = True,
     session_file: str | os.PathLike[str] | None = None,
+    extensions: Sequence[Extension | str | os.PathLike[str]] = (),
+    on_extension_error: Callable[[ExtensionError], None] = _log_error,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -61,13 +94,20 @@ async def create_agent_session(
     With `session_file` the session continues the one in that file, in the directory and
     with the model of that session. `list_sessions`, `fork_session` and `import_session`
     give such files. Until it is closed, nobody else can continue the same file.
+    An extension is a function that takes the ExtensionAPI, or the path of a Python file
+    that defines one named `extension`. They load in the given order. One that fails is
+    left out, and the session works without it. `on_extension_error` is told about that,
+    and about every later failure. If it raises, creating the session or the prompt fails
+    with that exception. By default the error is logged.
     """
     models = Models(settings or {})
     chosen = None if model is None else models.find(model)
     if session_file is None:
+        chosen = chosen or models.default()
         cwd = current_directory()
+        host = await _load(extensions, on_extension_error)
         file = SessionFile.new(cwd) if persist else None
-        return AgentSession(chosen or models.default(), models, cwd, file)
+        return AgentSession(chosen, models, cwd, file, host)
     if not persist:
         raise PpiError("A session that continues a file is saved: use persist=True.")
     file, entries, branch = SessionFile.open(session_file)
@@ -81,12 +121,22 @@ async def create_agent_session(
                     f"The session cannot go on with its own model. {error} Or choose "
                     "another model for the session: use --model, or model= in the SDK."
                 ) from None
-        return AgentSession(
-            chosen or models.default(), models, file.cwd, file, restored
-        )
+        chosen = chosen or models.default()
+        host = await _load(extensions, on_extension_error)
+        return AgentSession(chosen, models, file.cwd, file, host, restored)
     except BaseException:
         file.close()
         raise
+
+
+async def _load(
+    extensions: Sequence[Extension | str | os.PathLike[str]],
+    report: Callable[[ExtensionError], None],
+) -> ExtensionHost:
+    host = ExtensionHost(report)
+    for extension in extensions:
+        await host.load(extension)
+    return host
 
 
 class AgentSession:
@@ -98,6 +148,7 @@ class AgentSession:
         models: Models,
         cwd: str,
         file: SessionFile | None,
+        extensions: ExtensionHost,
         restored: Restored | None = None,
     ) -> None:
         restored = restored or Restored()
@@ -118,11 +169,15 @@ class AgentSession:
             # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
+        self._extensions = extensions
+        self._tools: dict[str, RegisteredTool] = {}
         self._messages = restored.messages
         self._usage = restored.usage
         self._name = restored.name
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
+        self._signal = CancelSignal()
+        self._hurry = False
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -218,29 +273,53 @@ class AgentSession:
         As in pi, a provider failure is not raised: the last message then has the
         stopReason "error" and an errorMessage. A message that cannot be saved raises
         SessionFileError, and is then not part of the conversation.
+
+        Cancelling the task that awaits this stops the run like `abort()`, and only then
+        raises CancelledError. Cancelling it again cuts the time for tools short.
         """
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
-        if self._run:
+        if self._run and not self._run.done():
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
         self._key = _key(self._model)
-        # Its own task, so that close() can stop the run without cancelling the caller.
-        self._run = asyncio.create_task(self._answer(text))
-        try:
-            await self._run
-        except asyncio.CancelledError:
-            caller = asyncio.current_task()
-            if self._closed and not (caller and caller.cancelling()):
-                raise SessionClosedError(
-                    "The session was closed during the prompt."
-                ) from None
-            raise
-        finally:
-            self._run = None
+        signal = self._signal = CancelSignal()
+        self._hurry = False
+        # Its own task, so that the run can record how it ended before the caller goes on.
+        run = self._run = asyncio.create_task(self._answer(text, signal))
+        cancelled = None
+        while not run.done():
+            try:
+                await asyncio.wait([run])
+            except asyncio.CancelledError as error:
+                if cancelled:
+                    self._hurry = True
+                    run.cancel()
+                cancelled = error
+                self._stop()
+        failure = None if run.cancelled() else run.exception()
+        if cancelled:
+            raise cancelled from failure
+        if failure:
+            raise failure
+        if self._closed and signal.cancelled:
+            raise SessionClosedError("The session was closed during the prompt.")
+
+    async def abort(self) -> None:
+        """Stop a running prompt, and return once the agent has settled.
+
+        Tools get two seconds to clean up and return, and a change to a file that has
+        begun gets five more. As in pi, the prompt then returns normally, and the last
+        message has the stopReason "aborted".
+
+        Do not await this in a tool or a handler: it would wait for itself.
+        """
+        self._stop()
+        if self._run:
+            await asyncio.wait([self._run])
 
     def set_model(self, name: str) -> None:
         """Switch to another model, named as in `create_agent_session`.
@@ -265,14 +344,22 @@ class AgentSession:
         self._model, self._key = model, key
 
     async def close(self) -> None:
-        """Stop a running prompt and release the connections. Safe to repeat."""
+        """Stop a running prompt and release the connections. Safe to repeat.
+
+        Do not await this in a tool or a handler: it would wait for itself.
+        """
         self._closed = True
-        if self._run:
-            self._run.cancel()
-            await asyncio.wait([self._run])
+        await self.abort()
         if self._file:
             self._file.close()
         await self._client.aclose()
+
+    def _stop(self) -> None:
+        if self._run and not self._run.done() and not self._signal.cancelled:
+            self._signal._set()
+            # Not at once, because a run that has not started yet would never record
+            # the user's message.
+            asyncio.get_running_loop().call_soon(self._run.cancel)
 
     def _emit(self, event: AgentEvent) -> None:
         for listener in list(self._listeners):
@@ -282,14 +369,16 @@ class AgentSession:
         """Save a message, and only then tell the subscribers, who may fail."""
         if self._file:
             # The file starts with the first user message, as in pi.
-            save = message["role"] != "system"
+            save = message["role"] != "system" or bool(self._messages)
             self._file.append("message", save=save, message=message)
         self._messages.append(message)
-        if message["role"] == "assistant":
-            self._usage = total_usage([self._usage, message["usage"]])
+        if message["role"] == "assistant" or message["role"] == "toolResult":
+            # As in pi, what a tool spent on model calls counts too.
+            if usage := message.get("usage"):
+                self._usage = total_usage([self._usage, usage])
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str) -> None:
+    async def _answer(self, text: str, signal: CancelSignal) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -298,12 +387,14 @@ class AgentSession:
         }
         self._emit({"type": "agent_start"})
         self._emit({"type": "turn_start"})
-        if system := system_change(self._messages, _system_message(self._cwd)):
-            self._emit({"type": "message_start", "message": system})
-            self._record(system)
+        self._declare_tools()
         self._emit({"type": "message_start", "message": user})
         self._record(user)
         while True:
+            if signal.cancelled and (run := asyncio.current_task()):
+                # As in pi, a run that ends during its tools ends with an empty answer.
+                # The provider gives up at its first wait, before it sends anything.
+                run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
             provider = PROVIDERS[model.api]
@@ -319,90 +410,377 @@ class AgentSession:
                         self._emit(event)
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
-            if answer["role"] == "assistant" and answer["stopReason"] != "error":
-                results = await self._run_tools(answer)
+            assert answer["role"] == "assistant"
+            if answer["stopReason"] not in ("error", "aborted"):
+                results = await self._run_tools(answer, signal)
             self._emit({"type": "turn_end", "message": answer, "toolResults": results})
             if not results:
                 break
             self._emit({"type": "turn_start"})
+            if not signal.cancelled:
+                self._declare_tools()
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
-        self._emit({"type": "agent_settled"})
+        aborted = answer["stopReason"] == "aborted"
+        self._emit({"type": "agent_settled", "aborted": aborted})
 
-    async def _run_tools(self, answer: AssistantMessage) -> list[ToolResultMessage]:
-        """Check the calls in order, run them together, record results in that order."""
+    def _declare_tools(self) -> None:
+        """Tell the model what became of the tools and the prompt since the last request."""
+        self._tools = {**_tools.TOOLS, **self._extensions.tools()}
+        wanted: SystemMessage = {
+            "role": "system",
+            "content": "",
+            "sections": _prompt_sections(self._cwd, self._tools),
+            "toolsAdded": [tool.declaration for tool in self._tools.values()],
+            "timestamp": time.time_ns() // 1_000_000,
+        }
+        if change := system_change(self._messages, wanted):
+            self._emit({"type": "message_start", "message": change})
+            self._record(change)
+
+    async def _run_tools(
+        self, answer: AssistantMessage, signal: CancelSignal
+    ) -> list[ToolResultMessage]:
+        """Every call gets a result, also if the run is cancelled or a subscriber fails."""
         calls = [block for block in answer["content"] if block["type"] == "toolCall"]
-        results: dict[int, ToolResultMessage] = {}
-        ready: list[tuple[int, str, dict[str, object]]] = []
+        # As in pi, one sequential tool makes all calls of the reply run in order.
+        in_order = any(
+            call["name"] in self._tools and self._tools[call["name"]].sequential
+            for call in calls
+        )
+        results: list[ToolResultMessage] = []
+        supervisor = _Supervisor(signal, lambda: self._hurry)
+        for batch in [[call] for call in calls] if in_order else [calls]:
+            truncated = answer["stopReason"] == "length"
+            for result in await self._run_batch(batch, truncated, supervisor):
+                with supervisor.keep_going():
+                    self._emit({"type": "message_start", "message": result})
+                with supervisor.keep_going():
+                    self._record(result)
+                results.append(result)
+        if supervisor.failures:
+            raise supervisor.failures[0]
+        return results
 
-        def finish(
-            index: int, text: str, *, is_error: bool, duration: int | None = None
-        ) -> None:
+    async def _run_batch(
+        self, calls: list[ToolCall], truncated: bool, supervisor: "_Supervisor"
+    ) -> list[ToolResultMessage]:
+        """Check the calls in order, run them together, return results in that order."""
+        signal = supervisor.signal
+        ctx = ExtensionContext(self._cwd, signal)
+        results: dict[int, ToolResultMessage] = {}
+        announced: set[int] = set()
+        started: dict[int, float] = {}
+        # What tools returned, in case the extensions do not finish with it.
+        returned: dict[int, tuple[ToolResult, bool]] = {}
+        ready: list[tuple[int, RegisteredTool, dict[str, object]]] = []
+
+        # What subscribers must still get, by identity. A dictionary keeps the order.
+        unsent: dict[int, _ToolExecutionEvent] = {}
+
+        def send(event: _ToolExecutionEvent) -> None:
+            if unsent.pop(id(event), None):
+                self._emit(event)
+
+        def tell(*events: _ToolExecutionEvent) -> Coroutine[None, None, None]:
+            """Tell the extensions and then, as in pi, the subscribers.
+
+            From this call on, subscribers get the events, whatever the extensions do.
+            """
+            unsent.update({id(event): event for event in events})
+
+            async def work() -> None:
+                for event in events:
+                    try:
+                        await self._extensions.notify(
+                            event, ctx, lambda event=event: id(event) in unsent
+                        )
+                    finally:
+                        send(event)
+
+            return work()
+
+        async def finish(*work: Coroutine[None, None, None]) -> None:
+            await supervisor.finish(*work)
+            # Handlers that still run are given up, and their events do not wait for them.
+            for event in list(unsent.values()):
+                with supervisor.keep_going():
+                    send(event)
+
+        def announce(index: int) -> ToolExecutionStart:
+            announced.add(index)
+            call = calls[index]
+            return {
+                "type": "tool_execution_start",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "args": call["arguments"],
+            }
+
+        def conclude(
+            index: int, result: ToolResult, is_error: bool
+        ) -> ToolExecutionEnd:
             call = calls[index]
             end: ToolExecutionEnd = {
                 "type": "tool_execution_end",
                 "toolCallId": call["id"],
                 "toolName": call["name"],
-                "result": {"content": [{"type": "text", "text": text}]},
+                "result": result,
                 "isError": is_error,
             }
-            if duration is not None:
-                end["durationMs"] = duration
-            self._emit(end)
-            result: ToolResultMessage = {
+            message: ToolResultMessage = {
                 "role": "toolResult",
                 "toolCallId": call["id"],
                 "toolName": call["name"],
-                "content": end["result"]["content"],
+                **result,
                 "isError": is_error,
                 "timestamp": time.time_ns() // 1_000_000,
             }
-            if duration is not None:
-                result["durationMs"] = duration
-            results[index] = result
+            if index in started:
+                duration = round((time.perf_counter() - started[index]) * 1000)
+                end["durationMs"] = message["durationMs"] = duration
+            results[index] = message
+            return end
 
-        async def run(index: int, name: str, arguments: dict[str, object]) -> None:
-            started = time.perf_counter()
-            is_error = False
-            try:
-                text = await _tools.run_tool(name, arguments, self._cwd)
-            except _tools.ToolError as error:
-                text, is_error = str(error), True
-            duration = round((time.perf_counter() - started) * 1000)
-            finish(index, text, is_error=is_error, duration=duration)
+        async def check() -> None:
+            for index, call in enumerate(calls):
+                if signal.cancelled:
+                    return
+                await tell(announce(index))
+                try:
+                    tool = self._tool(call, truncated)
+                    arguments = await self._extensions.before_call(
+                        tool, call["id"], tool.check(call["arguments"]), ctx
+                    )
+                except ToolError as error:
+                    # It may have been given up, and only now returned.
+                    if index not in results:
+                        await tell(conclude(index, to_result(str(error)), True))
+                else:
+                    ready.append((index, tool, arguments))
 
-        for index, call in enumerate(calls):
-            self._emit(
-                {
-                    "type": "tool_execution_start",
+        async def run(
+            index: int,
+            tool: RegisteredTool,
+            arguments: dict[str, object],
+            updates: asyncio.Queue[ToolExecutionUpdate | None],
+            published: asyncio.Event,
+        ) -> None:
+            # Whatever an extension made of its own cancellation, nothing starts now.
+            if signal.cancelled:
+                updates.put_nowait(None)
+                return
+            call = calls[index]
+            loop = asyncio.get_running_loop()
+
+            def progress(partial: str | ToolResult) -> None:
+                update: ToolExecutionUpdate = {
+                    "type": "tool_execution_update",
                     "toolCallId": call["id"],
                     "toolName": call["name"],
                     "args": call["arguments"],
+                    "partialResult": to_result(partial),
                 }
-            )
+                # Tools that are not async call this from their own thread.
+                loop.call_soon_threadsafe(updates.put_nowait, update)
+
+            returning = asyncio.Event()
+            if tool.changes_files:
+                supervisor.changes[asyncio.current_task()] = returning
+                # Counts if the change is given up before it returns.
+                returned[index] = to_result(_tools.HUNG_CHANGE), True
+            started[index] = time.perf_counter()
+            result: ToolResult
+            is_error = False
             try:
-                if answer["stopReason"] == "length":
-                    raise _tools.ToolError(
-                        f'Tool call "{call["name"]}" was not executed: the response hit '
-                        "the output token limit, so its arguments may be truncated. "
-                        "Re-issue the tool call with complete arguments."
-                    )
-                arguments = _tools.check_arguments(call)
-            except _tools.ToolError as error:
-                finish(index, str(error), is_error=True)
-            else:
-                ready.append((index, call["name"], arguments))
+                result = await tool.run(
+                    arguments, ToolContext(self._cwd, signal, call["id"], progress)
+                )
+            except ToolError as error:
+                result, is_error = to_result(str(error)), True
+            except asyncio.CancelledError as error:
+                if error.args != (_changes.GIVE_UP,):
+                    # Only a change that has not begun ends like this.
+                    returned.pop(index, None)
+                raise
+            finally:
+                returning.set()
+                # Comes after every update that the tool has sent. Later ones are ignored.
+                loop.call_soon(updates.put_nowait, None)
+            returned[index] = result, is_error
+            await published.wait()
+            if index in results:
+                # The tool was given up, and only now returned.
+                return
+            event: ToolResultEvent = {
+                "type": "tool_result",
+                "toolCallId": call["id"],
+                "toolName": call["name"],
+                "input": arguments,
+                **result,
+                "isError": is_error,
+            }
+            event = await self._extensions.after_call(
+                event, ctx, lambda: index not in results
+            )
+            result = {"content": event["content"]}
+            if "details" in event:
+                result["details"] = event["details"]
+            if "usage" in event:
+                result["usage"] = event["usage"]
+            if index not in results:
+                await tell(conclude(index, result, event["isError"]))
+
+        async def publish(
+            index: int,
+            updates: asyncio.Queue[ToolExecutionUpdate | None],
+            published: asyncio.Event,
+        ) -> None:
+            try:
+                while (update := await updates.get()) and index not in results:
+                    await tell(update)
+            finally:
+                published.set()
+
+        await finish(check())
+        work: list[Coroutine[None, None, None]] = []
+        for item in ready:
+            updates: asyncio.Queue[ToolExecutionUpdate | None] = asyncio.Queue()
+            published = asyncio.Event()
+            work += [
+                run(*item, updates, published),
+                publish(item[0], updates, published),
+            ]
+        await finish(*work)
+        aborted = to_result("Operation aborted"), True
+        # All of them have a result before an extension hears of the first one.
+        rest = {
+            index: conclude(index, *returned.get(index, aborted))
+            for index in range(len(calls))
+            if index not in results
+        }
+        # As in pi, a call that was never looked at is announced as well.
+        await finish(
+            *[
+                tell(end) if index in announced else tell(announce(index), end)
+                for index, end in rest.items()
+            ]
+        )
+        return [results[index] for index in range(len(calls))]
+
+    def _tool(self, call: ToolCall, truncated: bool) -> RegisteredTool:
+        """The tool to run the call with. Raises ToolError if it cannot run."""
+        name = call["name"]
+        if truncated:
+            raise ToolError(
+                f'Tool call "{name}" was not executed: the response hit '
+                "the output token limit, so its arguments may be truncated. "
+                "Re-issue the tool call with complete arguments."
+            )
+        if not (tool := self._tools.get(name)):
+            available = ", ".join(self._tools)
+            raise ToolError(f"Tool {name} not found. Available tools: {available}")
+        if "argumentsError" in call:
+            raise ToolError(
+                f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
+            )
+        return tool
+
+
+class _Supervisor:
+    """Runs tools and handlers in tasks that the run can give up.
+
+    In the task of the run itself, an extension could swallow its cancellation.
+    """
+
+    def __init__(self, signal: CancelSignal, is_hurried: Callable[[], bool]) -> None:
+        self.signal = signal
+        self.changes: dict[asyncio.Task[Any] | None, asyncio.Event] = {}
+        """Set once the tool of the task, which changes a file, has returned."""
+        self._is_hurried = is_hurried
+        self.failures: list[BaseException] = []
+        """What subscribers and saving raised. For the caller to raise in the end."""
+        self._deadline = math.inf
+        self._overtime = False
+
+    @contextmanager
+    def keep_going(self) -> Generator[None]:
         try:
-            async with asyncio.TaskGroup() as group:
-                for item in ready:
-                    group.create_task(run(*item))
-        except BaseExceptionGroup as failed:
-            # Only a subscriber can fail here, and its own exception is what we promise.
-            raise failed.exceptions[0] from None
-        ordered = [results[index] for index in range(len(calls))]
-        for result in ordered:
-            self._emit({"type": "message_start", "message": result})
-            self._record(result)
-        return ordered
+            yield
+        except Exception as error:  # noqa: BLE001
+            self.failures.append(error)
+            self.signal._set()
+
+    async def finish(self, *work: Coroutine[None, None, None]) -> None:
+        """Wait for the work. Once the run is cancelled, only for a limited time."""
+        now = asyncio.get_running_loop().time
+        if work and self.signal.cancelled:
+            self._limit()
+            if self._deadline <= now() and not self._overtime:
+                # Once, to tell the extensions what became of the calls.
+                self._overtime = True
+                self._deadline = now() + HURRY_SECONDS
+        tasks = [asyncio.create_task(item) for item in work]
+        running = set(tasks)
+        while running and now() < self._deadline:
+            try:
+                done, running = await asyncio.wait(
+                    running,
+                    timeout=None
+                    if self._deadline == math.inf
+                    else self._deadline - now(),
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+            except asyncio.CancelledError:
+                self._limit()
+                continue
+            if self._failed(done):
+                self._limit()
+        # In the order of the calls, so that events of those given up come in that order.
+        for task in tasks:
+            task.cancel()
+        # A change to a file that has begun goes on after that, and its result counts.
+        changing = running & self.changes.keys()
+        await self._wait_for_changes(changing)
+        # What cleans up when it is cancelled gets a moment for that, and so do the
+        # handlers of a change that ended only now.
+        end = now() + HURRY_SECONDS
+        while running and now() < end:
+            with suppress(asyncio.CancelledError):
+                done, running = await asyncio.wait(running, timeout=end - now())
+                self._failed(done)
+        for task in running & changing:
+            # Again, because a cancel by the end of the event loop can hide the first one.
+            task.cancel(_changes.GIVE_UP)
+
+    async def _wait_for_changes(self, tasks: set[asyncio.Task[None]]) -> None:
+        """Give up those that hang. Nothing extends or shortens their time."""
+        now = asyncio.get_running_loop().time
+        limit = now() + CHANGE_SECONDS
+        for task in tasks:
+            returned = self.changes[task]
+            while not returned.is_set() and now() < limit:
+                with suppress(asyncio.CancelledError, TimeoutError):
+                    async with asyncio.timeout_at(limit):
+                        await returned.wait()
+        for task in tasks:
+            if not self.changes[task].is_set():
+                task.cancel(_changes.GIVE_UP)
+
+    def _limit(self) -> None:
+        """Set the signal and the deadline, which only ever moves closer.
+
+        The end of the event loop cancels us too, more than once, but only the caller of
+        the prompt can shorten the time.
+        """
+        self.signal._set()
+        seconds = HURRY_SECONDS if self._is_hurried() else GRACE_SECONDS
+        limit = asyncio.get_running_loop().time() + seconds
+        self._deadline = min(self._deadline, limit)
+
+    def _failed(self, done: set[asyncio.Task[None]]) -> bool:
+        errors = [task.exception() for task in done if not task.cancelled()]
+        self.failures += [error for error in errors if error]
+        return any(errors)
 
 
 def _key(model: Model) -> str:
@@ -412,29 +790,25 @@ def _key(model: Model) -> str:
     return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
-def _system_message(cwd: str) -> SystemMessage:
-    snippets = "\n".join(
-        f"- {name}: {tool.snippet}" for name, tool in _tools.TOOLS.items()
-    )
+def _prompt_sections(
+    cwd: str, tools: dict[str, RegisteredTool]
+) -> dict[str, str | None]:
+    snippets = [
+        f"- {name}: {tool.snippet}" for name, tool in tools.items() if tool.snippet
+    ]
+    rules = [
+        "Use bash for file operations like ls, rg, find",
+        *(rule for tool in tools.values() for rule in tool.guidelines),
+        "Be concise in your responses",
+        "Show file paths clearly when working with files",
+    ]
+    # In order, and each one once.
+    listed = "\n".join(f"- {rule}" for rule in dict.fromkeys(rules) if rule)
     return {
-        "role": "system",
-        "content": "",
-        "sections": {
-            "preamble": "You are a coding assistant running inside ppi, a coding agent "
-            "harness. Help users inspect files, run commands, and modify code.",
-            "tools": f"<tools>\n{snippets}\n</tools>",
-            "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
-            "- Use read to examine files instead of cat or sed.\n"
-            "- Use edit for targeted changes. Batch changes to one file in a single "
-            "call.\n"
-            "- Each edits[].oldText must exactly and uniquely match the original file. "
-            "Keep matches short and non-overlapping; merge nearby changes without "
-            "including large unchanged regions.\n"
-            "- Use write only for new files or complete rewrites.\n"
-            "- Be concise in your responses\n"
-            "- Show file paths clearly when working with files\n</rules>",
-            "cwd": f"<cwd>\n{cwd}\n</cwd>",
-        },
-        "toolsAdded": [tool.declaration for tool in _tools.TOOLS.values()],
-        "timestamp": time.time_ns() // 1_000_000,
+        "preamble": "You are a coding assistant running inside ppi, a coding agent "
+        "harness. Help users inspect files, run commands, and modify code.",
+        "tools": "<tools>\n" + "\n".join(snippets) + "\n\nAdditional tools may be "
+        "available.\n</tools>",
+        "rules": f"<rules>\n{listed}\n</rules>",
+        "cwd": f"<cwd>\n{cwd}\n</cwd>",
     }

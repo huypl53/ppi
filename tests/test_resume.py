@@ -4,7 +4,9 @@ import asyncio
 import json
 import os
 import shutil
+import signal
 import subprocess
+import time
 from pathlib import Path
 from typing import Any
 
@@ -15,20 +17,27 @@ from fake_server import (
     FakeServer,
     anthropic_reply,
     anthropic_tools,
+    openai_call,
     openai_reply,
+    openai_tools,
     responses_call,
     responses_message,
     responses_reasoning,
     responses_reply,
 )
 from real_pi import FIXTURES, run_pi
+from test_abort import SIGNALS, started
 from test_cli import PPI, run
+from test_extensions import USAGE as SPENT
 from test_sessions import Entry, read
 
 from ppi import (
+    ExtensionAPI,
+    ExtensionError,
     ModelNotFoundError,
     PpiError,
     SessionFileError,
+    ToolResult,
     create_agent_session,
     fork_session,
     import_session,
@@ -466,7 +475,15 @@ def test_command_forks_the_whole_session(server: FakeServer) -> None:
 
 
 @pytest.mark.parametrize(
-    "why", ["unknown model", "no key", "settings", "own model", "no key, but a name"]
+    "why",
+    [
+        "unknown model",
+        "no key",
+        "settings",
+        "own model",
+        "no key, but a name",
+        "extension",
+    ],
 )
 @pytest.mark.parametrize("option", ["--fork", "--import"])
 def test_failed_command_leaves_no_copy(
@@ -488,6 +505,9 @@ def test_failed_command_leaves_no_copy(
         monkeypatch.delenv("ANTHROPIC_API_KEY")
     if "name" in why:
         args = ["--name", "x"]
+    if why == "extension":
+        Path("broken.py").write_text("def extension(pi):\n    1 / 0\n", "utf-8")
+        args = ["-e", "broken.py"]
     if why == "settings":
         (tmp_path / "home" / ".ppi" / "settings.json").write_text("{", "utf-8")
     before = {path: path.read_bytes() for path in folder.iterdir()}
@@ -1140,6 +1160,175 @@ async def test_nonsense_in_entries_does_no_harm(
     assert messages[-2:] == [("user", "Hi"), ("user", "Go on")]
 
 
+# Extensions
+
+
+def winking(pi: ExtensionAPI) -> None:
+    def wink() -> ToolResult:
+        """Wink."""
+        return {"content": [{"type": "text", "text": "Done"}], "usage": SPENT}
+
+    pi.register_tool(wink, prompt_snippet="Wink", prompt_guidelines=["Wink twice"])
+
+
+async def test_extension_that_is_gone_takes_its_tools_and_prompt_along(
+    server: FakeServer, tmp_path: Path, pi: tuple[Path, Path]
+) -> None:
+    server.reply(*anthropic_tools(("wink", {})))
+    server.reply(*anthropic_reply("One"))
+    async with await create_agent_session(extensions=[winking]) as session:
+        await session.prompt("a")
+        usage, path = session.usage, session.session_file
+    assert path
+    assert "Wink twice" in server.requests[-1].body["system"]
+    before = read(path)
+
+    # The model calls it again, because it can still see that it did.
+    server.reply(*anthropic_tools(("wink", {}), first_id=1))
+    server.reply(*anthropic_reply("Two"))
+    async with await create_agent_session(session_file=path) as session:
+        # What the tool spent counts as well.
+        assert session.usage == usage
+        assert usage["cost"]["total"] > 0.5
+        await session.prompt("b")
+    for request in server.requests[-2:]:
+        assert [tool["name"] for tool in request.body["tools"]] == TOOLS
+        assert "ink" not in request.body["system"]
+    (gone,) = server.requests[-1].body["messages"][-1]["content"]
+    assert gone["is_error"]
+    assert gone["content"].startswith("Tool wink not found. Available tools: read,")
+
+    change, *others = [entry["message"] for entry in read(path)[len(before) :]]
+    assert change["toolsRemoved"] == [{"name": "wink"}]
+    assert "toolsAdded" not in change
+    assert set(change["sections"]) == {"tools", "rules"}
+    assert [message["role"] for message in others] == [
+        *("user", "assistant", "toolResult", "assistant")
+    ]
+
+    # Pi reads the same out of it, and tells the model that the tool is gone.
+    copy = tmp_path / "copy.jsonl"
+    shutil.copy(path, copy)
+    server.reply(*anthropic_reply("Welcome"))
+    args = (*pi, tmp_path / "project", server, "--session", str(copy), "-p", "Pi")
+    assert await asyncio.to_thread(run_pi, *args) == "Welcome\n"
+    messages = server.requests[-1].body["messages"]
+    removed = {"type": "tool_reference", "name": "wink"}
+    assert {"type": "tool_removal", "tool": removed} in [
+        block
+        for message in messages
+        if message["role"] == "system"
+        for block in message["content"]
+    ]
+
+    server.reply(*anthropic_reply("Three"))
+    await talk("c", file=path, extensions=[winking])
+    assert "wink" in [tool["name"] for tool in server.requests[-1].body["tools"]]
+    assert "Wink twice" in server.requests[-1].body["system"]
+
+
+@pytest.mark.parametrize("model", ["local/m", LUNA])
+async def test_other_models_go_on_without_an_extension(
+    server: FakeServer, model: str
+) -> None:
+    server.reply(*anthropic_tools(("wink", {})))
+    server.reply(*anthropic_reply("One"))
+    path = await talk("a", extensions=[winking])
+    if model == LUNA:
+        call = responses_call("fc_1", "call_a", "wink", "{}")
+        server.reply(*responses_reply(call))
+        server.reply(*responses_reply(responses_message("msg_1", "Two")))
+    else:
+        server.reply(*openai_tools([openai_call("wink", "{}", index=0, id="call_a")]))
+        server.reply(*openai_reply("Two"))
+    await talk("b", file=path, **openai_options(server) | {"model": model})
+    assert read(path)[-1]["message"]["stopReason"] == "stop"
+    body = json.dumps(server.requests[-1].body)
+    assert "Tool wink not found" in body
+    assert "Wink twice" not in body
+
+
+# Interrupting
+
+
+@SIGNALS
+@pytest.mark.parametrize("option", ["--resume", "--fork"])
+def test_signal_ends_a_command_that_waits_for_a_choice(
+    server: FakeServer, option: str, number: signal.Signals, status: int
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    assert run("-p", "a").returncode == 0
+    (info,) = list_sessions()
+    before = info.path.read_bytes()
+    args = [option, *([info.id] if option == "--fork" else [])]
+    with started(PPI, *args, "-p", "b", stdin=subprocess.PIPE) as process:
+        assert process.stderr
+        shown = b""
+        while not shown.endswith(b"Number of the "):
+            shown += process.stderr.read(1)
+            assert len(shown) < 1000
+        process.send_signal(number)
+        _, errors = process.communicate(timeout=10)
+    # Nothing has begun that could be cleaned up.
+    assert process.returncode == -number
+    assert errors == b""
+    assert list(info.path.parent.iterdir()) == [info.path]
+    assert info.path.read_bytes() == before
+
+
+@pytest.mark.parametrize("option", ["--import", "--fork"])
+@pytest.mark.parametrize("how", ["waits", "hangs"])
+def test_interrupt_before_the_prompt_leaves_no_copy(
+    server: FakeServer, tmp_path: Path, option: str, how: str
+) -> None:
+    wait = "await asyncio.sleep(60)" if how == "waits" else "time.sleep(60)"
+    Path("slow.py").write_text(
+        "import asyncio, sys, time\n\n"
+        f"async def extension(pi):\n    print('loading', flush=True)\n    {wait}\n",
+        encoding="utf-8",
+    )
+    source = write(tmp_path / "pi.jsonl", user("Hi"), answer(text("Hello")))
+    args = [option, source, "-e", "slow.py", "-p", "b"]
+    with started(PPI, *args, stdin=subprocess.PIPE) as process:
+        assert process.stdin
+        assert process.stderr
+        process.stdin.write(b"2\n")
+        process.stdin.flush()
+        while b"loading" not in (shown := process.stderr.readline()):
+            assert shown
+        # It is there while the extension loads.
+        assert len(list(list_sessions())) == 1
+        process.send_signal(signal.SIGINT)
+        if how == "hangs":
+            time.sleep(0.1)
+            process.send_signal(signal.SIGINT)
+        assert process.communicate(timeout=10) == (b"", b"")
+    assert process.returncode == -signal.SIGINT
+    assert not list((tmp_path / "home").rglob("*.jsonl"))
+    assert server.requests == []
+
+
+@SIGNALS
+def test_interrupted_copy_stays_and_goes_on(
+    server: FakeServer, tmp_path: Path, number: signal.Signals, status: int
+) -> None:
+    source = write(tmp_path / "pi.jsonl", user("Hi"), answer(text("Hello")))
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    with started(PPI, "--import", source, "-p", "b") as process:
+        assert process.stdout
+        assert os.read(process.stdout.fileno(), 100) == b"Hel"
+        process.send_signal(number)
+        assert process.communicate(timeout=10) == (b"\n", b"")
+    assert process.returncode == status
+    (info,) = list_sessions()
+    assert read(info.path)[-1]["message"]["stopReason"] == "aborted"
+    server.reply(*anthropic_reply("Two"))
+    assert run("-c", "-p", "c").stdout == "Two\n"
+    assert conversation(server) == [
+        *(("user", "Hi"), ("assistant", "Hello"), ("user", "b"), ("user", "c"))
+    ]
+
+
 # Damage, and others who write
 
 
@@ -1289,6 +1478,14 @@ async def test_close_lets_go_of_the_session(server: FakeServer) -> None:
             await create_agent_session(session_file=path)
     with pytest.raises(ModelNotFoundError):
         await create_agent_session(session_file=path, model="x/y")
+
+    def refuse(error: ExtensionError) -> None:
+        raise error
+
+    with pytest.raises(ExtensionError):
+        await create_agent_session(
+            session_file=path, extensions=["gone.py"], on_extension_error=refuse
+        )
     async with await create_agent_session(session_file=path):
         pass
 

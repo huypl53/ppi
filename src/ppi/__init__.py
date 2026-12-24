@@ -1,5 +1,7 @@
 """A small terminal coding agent, extended through Python extensions and packages."""
 
+from ppi._contract import ExtensionContext, ToolContext
+from ppi._extensions import Extension, ExtensionAPI
 from ppi._models import Model, ModelCost, load_settings
 from ppi._session import AgentSession, create_agent_session
 from ppi._session_file import (
@@ -10,10 +12,12 @@ from ppi._session_file import (
     list_sessions,
     session_info,
 )
+from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     APIKeyError,
     AssistantMessage,
+    ExtensionError,
     Message,
     ModelNotFoundError,
     PpiError,
@@ -26,8 +30,15 @@ from ppi._types import (
     ThinkingContent,
     Tool,
     ToolCall,
+    ToolCallDecision,
+    ToolCallEvent,
+    ToolExecutionEnd,
+    ToolExecutionStart,
+    ToolExecutionUpdate,
     ToolResult,
+    ToolResultEvent,
     ToolResultMessage,
+    ToolResultPatch,
     Usage,
     UserMessage,
 )
@@ -37,6 +48,11 @@ __all__ = [
     "AgentEvent",
     "AgentSession",
     "AssistantMessage",
+    "CancelSignal",
+    "Extension",
+    "ExtensionAPI",
+    "ExtensionContext",
+    "ExtensionError",
     "Message",
     "Model",
     "ModelCost",
@@ -52,8 +68,16 @@ __all__ = [
     "ThinkingContent",
     "Tool",
     "ToolCall",
+    "ToolCallDecision",
+    "ToolCallEvent",
+    "ToolContext",
+    "ToolExecutionEnd",
+    "ToolExecutionStart",
+    "ToolExecutionUpdate",
     "ToolResult",
+    "ToolResultEvent",
     "ToolResultMessage",
+    "ToolResultPatch",
     "Usage",
     "UserMessage",
     "create_agent_session",

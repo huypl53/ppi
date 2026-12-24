@@ -1,6 +1,6 @@
 # ppi
 
-A small coding agent for the terminal, written in Python: a port of pi's concepts, built to be extended through Python extensions and packages. It is at an early stage: it answers one prompt with a model that can read, edit and write files and run shell commands.
+A small coding agent for the terminal, written in Python: a port of pi's concepts, built to be extended through Python extensions and packages. It is at an early stage: it answers one prompt with a model that can read, edit and write files and run shell commands, and it loads extensions.
 
 ```sh
 uv sync
@@ -48,4 +48,51 @@ Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file
 
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
+Ctrl-C stops the agent. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
+
 It is published as `ppi-agent`, because an unrelated project owns the name `ppi` on PyPI. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
+
+## Extensions
+
+An extension is one Python file with a function named `extension`. This one adds a tool, and blocks a command:
+
+```python
+from ppi import (
+    ExtensionAPI,
+    ExtensionContext,
+    ToolCallDecision,
+    ToolCallEvent,
+    ToolContext,
+)
+
+
+def extension(pi: ExtensionAPI) -> None:
+    @pi.register_tool
+    def count_words(path: str, ctx: ToolContext) -> str:
+        """Count the words in a text file."""
+        ctx.progress(f"Reading {path}")
+        with open(f"{ctx.cwd}/{path}", encoding="utf-8") as file:
+            return str(len(file.read().split()))
+
+    @pi.on("tool_call")
+    def gate(event: ToolCallEvent, ctx: ExtensionContext) -> ToolCallDecision | None:
+        if event["toolName"] == "bash" and "rm -rf" in event["input"]["command"]:
+            return {"block": True, "reason": "rm -rf is not allowed here."}
+        return None
+```
+
+```sh
+uv run ppi -e my_extension.py -p "How many words does README.md have?"
+```
+
+`register_tool` and `on` document the rest: a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and the other events. An application passes the same function to `create_agent_session(extensions=[extension])`.
+
+An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate.
+
+An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
+
+A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
+
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end.
+
+Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension prints goes to stderr, so that stdout holds only the answer.

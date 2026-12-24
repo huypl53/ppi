@@ -1,5 +1,6 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
+import asyncio
 import json
 import os
 import time
@@ -10,6 +11,7 @@ from typing import Any, Literal
 import httpx
 
 from ppi._http import (
+    ABORTED,
     FAILURES,
     ProviderError,
     check_address,
@@ -38,7 +40,10 @@ MAX_TOKENS = 32_000
 async def stream(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
-    """Stream one reply. As in pi, a failure ends it with an "error" message."""
+    """Stream one reply. As in pi, a failure ends it with an "error" message.
+
+    Cancelling it ends it with an "aborted" message, which holds the reply so far.
+    """
     message: AssistantMessage = {
         "role": "assistant",
         "content": [],
@@ -116,6 +121,8 @@ async def stream(
     except FAILURES as error:
         failure = explain(error, "Anthropic", "Anthropic", address(model)[1], key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
+    except asyncio.CancelledError:
+        message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     if tool_input:
         message = _with_input(message, "".join(tool_input))
     if not started:

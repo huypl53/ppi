@@ -8,20 +8,21 @@ import stat
 import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import suppress
 from itertools import accumulate, chain, islice, pairwise
 from operator import add
 from pathlib import Path
 from typing import BinaryIO
 
+from ppi._signal import CancelSignal
 from ppi._types import Tool
 
 
 def _start_queue() -> None:
     # One thread makes all changes in the order they were requested, whatever path, link
     # or spelling leads to a file.
-    # shortcut: changes to different files wait for each other too, give each file its
-    # own queue if a slow disk makes that noticeable.
+    # shortcut: changes to different files wait for each other too, and one that hangs
+    # blocks those of every session in this process. Give each file its own queue if a
+    # slow disk makes that noticeable.
     global _queue
     _queue = ThreadPoolExecutor(1, "ppi-changes")
 
@@ -30,6 +31,9 @@ _queue: ThreadPoolExecutor
 _start_queue()
 # A forked process has no threads but its own.
 os.register_at_fork(after_in_child=_start_queue)
+
+GIVE_UP = "give up"
+"""The message of a cancel that ends the wait for a change that has begun."""
 
 EDIT: Tool = {
     "name": "edit",
@@ -106,7 +110,9 @@ type _Place = tuple[int, int]
 """A line and a column."""
 
 
-async def edit(cwd: str, path: str, edits: list[dict[str, str]]) -> str:
+async def edit(
+    cwd: str, signal: CancelSignal, path: str, edits: list[dict[str, str]]
+) -> str:
     if not edits:
         raise ValueError("edits must contain at least one replacement.")
 
@@ -134,10 +140,10 @@ async def edit(cwd: str, path: str, edits: list[dict[str, str]]) -> str:
             _overwrite(stream, old, new.encode())
         return f"Successfully replaced {len(edits)} block(s) in {path}."
 
-    return await _in_turn(change)
+    return await _in_turn(change, signal)
 
 
-async def write(cwd: str, path: str, content: str) -> str:
+async def write(cwd: str, signal: CancelSignal, path: str, content: str) -> str:
     def change() -> str:
         data = content.encode()
         try:
@@ -149,7 +155,7 @@ async def write(cwd: str, path: str, content: str) -> str:
                 _overwrite(stream, stream.read(), data)
         return f"Successfully wrote to {path}"
 
-    return await _in_turn(change)
+    return await _in_turn(change, signal)
 
 
 def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
@@ -287,17 +293,21 @@ def _join(before: str, after: str) -> str:
     return before + seam + after
 
 
-async def _in_turn(change: Callable[[], str]) -> str:
-    future = _queue.submit(change)
-    try:
-        return await asyncio.wrap_future(future)
-    except asyncio.CancelledError:
-        # A change that has begun cannot be stopped. Once the prompt has ended, nothing
-        # must change any more.
-        if not future.cancel():
-            with suppress(Exception):
-                await asyncio.wrap_future(future)
-        raise
+async def _in_turn(change: Callable[[], str], signal: CancelSignal) -> str:
+    def begin() -> str:
+        if signal.cancelled:
+            raise ValueError("Operation aborted")
+        return change()
+
+    future = _queue.submit(begin)
+    while True:
+        try:
+            return await asyncio.wrap_future(future)
+        except asyncio.CancelledError as error:
+            # A change that has begun cannot be stopped, so its result still counts, until
+            # the session gives it up.
+            if future.cancel() or error.args == (GIVE_UP,):
+                raise
 
 
 def locate(cwd: str, name: str) -> Path:

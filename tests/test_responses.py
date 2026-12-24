@@ -59,6 +59,48 @@ async def ask(settings: dict[str, Any], prompt: str = "Go") -> AssistantMessage:
         return answer
 
 
+async def test_aborted_reply_is_recorded_and_not_sent_again(
+    server: FakeServer, settings: dict[str, Any], tmp_path: Path
+) -> None:
+    note = responses_message("msg_1", "Let me")
+    done = responses_call("fc_1", "call_a", "bash", '{"command": "touch ran"}')
+    cut = responses_call("fc_2", "call_b", "bash", '{"command": "touch ran"}')
+    # In one piece, so that both calls have arrived when the text has.
+    items = [*responses_item(0, note), *responses_item(1, done)]
+    parts = [responses_start(), *items, *responses_item(2, cut)[:2]]
+    server.reply("".join(map(str, parts)), Barrier())
+    server.reply(*responses_reply(responses_message("msg_2", "Fine")))
+    arrived = asyncio.Event()
+
+    def listener(event: AgentEvent) -> None:
+        if event["type"] == "message_update":
+            arrived.set()
+
+    async with await create_agent_session(settings=settings) as session:
+        session.subscribe(listener)
+        prompt = asyncio.create_task(session.prompt("Hi"))
+        await asyncio.wait_for(arrived.wait(), 5)
+        await session.abort()
+        await prompt
+        *_, user, answer = session.messages
+        assert (user["role"], answer["role"]) == ("user", "assistant")
+        await session.prompt("Again")
+        assert session.last_assistant_text == "Fine"
+    assert answer["role"] == "assistant"
+    assert answer["stopReason"] == "aborted"
+    assert answer.get("errorMessage") == "This operation was aborted"
+    said, whole, half = answer["content"]
+    assert said["type"] == "text"
+    assert said["text"] == "Let me"
+    assert whole["type"] == "toolCall"
+    assert half["type"] == "toolCall"
+    assert whole["arguments"] == {"command": "touch ran"}
+    assert '{"comm' in half.get("argumentsError", "")
+    assert not (tmp_path / "project" / "ran").exists()
+    roles = [item["role"] for item in server.requests[1].body["input"]]
+    assert roles == ["system", "user", "user"]
+
+
 async def test_text_reasoning_and_calls_stream_and_go_back(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:

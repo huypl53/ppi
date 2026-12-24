@@ -1423,3 +1423,39 @@ async def test_output_limit_counts_tools(
     prompt = len("".join(filter(None, system["sections"].values())))
     expected = 8000 - 4096 - 1 - -(-prompt // 4) - -(-len(declared) // 4)
     assert first == min(4000, expected)
+
+
+async def test_aborted_reply_is_recorded_and_not_sent_again(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    # In one piece, so that the start of the call has arrived when the text has.
+    parts = [
+        openai_chunk({"role": "assistant", "content": "Let me"}),
+        openai_chunk({"tool_calls": [openai_call("bash", '{"comm', id="call_1")]}),
+    ]
+    server.reply("".join(parts), Barrier())
+    server.reply(*openai_reply("Fine"))
+    arrived = asyncio.Event()
+
+    def listener(event: AgentEvent) -> None:
+        if event["type"] == "message_update":
+            arrived.set()
+
+    async with await create_agent_session(settings=settings) as session:
+        session.subscribe(listener)
+        prompt = asyncio.create_task(session.prompt("Hi"))
+        await asyncio.wait_for(arrived.wait(), 5)
+        await session.abort()
+        await prompt
+        answer = session.messages[-1]
+        await session.prompt("Again")
+        assert session.last_assistant_text == "Fine"
+    assert answer["role"] == "assistant"
+    assert answer["stopReason"] == "aborted"
+    assert answer.get("errorMessage") == "This operation was aborted"
+    said, call = answer["content"]
+    assert said == {"type": "text", "text": "Let me"}
+    assert call["type"] == "toolCall"
+    assert '{"comm' in call.get("argumentsError", "")
+    roles = [message["role"] for message in server.requests[1].body["messages"]]
+    assert roles == ["system", "user", "user"]

@@ -294,8 +294,7 @@ def _valid(messages: list[Message]) -> list[Message]:
         if message["role"] == "assistant":
             before = _call_ids(message)
             message = unique_ids(message, used)
-            failed = message["stopReason"] in ("error", "aborted")
-            calls = [] if failed else list(zip(before, _call_ids(message), strict=True))
+            calls = list(zip(before, _call_ids(message), strict=True))
             place = len(result) + 1
         result.append(message)
     if any(message["role"] == "system" for message in messages):

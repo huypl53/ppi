@@ -1,0 +1,498 @@
+"""The contract between tools and the agent, the same for built-in and extension tools."""
+
+import asyncio
+import concurrent.futures
+import contextvars
+import functools
+import inspect
+import json
+import re
+import threading
+import typing
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
+from typing import Any
+
+import jsonschema
+from pydantic import PydanticUserError, TypeAdapter, ValidationError
+from pydantic.json_schema import GenerateJsonSchema
+from pydantic_core import PydanticSerializationError
+from referencing import Registry
+
+from ppi._signal import CancelSignal
+from ppi._types import Tool, ToolResult, describe
+
+MAX_ERRORS = 10
+
+
+@dataclass(frozen=True)
+class ExtensionContext:
+    """What a handler or a tool can know about the session it runs in.
+
+    Only ppi creates contexts. Later versions may add fields.
+    """
+
+    cwd: str
+    signal: CancelSignal
+    """Set when the user interrupts. There is always one: outside a run it is not set.
+
+    Return soon after that. What still runs two seconds later is cancelled.
+    """
+
+
+@dataclass(frozen=True)
+class ToolContext(ExtensionContext):
+    """What a tool gets besides its arguments.
+
+    Only ppi creates contexts. Later versions may add fields.
+    """
+
+    call_id: str
+    progress: Callable[[str | ToolResult], None]
+    """Show subscribers a result so far. The model sees only the final one."""
+
+
+type ToolOutput = str | ToolResult | None
+type ToolFunction = Callable[..., Awaitable[ToolOutput] | ToolOutput]
+
+
+class ToolError(Exception):
+    """A failure whose message is the tool's result."""
+
+
+@dataclass(frozen=True)
+class RegisteredTool:
+    declaration: Tool
+    function: ToolFunction
+    """Takes the arguments as one dictionary, and the context."""
+    snippet: str = ""
+    guidelines: tuple[str, ...] = ()
+    sequential: bool = False
+    convert: Callable[[dict[str, object]], object] | None = None
+    """Raises if a typed function does not accept the arguments."""
+    defaults: dict[str, object] = field(default_factory=dict)
+    """Of a typed function, as far as its schema shows them."""
+    changes_files: bool = False
+    """The run waits for the built-in tools that do, so that nothing changes after it."""
+
+    def check(self, arguments: dict[str, object]) -> dict[str, object]:
+        """The arguments to run the tool with, and the defaults. Raises ToolError."""
+        name = self.declaration["name"]
+        try:
+            arguments = json_copy(arguments)
+        except (TypeError, ValueError, RecursionError) as error:
+            raise ToolError(
+                f'Validation failed for tool "{name}": the arguments do not fit in JSON: '
+                f"{error}"
+            ) from None
+        try:
+            validator = _validator(self.declaration["parameters"])
+            _coerce(validator, arguments)
+            given = _without(self.defaults, arguments)
+            errors = [
+                ".".join([*map(str, error.absolute_path)]) + f": {error.message}"
+                if error.absolute_path
+                else error.message
+                for error in validator.iter_errors(given)
+            ]
+            if not errors and self.convert:
+                with contained():
+                    self.convert(given)
+        except ValidationError as error:
+            errors = _problems(error)
+        except RecursionError:
+            raise ToolError(
+                f'Validation failed for tool "{name}": the arguments are nested too deeply'
+            ) from None
+        # Among others, what a validator of a typed function raises.
+        except Exception as error:  # noqa: BLE001
+            errors = [describe(error)]
+        if errors:
+            listed = "\n".join(f"  - {error}" for error in errors[:MAX_ERRORS])
+            raise ToolError(
+                f'Validation failed for tool "{name}":\n{listed}\n\n'
+                f"Received arguments:\n{json.dumps(arguments)}"
+            )
+        return json_copy(self.defaults) | given
+
+    async def run(self, arguments: dict[str, object], ctx: ToolContext) -> ToolResult:
+        """Raises ToolError with what to tell the model if the tool fails."""
+
+        def start() -> Awaitable[ToolOutput | Awaitable[ToolOutput]] | ToolOutput:
+            # Checked here, because `call` starts this a moment later.
+            if ctx.signal.cancelled:
+                raise ToolError("Operation aborted")
+            if _is_async(self.function):
+                return self.function(arguments, ctx)
+            return _in_thread(self.function, arguments, ctx)
+
+        try:
+            # A task in between could lose the result of a change, or the message of the
+            # cancel that gives it up. Only built-in tools change files this way.
+            output = start() if self.changes_files else await call(start)
+            if inspect.isawaitable(output):
+                output = await (output if self.changes_files else call(lambda: output))
+            return to_result(output)
+        except ToolError:
+            raise
+        # Whatever goes wrong in a tool is for the model to read and work around.
+        except Exception as error:  # noqa: BLE001
+            raise ToolError(describe(error)) from error
+
+
+def define_tool(
+    function: ToolFunction,
+    *,
+    name: str | None,
+    description: str | None,
+    parameters: dict[str, Any] | None,
+    prompt_snippet: str,
+    prompt_guidelines: list[str] | tuple[str, ...],
+    sequential: bool,
+) -> RegisteredTool:
+    """Raises ValueError or TypeError if a provider or the agent could not use it."""
+    if not callable(function):
+        raise TypeError(f"register_tool needs a function, not {function!r}")
+    if parameters is None and (
+        # These become routines in Python 3.14.
+        isinstance(function, functools.partial) or not inspect.isroutine(function)
+    ):
+        raise TypeError(
+            f"{function!r} has no type hints that ppi can read. Pass parameters=, or "
+            "call it in a function of your own."
+        )
+    name = name or getattr(function, "__name__", "")
+    # One bad name or schema would make the provider refuse every request.
+    if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        raise ValueError(
+            f'"{name}" cannot be the name of a tool. Use up to 64 letters, digits, '
+            "underscores and dashes."
+        )
+    # Any other callable would give the documentation of its class.
+    if not description and inspect.isroutine(function):
+        description = inspect.getdoc(function)
+    if not description:
+        raise ValueError(
+            f'Tool "{name}" has no description for the model. Give its function a '
+            "docstring, or pass description=."
+        )
+    if isinstance(prompt_guidelines, str):
+        raise TypeError(f'prompt_guidelines of tool "{name}" must be a list of strings')
+    convert = None
+    defaults: dict[str, object] = {}
+    if parameters is None:
+        parameters, defaults, convert, function = _typed(name, function)
+    try:
+        parameters = json_copy(parameters)
+    except (TypeError, ValueError) as error:
+        raise ValueError(
+            f'The parameters of tool "{name}" do not fit in JSON: {error}'
+        ) from None
+    if parameters.get("type") != "object":
+        raise ValueError(f'The parameters of tool "{name}" must have the type "object"')
+    try:
+        jsonschema.validators.validator_for(
+            parameters, default=jsonschema.Draft202012Validator
+        ).check_schema(parameters)
+    except jsonschema.SchemaError as error:
+        raise ValueError(
+            f'The parameters of tool "{name}" are not a valid JSON Schema: '
+            f"{error.message}"
+        ) from None
+    if not convert:
+        _check_takes_two(name, function)
+    return RegisteredTool(
+        {"name": name, "description": description, "parameters": parameters},
+        function,
+        " ".join(prompt_snippet.split()),
+        tuple(rule.strip() for rule in prompt_guidelines),
+        sequential,
+        convert,
+        defaults,
+    )
+
+
+def _check_takes_two(name: str, function: ToolFunction) -> None:
+    try:
+        signature = inspect.signature(function)
+    except ValueError:
+        # Some functions written in C do not tell.
+        return
+    try:
+        signature.bind({}, None)
+    except TypeError as error:
+        raise TypeError(
+            f'With parameters=, ppi calls the function of tool "{name}" with the '
+            f"arguments as one dictionary, and the context: {error}"
+        ) from None
+
+
+class _Schema(GenerateJsonSchema):
+    """Leaves out the default values that JSON cannot hold, without a warning."""
+
+    ignored_warning_kinds = {"skipped-choice", "non-serializable-default"}  # noqa: RUF012
+
+    def encode_default(self, dft: object) -> object:
+        try:
+            return json_copy(super().encode_default(dft))
+        except (TypeError, ValueError) as error:
+            raise PydanticSerializationError(str(error)) from error
+
+
+def _typed(
+    name: str, function: ToolFunction
+) -> tuple[
+    dict[str, Any],
+    dict[str, object],
+    Callable[[dict[str, object]], object],
+    ToolFunction,
+]:
+    """Its schema, its defaults, a check for its arguments, and a way to call it."""
+    signature = inspect.signature(function)
+    with _resolving_types(name):
+        hints = typing.get_type_hints(function, include_extras=True)
+    contexts = [key for key in signature.parameters if hints.get(key) is ToolContext]
+    accepted = []
+    for key, parameter in signature.parameters.items():
+        if parameter.kind not in (
+            parameter.POSITIONAL_OR_KEYWORD,
+            parameter.KEYWORD_ONLY,
+        ):
+            raise TypeError(
+                f'Tool "{name}" cannot have the parameter {parameter}. Name every '
+                "argument, or describe them with parameters=."
+            )
+        if key in contexts:
+            continue
+        if key not in hints:
+            raise TypeError(
+                f'Parameter "{key}" of tool "{name}" needs a type, so that the model '
+                "knows what to send. The type of the context is ToolContext."
+            )
+        if {ExtensionContext, ToolContext} & {hints[key], *typing.get_args(hints[key])}:
+            raise TypeError(
+                f'Parameter "{key}" of tool "{name}" must have the type ToolContext, '
+                "and no other, to receive the context."
+            )
+        accepted.append(parameter.replace(annotation=hints[key]))
+
+    def collect(**arguments: object) -> dict[str, object]:
+        return arguments
+
+    # Pydantic describes and validates the arguments of a function by its signature.
+    # This one stands in for the tool, without the context and without running it.
+    vars(collect)["__signature__"] = signature.replace(
+        parameters=accepted, return_annotation=inspect.Signature.empty
+    )
+    collect.__annotations__ = {key.name: key.annotation for key in accepted}
+    with _resolving_types(name):
+        adapter: TypeAdapter[dict[str, object]] = TypeAdapter(collect)  # ty: ignore[invalid-type-form]
+        schema = adapter.json_schema(schema_generator=_Schema)
+    defaults = {
+        key: json_copy(argument["default"])
+        for key, argument in schema.get("properties", {}).items()
+        if "default" in argument
+    }
+
+    def convert(arguments: dict[str, object]) -> dict[str, object]:
+        return adapter.validate_json(json.dumps(arguments))
+
+    def run(
+        arguments: dict[str, object], ctx: ToolContext
+    ) -> Awaitable[ToolOutput] | ToolOutput:
+        # The function has its own defaults. JSON cannot hold every one of them.
+        given = convert(_without(defaults, arguments))
+        return function(**given, **dict.fromkeys(contexts, ctx))
+
+    async def run_async(arguments: dict[str, object], ctx: ToolContext) -> ToolOutput:
+        output = run(arguments, ctx)
+        return await output if inspect.isawaitable(output) else output
+
+    return schema, defaults, convert, run_async if _is_async(function) else run
+
+
+@contextmanager
+def _resolving_types(name: str) -> Generator[None]:
+    try:
+        yield
+    # Pydantic's own error for this is a NameError, too.
+    except (NameError, AttributeError, PydanticUserError) as error:
+        cause = str(error)
+        if isinstance(error, PydanticUserError):
+            if error.code != "class-not-fully-defined":
+                raise
+            cause = "a model refers to a type that did not exist yet"
+        raise TypeError(
+            f'A type of tool "{name}" cannot be found: {cause}. Types must be defined '
+            "at module level and imported at run time, not inside of extension() or "
+            "under TYPE_CHECKING."
+        ) from error
+
+
+def to_result(output: object) -> ToolResult:
+    if output is None:
+        return {"content": []}
+    if isinstance(output, str):
+        return {"content": [{"type": "text", "text": output}]}
+    try:
+        return json_copy(_RESULT.validate_python(output))
+    except ValidationError as error:
+        raise TypeError(
+            "The tool ran, but did not return a string or a valid ToolResult: "
+            + "; ".join(_problems(error)[:MAX_ERRORS])
+        ) from None
+    except (TypeError, ValueError) as error:
+        raise TypeError(
+            f"The tool ran, but its result does not fit in JSON: {error}"
+        ) from None
+
+
+_RESULT = TypeAdapter(ToolResult)
+
+
+async def call[**P, T](
+    function: Callable[P, Awaitable[T] | T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Call code of an extension. See `contained`."""
+
+    async def work() -> T:
+        with contained():
+            result = function(*args, **kwargs)
+            return await result if inspect.isawaitable(result) else result
+
+    caller = asyncio.current_task()
+    before = caller.cancelling() if caller else 0
+    try:
+        # In its own task, so that it can cancel that one, and not the run.
+        return await asyncio.create_task(work())
+    except asyncio.CancelledError as error:
+        if caller and caller.cancelling() > before:
+            raise
+        raise RuntimeError("it was cancelled") from error
+
+
+@contextmanager
+def contained() -> Generator[None]:
+    """Raise all that goes wrong in the code of an extension as an Exception.
+
+    What does not come from the extension passes: Ctrl-C, and that the run is cancelled.
+    """
+    try:
+        yield
+    except (Exception, KeyboardInterrupt, GeneratorExit):
+        raise
+    except SystemExit as error:
+        raise RuntimeError(f"it tried to exit with status {error.code}") from error
+    except asyncio.CancelledError as error:
+        task = asyncio.current_task()
+        if task and task.cancelling():
+            raise
+        # Something it waited for was cancelled, and not the run.
+        raise RuntimeError("it was cancelled") from error
+    except BaseException as error:
+        if isinstance(error, BaseExceptionGroup) and error.subgroup(KeyboardInterrupt):
+            raise
+        raise RuntimeError(f"it raised {describe(error, with_type=True)}") from error
+
+
+def _without(
+    defaults: dict[str, object], arguments: dict[str, object]
+) -> dict[str, object]:
+    """The arguments that are not only the default."""
+    return {
+        key: value
+        for key, value in arguments.items()
+        # As JSON, because in Python True equals 1.
+        if key not in defaults or json.dumps(value) != json.dumps(defaults[key])
+    }
+
+
+def json_copy[T](value: T) -> T:
+    return json.loads(json.dumps(value, allow_nan=False))
+
+
+async def _in_thread[**P, T](
+    function: Callable[P, T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    # Not asyncio.to_thread, because its threads keep a program that ends waiting for
+    # a tool that never returns.
+    future: concurrent.futures.Future[T] = concurrent.futures.Future()
+    future.set_running_or_notify_cancel()
+    context = contextvars.copy_context()
+
+    def work() -> None:
+        try:
+            result = context.run(function, *args, **kwargs)
+        except BaseException as error:  # noqa: BLE001, raised where it is awaited
+            future.set_exception(error)
+        else:
+            future.set_result(result)
+
+    threading.Thread(target=work, daemon=True).start()
+    return await asyncio.wrap_future(future)
+
+
+def _is_async(function: Callable[..., object]) -> bool:
+    return inspect.iscoroutinefunction(function) or inspect.iscoroutinefunction(
+        getattr(function, "__call__", None)  # noqa: B004, an object with async __call__
+    )
+
+
+def _validator(schema: dict[str, Any]) -> jsonschema.protocols.Validator:
+    kind = jsonschema.validators.validator_for(
+        schema, default=jsonschema.Draft202012Validator
+    )
+    # With an empty registry, a reference to another document is an error, not a download.
+    return kind(schema, registry=Registry())
+
+
+def _coerce(
+    validator: jsonschema.protocols.Validator, arguments: dict[str, Any]
+) -> None:
+    """Accept what models often send.
+
+    That is "5" for 5, null for an argument left out, and for a list its JSON as text or
+    its only item.
+    """
+    for error in list(validator.iter_errors(arguments)):
+        for cause in (error, *(error.context or ())):
+            if cause.validator != "type" or not cause.absolute_path:
+                continue
+            *parents, key = cause.absolute_path
+            holder: Any = arguments
+            for parent in parents:
+                holder = holder[parent]
+            if cause.instance is None and isinstance(holder, dict):
+                holder.pop(key, None)
+                break
+            value = cause.instance
+            if isinstance(value, str):
+                try:
+                    value = json_copy(json.loads(value))
+                except (ValueError, RecursionError):
+                    continue
+            expected = cause.validator_value
+            expected = {expected} if isinstance(expected, str) else {*expected}
+            if isinstance(value, dict) and cause is error:
+                value = [value]
+            if (
+                isinstance(value, list)
+                and "array" in expected
+                or isinstance(value, bool)
+                and "boolean" in expected
+                or isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and expected & {"number", "integer"}
+            ):
+                holder[key] = value
+                break
+
+
+def _problems(error: ValidationError) -> list[str]:
+    return [
+        ".".join(map(str, problem["loc"])) + f": {problem['msg']}"
+        if problem["loc"]
+        else problem["msg"]
+        for problem in error.errors(include_url=False)
+    ]
