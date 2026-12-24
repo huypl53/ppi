@@ -765,6 +765,17 @@ class AgentSession:
         self._emit_queue()
         return cleared
 
+    def _clear_queue_of(self, extension: str) -> bool:
+        """For `ExtensionAPI.clear_queue`."""
+        found = False
+        for queue in (self._steering, self._follow_up):
+            left = [queued for queued in queue if queued.extension != extension]
+            found |= len(left) < len(queue)
+            queue[:] = left
+        if found:
+            self._emit_queue()
+        return found
+
     async def abort(self) -> None:
         """Stop a running prompt, and return once the agent has settled.
 
@@ -1826,9 +1837,13 @@ class AgentSession:
         if self._signal.cancelled:
             return False
         try:
-            return bool(
+            is_shorter = bool(
                 await _compaction.compact(self, self._request(), reason, failed=failed)
             )
+            if is_shorter:
+                # What `session_compact` handlers add belongs into the next request.
+                self._add_waiting()
+            return is_shorter
         except CompactionError as error:
             # Subscribers have heard of it.
             self._has_failed_to_compact |= not isinstance(error, _compaction.Cancelled)

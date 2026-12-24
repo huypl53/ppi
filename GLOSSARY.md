@@ -16,6 +16,14 @@ _Avoid_: Plugin, hook, addon
 An **Extension** that ships with the agent, is off until the user turns it on, and uses only the public API.
 _Avoid_: Core feature, module
 
+**Todo List**:
+The steps of longer work that the model keeps with the **Built-in Extension** `todo`. It belongs to one **Session**.
+_Avoid_: Task list, plan, checklist
+
+**Reminder**:
+A **Custom Message** of the extension `todo` that tells the model it has forgotten to make, update or finish its **Todo List**.
+_Avoid_: Nudge, warning, notification
+
 **Sub-agent**:
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
