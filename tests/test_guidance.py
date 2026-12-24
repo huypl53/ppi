@@ -903,3 +903,50 @@ def test_text_without_front_matter(text: str) -> None:
 def test_front_matter_that_is_indented() -> None:
     found, _ = split_front_matter("---\n  name: a\n  description: |\n    b\n---\n")
     assert found == {"name": "a", "description": "b\n"}
+
+
+async def test_a_child_session_gets_those_of_its_parent(server: FakeServer) -> None:
+    instructions = make(home(".ppi/AGENTS.md"), "Be brief.")
+    skill(home(".ppi/skills/review"), "review", "Reviews code")
+    make(home(".ppi/prompts/ask.md"), "Ask about $1")
+    skill(home(".ppi/skills/broken"), "broken", "")
+    for _ in range(3):
+        server.reply(*anthropic_reply("Hello"))
+    async with await create_agent_session(discover=True) as session:
+        await session.prompt("Hi")
+        make(instructions, "Be verbose.")
+        skill(home(".ppi/skills/review"), "review", "Edited")
+        skill(home(".ppi/skills/new"), "new", "New")
+        async with await session.create_child_session() as child:
+            # The parent has already told the user.
+            assert len(session.warnings) == 1
+            assert child.warnings == []
+            assert child.commands == session.commands
+            await child.prompt("/ask cats")
+        async with await session.create_child_session(tools=["write"]) as child:
+            await child.prompt("Hi")
+    texts = [prompt(server, index) for index in range(3)]
+    for name in ("project_context", "skills"):
+        assert section(texts[0], name)
+        assert section(texts[1], name) == section(texts[0], name)
+    assert "Be brief." in texts[1]
+    assert "Reviews code" in texts[1]
+    assert asked(server, 1) == "Ask about cats"
+    # It could not read one.
+    assert section(texts[2], "project_context")
+    assert section(texts[2], "skills") is None
+
+
+async def test_without_discovery_a_child_session_gets_none(server: FakeServer) -> None:
+    make(home(".ppi/AGENTS.md"), "Be brief.")
+    make(Path("AGENTS.md"), "Be brief.")
+    skill(home(".ppi/skills/review"), "review", "Reviews code")
+    server.reply(*anthropic_reply("Hello"))
+    async with (
+        await create_agent_session() as session,
+        await session.create_child_session() as child,
+    ):
+        assert child.commands == []
+        await child.prompt("Hi")
+    assert section(prompt(server), "project_context") is None
+    assert section(prompt(server), "skills") is None

@@ -14,8 +14,12 @@ from collections.abc import Callable, Generator, Mapping
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import EntryPoint
+from importlib.metadata import version as installed_version
 from pathlib import Path
 from typing import Any
+
+from ppi import _builtin
+from ppi._local import Imported, file_hash, is_builtin, python_files
 
 TYPE = "ppi.audit"
 """The `customType` of the entries."""
@@ -25,6 +29,15 @@ type Actor = Mapping[str, str]
 
 # A variable of the context, because tasks that the extension starts inherit it.
 _actor: ContextVar[Actor | None] = ContextVar("ppi_actor", default=None)
+
+PARENT: Actor = {"by": "parent"}
+"""What a child session records of its parent, whose tool calls are not in its file."""
+
+outcomes: ContextVar[list[str] | None] = ContextVar("ppi_outcomes", default=None)
+"""Set while a session shows a dialog, for the session that it may pass the dialog on to.
+
+The other one does not record the dialog again, but adds how it ended here.
+"""
 
 _SAW_ONLY_WHAT_IS_SAVED = frozenset(
     {
@@ -101,35 +114,38 @@ def code_of(source: Callable[..., object]) -> Any:
 
 
 def describe_extension(
-    name: str, source: str | os.PathLike[str] | EntryPoint | Callable[..., object]
+    name: str, source: Imported | EntryPoint | Callable[..., object]
 ) -> dict[str, object]:
     """Which code an extension consists of. Call it right after that was loaded."""
     version = None
     if isinstance(source, EntryPoint):
         version = source.dist.version if source.dist else None
-        root, files = _package(source.module)
+        outermost = 1
+        if is_builtin(source):
+            # Its own code, and not all of ppi.
+            version = installed_version("ppi-agent")
+            outermost = _builtin.__name__.count(".") + 2
+        root, files = _package(source.module, outermost)
+        hashes = {file: file_hash(file) for file in files}
+    elif isinstance(source, Imported):
+        root, main = source.file.path, source.code.path
+        # What really ran, which can be older than the files.
+        hashes = {root: source.code.hashes[main]}
+        if root.name == "__init__.py":
+            # Where it finds its helpers, also if it is a link.
+            root, hashes = main.parent, source.code.hashes
     else:
         root = _file(source)
-        files = [root] if root else []
-        if (
-            root
-            and root.name == "__init__.py"
-            and isinstance(source, str | os.PathLike)
-        ):
-            # Where it finds its helpers, also if it is a link.
-            root = Path(os.path.realpath(root)).parent
-            files = _python_files(root)
+        hashes = {root: file_hash(root)} if root else {}
     return {
         "name": name,
         "source": str(root) if root else None,
         "version": version,
-        "sha256": _digest(root, files) if root else None,
+        "sha256": _digest(root, hashes) if root else None,
     }
 
 
-def _file(source: str | os.PathLike[str] | Callable[..., object]) -> Path | None:
-    if isinstance(source, str | os.PathLike):
-        return Path(source).expanduser().absolute()
+def _file(source: Callable[..., object]) -> Path | None:
     try:
         found = inspect.getsourcefile(inspect.unwrap(code_of(source)))
     except (TypeError, ValueError):
@@ -138,38 +154,34 @@ def _file(source: str | os.PathLike[str] | Callable[..., object]) -> Path | None
     return Path(found).absolute() if found else None
 
 
-def _package(module: str) -> tuple[Path | None, list[Path]]:
+def _package(module: str, outermost: int) -> tuple[Path | None, list[Path]]:
     """The outermost package with the module, and its Python files.
 
-    A namespace has no file, and holds other packages as well.
+    `outermost` is how many parts its name has at least. A namespace has no file, and holds other packages as well.
     """
     parts = module.split(".")
-    for end in range(1, len(parts) + 1):
+    for end in range(outermost, len(parts) + 1):
         found = sys.modules.get(".".join(parts[:end]))
         if file := getattr(found, "__file__", None):
             path = Path(file).absolute()
             if hasattr(found, "__path__"):
-                return path.parent, _python_files(path.parent)
+                return path.parent, python_files(path.parent)
             return path, [path]
     return None, []
 
 
-def _python_files(folder: Path) -> list[Path]:
-    # A folder can have such a name, and a link lead nowhere.
-    return [file for file in folder.rglob("*.py") if file.is_file()]
-
-
-def _digest(root: Path, files: list[Path]) -> str | None:
+def _digest(root: Path, hashes: Mapping[Path, str | None]) -> str | None:
     """That of the file, or of a list of them as `sha256sum` prints it."""
-    try:
-        if files == [root]:
-            return hashlib.sha256(root.read_bytes()).hexdigest()
-        lines = [
-            f"{hashlib.sha256(file.read_bytes()).hexdigest()}  {name}\n"
-            for name, file in sorted(
-                (file.relative_to(root).as_posix(), file) for file in files
-            )
-        ]
-    except OSError:
+    if list(hashes) == [root]:
+        return hashes[root]
+    if None in hashes.values():
+        # One cannot be read.
         return None
+    lines = [
+        f"{value}  {name}\n"
+        for name, value in sorted(
+            (Path(os.path.relpath(file, root)).as_posix(), value)
+            for file, value in list(hashes.items())
+        )
+    ]
     return hashlib.sha256(os.fsencode("".join(lines))).hexdigest()

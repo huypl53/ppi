@@ -41,6 +41,7 @@ class Request:
     path: str
     headers: dict[str, str]
     body: Any
+    raw: bytes = b""
 
 
 @dataclass
@@ -201,9 +202,10 @@ class FakeServer:
             protocol_version = "HTTP/1.1"
 
             def do_POST(self) -> None:
-                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                raw = self.rfile.read(int(self.headers["Content-Length"]))
+                body = json.loads(raw)
                 headers = {name.lower(): value for name, value in self.headers.items()}
-                fake.requests.append(Request(self.path, headers, body))
+                fake.requests.append(Request(self.path, headers, body, raw))
                 is_responses = self.path.endswith("/responses")
                 if is_responses and (error := fake._responses.refuse(body)):
                     refusal = {"error": {"message": error, "code": None}}

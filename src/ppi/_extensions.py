@@ -7,9 +7,17 @@ import os
 import re
 import time
 from collections import Counter
-from collections.abc import Awaitable, Callable, Coroutine, Mapping, Sequence
+from collections.abc import (
+    Awaitable,
+    Callable,
+    Coroutine,
+    Iterable,
+    Mapping,
+    Sequence,
+)
 from dataclasses import dataclass, field, replace
 from importlib.metadata import EntryPoint
+from types import ModuleType
 from typing import TYPE_CHECKING, Annotated, Any, Literal, cast, overload
 
 from pydantic import Field, TypeAdapter, ValidationError
@@ -28,7 +36,7 @@ from ppi._contract import (
     problems,
 )
 from ppi._guidance import Resource
-from ppi._local import forget, import_file
+from ppi._local import ExtensionFile, Imported, forget, import_file, is_builtin
 from ppi._models import Model, Models
 from ppi._signal import CancelSignal
 from ppi._tools import ExecResult
@@ -60,6 +68,7 @@ from ppi._types import (
     SessionCompactEvent,
     SessionShutdownEvent,
     SessionStartEvent,
+    ThinkingLevel,
     ToolCallDecision,
     ToolCallEvent,
     ToolExecutionEnd,
@@ -73,6 +82,7 @@ from ppi._types import (
     UsageRecord,
     UserMessage,
 )
+from ppi._ui import UserInterface
 
 if TYPE_CHECKING:
     from ppi._custom import StreamFunction
@@ -229,8 +239,10 @@ class ExtensionAPI:
         self._name = name
         self._description: dict[str, object] = {}
         """What the session records of it, once it has loaded."""
-        self._module: str | None = None
-        """The module of an extension from a file. Its helpers are submodules of it."""
+        self._source: Source | None = None
+        """What to load for a child session. None if that gets no such extension."""
+        self._imported: Imported | None = None
+        """For one from a file."""
         self._has_failed = False
         """Whether it could not be loaded, and so must not do anything."""
         self._registrations: list[Callable[[], None]] | None = []
@@ -575,8 +587,9 @@ class ExtensionAPI:
         loop, so it must be quick. An error is reported.
 
         As in pi, all commands stay if extensions use the same name: they become `/name:1`,
-        `/name:2` and so on, in the order in which the extensions were loaded. In a
-        conversation, the commands of ppi itself win over one with the same name.
+        `/name:2` and so on, in the order in which the extensions were loaded. One of a
+        built-in extension is left out instead. In a conversation, the commands of ppi
+        itself win over one with the same name.
         """
         if not isinstance(name, str) or not re.fullmatch(r"\w[\w:.-]*", name):
             raise ValueError(
@@ -740,6 +753,31 @@ class ExtensionAPI:
             raise TypeError("set_active_tools needs a list of names, not one string")
         self._session._set_active_tools(names)
 
+    async def create_child_session(
+        self,
+        *,
+        session_dir: str | os.PathLike[str] | None = None,
+        model: str | None = None,
+        thinking_level: ThinkingLevel | None = None,
+        tools: Sequence[str] | None = None,
+        append_system_prompt: str = "",
+        ui: UserInterface | None = None,
+    ) -> "AgentSession":
+        """Create a session for a part of the work. `AgentSession` has the details.
+
+        It has new instances of all extensions except the built-in ones, so that a
+        permission gate works there as well. It is not created if one does not load or
+        start, or does less than here.
+        """
+        return await self._session.create_child_session(
+            session_dir=session_dir,
+            model=model,
+            thinking_level=thinking_level,
+            tools=tools,
+            append_system_prompt=append_system_prompt,
+            ui=ui,
+        )
+
     async def exec(
         self,
         command: str,
@@ -850,6 +888,19 @@ class AgentStartChanges:
     system_prompt: str | None = None
 
 
+_DECIDING = (
+    "input",
+    "before_agent_start",
+    "context",
+    "before_provider_request",
+    "message_end",
+    "tool_call",
+    "tool_result",
+    "session_before_compact",
+)
+"""The events whose handlers can prevent or change something, and not only watch."""
+
+
 class ExtensionHost:
     def __init__(
         self, report: Callable[[ExtensionError], None], cwd: str, models: Models
@@ -867,6 +918,8 @@ class ExtensionHost:
         self._tasks: dict[asyncio.Task[Any], ExtensionAPI | None] = {}
         self._closed = False
         self._modules: list[str] = []
+        self.failed: ExtensionError | None = None
+        """Of the first extension that could not be loaded."""
 
     def check(self) -> None:
         """Raise if no extension can use its API here and now."""
@@ -958,26 +1011,32 @@ class ExtensionHost:
 
     async def load(self, source: "Source") -> None:
         """Add one extension, or report why that is not possible and add nothing."""
-        if isinstance(source, str | os.PathLike):
-            name = os.fspath(source)
+        if isinstance(source, ExtensionFile):
+            name = source.name
         elif isinstance(source, EntryPoint):
             package = f"{source.dist.name}:" if source.dist else ""
             name = f"{package}{source.name}"
         else:
             code = _audit.code_of(source)
             name = f"{getattr(code, '__module__', '')}.{code.__qualname__}"
-        api, origin = ExtensionAPI(self, name), source
+        api = ExtensionAPI(self, name)
+        api._source = None if is_builtin(source) else source
+        origin: Imported | EntryPoint | Extension
         try:
             # Tasks that it starts now inherit this.
             with _audit.acting({"extension": name}):
-                if isinstance(source, str | os.PathLike):
-                    api._name, api._module, source = await _call(_from_file, name)
-                    self._modules.append(api._module)
-                    origin = api._name
-                elif isinstance(source, EntryPoint):
-                    source = await _call(source.load)
+                if isinstance(source, ExtensionFile):
+                    origin = await _call(import_file, source)
+                    api._name, api._imported = origin.file.name, origin
+                    api._source = origin.file
+                    self._modules.append(origin.module.__name__)
+                    function = _entry_function(origin.module)
+                else:
+                    origin = source
+                    is_entry = isinstance(source, EntryPoint)
+                    function = await _call(source.load) if is_entry else source
             with _audit.acting({"extension": api._name}):
-                await _call(source, api)
+                await _call(function, api)
         except Exception as error:  # noqa: BLE001, one extension must not stop the agent
             api._has_failed = True
             for handlers in self.channels.values():
@@ -985,7 +1044,9 @@ class ExtensionHost:
             for task, owner in self._tasks.items():
                 if owner is api:
                     task.cancel()
-            self._report(ExtensionError(api._name, None, error))
+            failure = ExtensionError(api._name, None, error)
+            self.failed = self.failed or failure
+            self._report(failure)
         else:
             for add in api._registrations or ():
                 add()
@@ -1007,6 +1068,52 @@ class ExtensionHost:
             for name, tool in list(api._tools.items()):
                 tools.setdefault(name, tool)
         return tools
+
+    def for_child(self) -> "list[Source]":
+        """The same code for a child session, whatever became of the files."""
+        return [api._source for api in self._loaded if api._source is not None]
+
+    def check_child(self, child: "ExtensionHost", tools: Iterable[str]) -> None:
+        """Raise if extensions do less in the child session than here, as of now.
+
+        One of them may be a permission gate. `tools` are those that the child can have.
+        """
+        own = [api for api in self._loaded if api._source is not None]
+        copies: dict[ExtensionAPI | None, ExtensionAPI] = dict(
+            zip(own, child._loaded, strict=True)
+        )
+        for api, copy in zip(own, child._loaded, strict=True):
+            if copy._imported and copy._imported.refused:
+                raise copy._imported.refused
+            for event in _DECIDING:
+                if len(copy._handlers.get(event, ())) < len(
+                    api._handlers.get(event, ())
+                ):
+                    raise PpiError(
+                        f'The extension "{api._name}" has fewer {event} handlers in the '
+                        "child session than in its parent, so a permission gate could be "
+                        "missing there. An extension must register them each time its "
+                        "function is called, and not only once for the process, or later "
+                        "in a command. Repair it, and then /reload."
+                    )
+        ours, theirs = self._owners(), child._owners()
+        for name in tools:
+            owner, other = ours.get(name), theirs.get(name)
+            if other is not copies.get(owner, owner):
+                raise PpiError(
+                    f'The tool "{name}" is that of {_described(owner)} in the parent, '
+                    f"but that of {_described(other)} in the child session. An extension "
+                    "must register its tools each time its function is called, and a "
+                    "child session has no built-in extensions. Repair it and then "
+                    "/reload, or leave the tool out with `tools`."
+                )
+
+    def _owners(self) -> dict[str, ExtensionAPI]:
+        owners: dict[str, ExtensionAPI] = {}
+        for api in self._loaded:
+            for name in list(api._tools):
+                owners.setdefault(name, api)
+        return owners
 
     def flags(self) -> dict[str, FlagInfo]:
         """The first extension to register a name describes it."""
@@ -1043,11 +1150,21 @@ class ExtensionHost:
         }
 
     def commands(self) -> dict[str, tuple[CommandInfo, CommandHandler]]:
-        """By the name that runs them. Names are made unique as in pi."""
+        """By the name that runs them. Names are made unique as in pi.
+
+        One of a built-in extension is left out if another extension has the name.
+        """
+        taken = {
+            name
+            for api in self._loaded
+            if api._source is not None
+            for name in api._commands
+        }
         found = [
             (api._name, name, *command)
             for api in self._loaded
             for name, command in list(api._commands.items())
+            if api._source is not None or name not in taken
         ]
         shared = Counter(name for _, name, _, _ in found)
         commands: dict[str, tuple[CommandInfo, CommandHandler]] = {}
@@ -1296,6 +1413,9 @@ class ExtensionHost:
                 decision = _checked(
                     _DECISION, await self._handle(api, handler, given, ctx)
                 )
+                if api._imported and api._imported.refused:
+                    # The extension may have gone on without the module.
+                    raise api._imported.refused
                 blocked = bool(decision and decision["block"])
                 if not blocked:
                     # Checked after each handler, so that the next one, which may be a
@@ -1382,14 +1502,15 @@ async def _call[**P, T](
             raise asyncio.CancelledError
 
 
-def _from_file(name: str) -> tuple[str, str, Extension]:
-    """The name of the file, the module that it became, and its entry function."""
-    name, module = import_file(name)
+def _described(owner: ExtensionAPI | None) -> str:
+    return f'the extension "{owner._name}"' if owner else "ppi itself"
+
+
+def _entry_function(module: ModuleType) -> Extension:
     extension = getattr(module, "extension", None)
     if not callable(extension):
-        forget(module.__name__)
         raise TypeError(
             "it has no function named `extension`. Define one that takes the "
             "ExtensionAPI."
         )
-    return name, module.__name__, extension
+    return extension

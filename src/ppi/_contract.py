@@ -84,6 +84,12 @@ class ExtensionContext:
     """
     has_ui: bool
     """Whether a user is present. If not, as with `ppi -p`, dialogs give no answer."""
+    is_project_trusted: bool
+    """Whether the user has approved the project, also if only for this run.
+
+    Check it before you use files of the project that can do harm. It is also False if
+    nobody was asked, because the project has nothing that ppi itself would load.
+    """
 
 
 @dataclass(frozen=True)

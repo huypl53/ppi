@@ -20,6 +20,10 @@ _Avoid_: Core feature, module
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
 
+**Child Session**:
+A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, except the **Built-in Extensions**, and a conversation of its own. A **Sub-agent** works in one.
+_Avoid_: Fork, subsession, nested session
+
 **Package**:
 The unit of installation and sharing. It bundles **Extensions**, **Skills** and **Prompt Templates**.
 _Avoid_: Plugin, bundle

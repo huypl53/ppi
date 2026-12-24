@@ -11,12 +11,14 @@ from typing import TYPE_CHECKING, NotRequired, TypedDict, get_args
 from uuid import uuid4
 
 from ppi._http import check_address
+from ppi._local import enabled_extensions
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
     Cost,
     Message,
     ModelNotFoundError,
+    PpiError,
     SettingsError,
     TextContent,
     ThinkingLevel,
@@ -324,7 +326,7 @@ def load_settings() -> dict[str, object]:
         return {}
 
 
-def project_settings(settings: dict[str, object], path: Path) -> dict[str, object]:
+def project_settings(settings: Mapping[str, object], path: Path) -> dict[str, object]:
     """The settings of the user, with those in the file of a project on top."""
     try:
         return _read_settings(path, settings)
@@ -332,21 +334,22 @@ def project_settings(settings: dict[str, object], path: Path) -> dict[str, objec
         raise SettingsError(f"Could not use {path}: {error}") from error
 
 
-def _read_settings(path: Path, base: dict[str, object]) -> dict[str, object]:
+def _read_settings(path: Path, base: Mapping[str, object]) -> dict[str, object]:
     try:
         given = _object(json.loads(path.read_text(encoding="utf-8")), "The settings")
         settings = _merged(base, given)
         Models(settings)
+        enabled_extensions(settings)
     except (FileNotFoundError, NotADirectoryError):
         raise
     except RecursionError:
         raise SettingsError(f"Could not use {path}: it is nested too deeply.") from None
-    except (OSError, ValueError, SettingsError) as error:
+    except (OSError, ValueError, PpiError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
     return settings
 
 
-def _merged(base: dict[str, object], given: dict[str, object]) -> dict[str, object]:
+def _merged(base: Mapping[str, object], given: dict[str, object]) -> dict[str, object]:
     """As in pi, objects are merged, and all else is replaced, also lists."""
     result = dict(base)
     for name, value in given.items():
