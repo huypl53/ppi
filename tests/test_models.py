@@ -224,6 +224,7 @@ async def test_reasoning_and_the_model_that_answered_are_recorded(
         (400, ["[" * 100_000], "error 400: [[["),
     ],
 )
+@pytest.mark.usefixtures("no_retries")
 async def test_endpoint_failure_ends_as_an_error_message(
     server: FakeServer,
     settings: dict[str, Any],
@@ -250,7 +251,7 @@ async def test_endpoint_failure_ends_as_an_error_message(
 
 async def test_anthropic_key_is_not_quoted_from_an_error(server: FakeServer) -> None:
     server.reply('{"error":{"message":"invalid dummy-key"}}', status=401)
-    assert (await ask({})).get("errorMessage", "").endswith("invalid [API key]")
+    assert "invalid [API key]." in (await ask({})).get("errorMessage", "")
 
 
 async def test_unreachable_endpoint_is_named(settings: dict[str, Any]) -> None:
@@ -1288,6 +1289,7 @@ async def test_malformed_arguments_are_treated_as_with_anthropic(
         ([openai_chunk(finish_reason="length")], "length"),
     ],
 )
+@pytest.mark.usefixtures("no_retries")
 async def test_call_in_an_answer_that_broke_off_does_not_run(
     server: FakeServer, settings: dict[str, Any], ending: list[str], stop_reason: str
 ) -> None:

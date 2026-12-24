@@ -6,7 +6,6 @@ from pathlib import Path
 
 import pytest
 from fake_server import (
-    MESSAGE_START,
     Barrier,
     FakeServer,
     anthropic_reply,
@@ -73,11 +72,12 @@ def test_missing_key_is_explained_on_stderr(
 
 
 def test_provider_failure_goes_to_stderr(server: FakeServer) -> None:
-    server.reply(MESSAGE_START)
+    server.reply("No\x1b[2J", status=401)
     result = run("-p", "Hi")
     assert (result.returncode, result.stdout) == (1, "")
-    assert (
-        result.stderr == "The Anthropic stream ended before the reply did. Try again.\n"
+    assert result.stderr == (
+        "Anthropic error 401: No?[2J. Check the key in ANTHROPIC_API_KEY, and what it "
+        "may be used for.\n"
     )
 
 

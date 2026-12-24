@@ -24,8 +24,14 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeServ
     monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", fake.url)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)
+    monkeypatch.setattr("ppi._session.RETRY_SECONDS", 0.001)
     yield fake
     fake.close()
+
+
+@pytest.fixture
+def no_retries(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr("ppi._session.MAX_RETRIES", 0)
 
 
 @pytest.fixture

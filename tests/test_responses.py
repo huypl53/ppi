@@ -312,6 +312,7 @@ FAILED = {"code": "server_error", "message": "Oops openai-secret"}
     ],
 )
 @pytest.mark.parametrize("is_whole", [True, False])
+@pytest.mark.usefixtures("no_retries")
 async def test_call_in_a_reply_that_did_not_complete_does_not_run(
     server: FakeServer,
     settings: dict[str, Any],
