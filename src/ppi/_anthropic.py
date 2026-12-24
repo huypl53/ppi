@@ -1,7 +1,7 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
+import asyncio
 import json
-import math
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -10,8 +10,17 @@ from typing import Any, Literal
 
 import httpx
 
+from ppi._http import (
+    ABORTED,
+    FAILURES,
+    ProviderError,
+    check_address,
+    events,
+    explain,
+    with_arguments,
+)
+from ppi._models import Model, cost, output_limit
 from ppi._types import (
-    APIKeyError,
     AssistantMessage,
     Message,
     MessageEnd,
@@ -23,54 +32,36 @@ from ppi._types import (
     Usage,
 )
 
-# shortcut: one output limit that every current model accepts, replace it when
-# the model table (ticket 08) knows each model's own limit.
+# The API needs a limit. Every current model accepts this one, so it is used for a
+# model whose own limit is not known.
 MAX_TOKENS = 32_000
 
 
-class _ProviderError(Exception):
-    pass
-
-
-def api_key() -> str:
-    key = os.environ.get("ANTHROPIC_API_KEY", "").strip()
-    if not key:
-        raise APIKeyError(
-            "No API key found for Anthropic. Set the ANTHROPIC_API_KEY "
-            "environment variable."
-        )
-    # The HTTP library would quote an invalid key in its own error message.
-    if not (key.isascii() and key.isprintable()):
-        raise APIKeyError(
-            "ANTHROPIC_API_KEY contains a line break or another character that no "
-            "API key has. Copy the key again."
-        )
-    return key
-
-
 async def stream(
-    client: httpx.AsyncClient, key: str, model: str, messages: list[Message]
+    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
-    """Stream one reply. As in pi, a failure ends it with an "error" message."""
+    """Stream one reply. As in pi, a failure ends it with an "error" message.
+
+    Cancelling it ends it with an "aborted" message, which holds the reply so far.
+    """
     message: AssistantMessage = {
         "role": "assistant",
         "content": [],
         "api": "anthropic-messages",
         "provider": "anthropic",
-        "model": model,
-        "usage": _usage({}),
+        "model": model.id,
+        "usage": _usage({}, model),
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
     started = False
-    failure = None
     tool_input: list[str] = []
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages)) as events:
+        async with aclosing(_events(client, key, model, messages)) as replies:
             # Read past message_stop to the end, so that the connection is reused.
-            async for event in events:
+            async for event in replies:
                 kind = event["type"]
                 if tool_input and kind not in ("content_block_delta", "ping"):
                     message = _with_input(message, "".join(tool_input))
@@ -80,8 +71,11 @@ async def stream(
                     message = {
                         **message,
                         "responseId": event["message"]["id"],
-                        "usage": _usage(usage),
+                        "usage": _usage(usage, model),
                     }
+                    if (event["message"].get("model") or model.id) != model.id:
+                        answered = event["message"]["model"]
+                        message = {**message, "responseModel": answered}
                     started = True
                     yield {"type": "message_start", "message": message}
                 elif kind == "content_block_start":
@@ -114,50 +108,37 @@ async def stream(
                     for name, count in (event.get("usage") or {}).items():
                         if count is not None:
                             usage[name] = count
-                    message = {**message, "usage": _usage(usage)}
+                    message = {**message, "usage": _usage(usage, model)}
                     if event["delta"].get("stop_reason"):
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise _ProviderError(
-                        f"Anthropic error: {event['error']['message']}"
-                    )
+                    raise ProviderError("Anthropic error: ", event["error"]["message"])
         if message["stopReason"] == "pending":
-            raise _ProviderError(
+            raise ProviderError(
                 "The Anthropic stream ended before the reply did. Try again."
             )
-    except _ProviderError as error:
-        failure = str(error)
-    except (httpx.HTTPError, httpx.InvalidURL) as error:
-        detail = str(error) or type(error).__name__
-        failure = (
-            f"The request to Anthropic failed: {detail}. "
-            "Check the network and ANTHROPIC_BASE_URL."
-        )
-    except (
-        *(ValueError, LookupError, TypeError, AttributeError),
-        RecursionError,
-    ) as error:
-        failure = (
-            f"Anthropic sent an unexpected response: {error!r}. "
-            "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
-        )
+    except FAILURES as error:
+        failure = explain(error, "Anthropic", "Anthropic", address(model)[1], key)
+        message = {**message, "stopReason": "error", "errorMessage": failure}
+    except asyncio.CancelledError:
+        message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     if tool_input:
         message = _with_input(message, "".join(tool_input))
-    if failure:
-        message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
 
 
-async def _events(
-    client: httpx.AsyncClient, key: str, model: str, messages: list[Message]
+def _events(
+    client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
     request: dict[str, object] = {
-        "model": model,
-        "max_tokens": MAX_TOKENS,
+        "model": model.id,
+        "max_tokens": output_limit(
+            model.max_tokens or MAX_TOKENS, model.context_window, messages
+        ),
         "stream": True,
         "system": "\n\n".join(
             section for message in system for section in message["sections"].values()
@@ -173,35 +154,22 @@ async def _events(
             }
             for tool in tools
         ]
-    body = json.dumps(request, ensure_ascii=False)
-    # As in pi, half a surrogate pair is left out, because it cannot be sent.
-    body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
-    base_url = os.environ.get("ANTHROPIC_BASE_URL") or "https://api.anthropic.com"
-    async with client.stream(
-        "POST",
-        f"{base_url.rstrip('/')}/v1/messages",
-        headers={
-            "x-api-key": key,
-            "anthropic-version": "2026-10-21",
-            "content-type": "application/json",
-        },
-        content=body.encode(),
-    ) as response:
-        if response.status_code != 200:
-            await response.aread()
-            try:
-                detail = response.json()["error"]["message"]
-            except (ValueError, LookupError, TypeError):
-                detail = response.text[:500] or response.reason_phrase
-            raise _ProviderError(f"Anthropic error {response.status_code}: {detail}")
-        # Not aiter_lines(): it also splits at characters such as U+2028, which
-        # may appear unescaped inside the JSON.
-        buffer = b""
-        async for chunk in response.aiter_bytes():
-            *lines, buffer = (buffer + chunk).split(b"\n")
-            for line in lines:
-                if line.startswith(b"data:"):
-                    yield json.loads(line.removeprefix(b"data:"))
+    return events(
+        client,
+        "Anthropic",
+        key,
+        f"{address(model)[0].rstrip('/')}/v1/messages",
+        {"x-api-key": key, "anthropic-version": "2026-10-21"},
+        request,
+    )
+
+
+def address(model: Model) -> tuple[str, str]:
+    """The base URL, and what to call it in an error."""
+    if url := os.environ.get("ANTHROPIC_BASE_URL"):
+        check_address(url, "ANTHROPIC_BASE_URL")
+        return url, "ANTHROPIC_BASE_URL"
+    return model.base_url, model.address_setting
 
 
 def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
@@ -214,42 +182,19 @@ def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
             return "toolUse"
         case "refusal":
             details = delta.get("stop_details") or {}
-            raise _ProviderError(
-                details.get("explanation")
-                or "The model refused to complete the request."
-            )
+            if explanation := details.get("explanation"):
+                raise ProviderError("", explanation)
+            raise ProviderError("The model refused to complete the request.")
         case reason:
-            raise _ProviderError(f"Unhandled stop reason: {reason}")
+            raise ProviderError("Unhandled stop reason: ", reason)
 
 
 def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:
     """Give the tool call that ends the message the arguments the model sent."""
     *done, block = message["content"]
-    if block["type"] != "toolCall" or not text.strip():
-        return message
-    call: ToolCall = {**block, "arguments": {}}
-    try:
-        arguments = json.loads(
-            text, strict=False, parse_float=_finite, parse_constant=_finite
-        )
-        if not isinstance(arguments, dict):
-            raise ValueError("Tool arguments must be a JSON object")
-        # The session and later requests hold them some levels deeper, and must be able to.
-        nested: object = arguments
-        for _ in range(50):
-            nested = [nested]
-        json.dumps(nested)
-        call["arguments"] = arguments
-    except (ValueError, RecursionError) as error:
-        call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
-    return {**message, "content": [*done, call]}
-
-
-def _finite(number: str) -> float:
-    # Python reads and writes NaN and Infinity, but pi cannot read a session with them.
-    if not math.isfinite(value := float(number)):
-        raise ValueError(f"{number} is not a number that JSON can hold")
-    return value
+    if block["type"] == "toolCall":
+        block = with_arguments(block, text)
+    return {**message, "content": [*done, block]}
 
 
 def _extend(
@@ -298,8 +243,6 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     for message in messages:
         if message["role"] == "system":
             continue
-        if message["role"] == "assistant" and message["stopReason"] == "error":
-            continue
         if message["role"] == "toolResult":
             # The results of one reply belong in one message.
             if not tool_results:
@@ -344,7 +287,7 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     return result
 
 
-def _usage(raw: dict[str, int | None]) -> Usage:
+def _usage(raw: dict[str, int | None], model: Model) -> Usage:
     input_ = raw.get("input_tokens") or 0
     output = raw.get("output_tokens") or 0
     cache_read = raw.get("cache_read_input_tokens") or 0
@@ -355,5 +298,5 @@ def _usage(raw: dict[str, int | None]) -> Usage:
         "cacheRead": cache_read,
         "cacheWrite": cache_write,
         "totalTokens": input_ + output + cache_read + cache_write,
-        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+        "cost": cost(model, input_, output, cache_read, cache_write),
     }

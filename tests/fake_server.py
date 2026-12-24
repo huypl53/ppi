@@ -197,6 +197,67 @@ def anthropic_reply(
     ]
 
 
+def openai_chunk(
+    delta: dict[str, Any] | None = None, finish_reason: str | None = None, **more: Any
+) -> str:
+    """https://platform.openai.com/docs/api-reference/chat-streaming"""
+    choice = {"index": 0, "delta": delta or {}, "finish_reason": finish_reason}
+    chunk = {
+        "id": "chatcmpl-1",
+        "object": "chat.completion.chunk",
+        "created": 1798102723,
+        "model": "local-1",
+        "choices": [choice],
+        "usage": None,
+    }
+    return f"data: {json.dumps(chunk | more, ensure_ascii=False)}\n\n"
+
+
+OPENAI_USAGE = {
+    "prompt_tokens": 1000,
+    "completion_tokens": 200,
+    "total_tokens": 1200,
+    "prompt_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 100},
+    "completion_tokens_details": {"reasoning_tokens": 50},
+}
+
+
+def openai_reply(
+    *parts: str | Barrier, finish_reason: str = "stop", **more: Any
+) -> list[str | Barrier]:
+    """A complete chat completion that streams each string as one delta."""
+    return [
+        openai_chunk({"role": "assistant", "content": ""}, **more),
+        *(
+            part
+            if isinstance(part, Barrier)
+            else openai_chunk({"content": part}, **more)
+            for part in parts
+        ),
+        openai_chunk(finish_reason=finish_reason, **more),
+        # The usage follows the finish reason, in a chunk without choices.
+        openai_chunk(**more, choices=[], usage=OPENAI_USAGE),
+        "data: [DONE]\n\n",
+    ]
+
+
+def openai_tools(
+    *deltas: list[dict[str, Any]], finish_reason: str = "tool_calls"
+) -> list[str | Barrier]:
+    """An answer that calls tools, with one chunk for each list of partial calls."""
+    start, *_, stop, usage, done = openai_reply("", finish_reason=finish_reason)
+    chunks = [openai_chunk({"tool_calls": delta}) for delta in deltas]
+    return [start, *chunks, stop, usage, done]
+
+
+def openai_call(
+    name: str | None = None, arguments: object = "", **more: Any
+) -> dict[str, Any]:
+    """A call, or the next part of one if it has no name."""
+    function = {"arguments": arguments} | ({"name": name} if name else {})
+    return {"type": "function", "function": function} | more
+
+
 def anthropic_tools(
     *calls: tuple[str, dict[str, Any] | str],
     stop_reason: str = "tool_use",

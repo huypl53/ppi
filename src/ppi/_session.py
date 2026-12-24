@@ -2,14 +2,14 @@ import asyncio
 import logging
 import os
 import time
-from collections.abc import Callable, Sequence
-from contextlib import aclosing
+from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
+from contextlib import aclosing, contextmanager, suppress
 from pathlib import Path
 from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _tools
+from ppi import _anthropic, _openai, _tools
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
@@ -18,6 +18,8 @@ from ppi._contract import (
     to_result,
 )
 from ppi._extensions import Extension, ExtensionHost
+from ppi._http import api_key
+from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
 from ppi._signal import CancelSignal
 from ppi._types import (
@@ -37,10 +39,17 @@ from ppi._types import (
     ToolResult,
     ToolResultEvent,
     ToolResultMessage,
+    Usage,
     UserMessage,
 )
 
 type Listener = Callable[[AgentEvent], None]
+
+GRACE_SECONDS = 2.0
+"""How long tools may take to clean up and return once the run is cancelled."""
+
+HURRY_SECONDS = 0.1
+"""How long they get when the prompt is cancelled a second time."""
 
 
 def _log_error(error: ExtensionError) -> None:
@@ -49,15 +58,18 @@ def _log_error(error: ExtensionError) -> None:
 
 async def create_agent_session(
     *,
-    model: str = "claude-opus-5-6",
+    model: str | None = None,
+    settings: Mapping[str, object] | None = None,
     persist: bool = True,
     extensions: Sequence[Extension | str | os.PathLike[str]] = (),
     on_extension_error: Callable[[ExtensionError], None] = _log_error,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
-    With `persist=False` it is kept in memory only. Nothing is discovered or trusted
-    unless you ask for it.
+    With `persist=False` it is kept in memory only. `model` is written `provider/id`, or
+    as the ID alone if it is a known one, and overrides the default in `settings`.
+    Nothing is discovered or trusted unless you ask for it: pass `load_settings()` to
+    use the settings file of the user.
 
     An extension is a function that takes the ExtensionAPI, or the path of a Python file
     that defines one named `extension`. They load in the given order. One that fails is
@@ -65,6 +77,8 @@ async def create_agent_session(
     and about every later failure. If it raises, creating the session or the prompt fails
     with that exception. By default the error is logged.
     """
+    models = Models(settings or {})
+    chosen = models.default() if model is None else models.find(model)
     try:
         cwd = os.getcwd()
     except FileNotFoundError:
@@ -74,7 +88,8 @@ async def create_agent_session(
     host = ExtensionHost(on_extension_error)
     for extension in extensions:
         await host.load(extension)
-    return AgentSession(model, cwd, SessionFile(cwd) if persist else None, host)
+    file = SessionFile(cwd) if persist else None
+    return AgentSession(chosen, models, cwd, file, host)
 
 
 class AgentSession:
@@ -82,26 +97,34 @@ class AgentSession:
 
     def __init__(
         self,
-        model: str,
+        model: Model,
+        models: Models,
         cwd: str,
         file: SessionFile | None,
         extensions: ExtensionHost,
     ) -> None:
         self._model = model
+        self._models = models
+        self._key = ""
         self._cwd = cwd
         self._file = file
         if file:
-            file.append("model_change", save=False, provider="anthropic", modelId=model)
+            file.append(
+                "model_change",
+                save=False,
+                provider=model.provider,
+                modelId=model.id,
+            )
             # shortcut: requests leave the level out, and "medium" is what the default
-            # model then uses, but not every older one. Record the level that is sent
+            # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._extensions = extensions
         self._tools: dict[str, RegisteredTool] = {}
-        self._signal = CancelSignal()
         self._messages: list[Message] = []
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
+        self._signal = CancelSignal()
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -111,6 +134,24 @@ class AgentSession:
 
     async def __aexit__(self, *_: object) -> None:
         await self.close()
+
+    @property
+    def model(self) -> Model:
+        """The model that the next turn uses.
+
+        If its `cost` is None, its prices are not known and zero is recorded. Warn your
+        users about that, also after `set_model`.
+        """
+        return self._model
+
+    @property
+    def usage(self) -> Usage:
+        """Tokens and cost of the whole session, in USD."""
+        return total_usage(
+            message["usage"]
+            for message in self._messages
+            if message["role"] == "assistant"
+        )
 
     @property
     def messages(self) -> list[Message]:
@@ -155,39 +196,83 @@ class AgentSession:
         As in pi, a provider failure is not raised: the last message then has the
         stopReason "error" and an errorMessage. A message that cannot be saved raises
         SessionFileError, and is then not part of the conversation.
+
+        Cancelling the task that awaits this stops the run like `abort()`, and only then
+        raises CancelledError. Cancelling it again cuts the time for tools short.
         """
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
-        if self._run:
+        if self._run and not self._run.done():
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
-        key = _anthropic.api_key()
-        self._signal = CancelSignal()
-        # Its own task, so that close() can stop the run without cancelling the caller.
-        self._run = asyncio.create_task(self._answer(text, key))
-        try:
-            await self._run
-        except asyncio.CancelledError:
-            self._signal.set()
-            caller = asyncio.current_task()
-            if self._closed and not (caller and caller.cancelling()):
-                raise SessionClosedError(
-                    "The session was closed during the prompt."
-                ) from None
-            raise
-        finally:
-            self._run = None
+        self._key = _key(self._model)
+        signal = self._signal = CancelSignal()
+        # Its own task, so that the run can record how it ended before the caller goes on.
+        run = self._run = asyncio.create_task(self._answer(text, signal))
+        cancelled = None
+        while not run.done():
+            try:
+                await asyncio.wait([run])
+            except asyncio.CancelledError as error:
+                if cancelled:
+                    run.cancel()
+                cancelled = error
+                self._stop()
+        failure = None if run.cancelled() else run.exception()
+        if cancelled:
+            raise cancelled from failure
+        if failure:
+            raise failure
+        if self._closed and signal.cancelled:
+            raise SessionClosedError("The session was closed during the prompt.")
+
+    async def abort(self) -> None:
+        """Stop a running prompt, and return once the agent has settled.
+
+        Tools get two seconds to clean up and return. As in pi, the prompt then returns
+        normally, and the last message has the stopReason "aborted".
+        """
+        self._stop()
+        if self._run:
+            await asyncio.wait([self._run])
+
+    def set_model(self, name: str) -> None:
+        """Switch to another model, named as in `create_agent_session`.
+
+        As in pi, this is recorded at once, and a running prompt uses the new model from
+        its next turn on.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to choose a model."
+            )
+        model = self._models.find(name)
+        key = _key(model)
+        if self._file:
+            self._file.append(
+                "model_change",
+                # The file starts with the first user message.
+                save=any(message["role"] == "user" for message in self._messages),
+                provider=model.provider,
+                modelId=model.id,
+            )
+        self._model, self._key = model, key
 
     async def close(self) -> None:
         """Stop a running prompt and release the connections. Safe to repeat."""
         self._closed = True
-        if self._run:
-            self._run.cancel()
-            await asyncio.wait([self._run])
+        await self.abort()
         await self._client.aclose()
+
+    def _stop(self) -> None:
+        if self._run and not self._run.done() and not self._signal.cancelled:
+            self._signal.set()
+            # Not at once, because a run that has not started yet would never record
+            # the user's message.
+            asyncio.get_running_loop().call_soon(self._run.cancel)
 
     def _emit(self, event: AgentEvent) -> None:
         for listener in list(self._listeners):
@@ -202,7 +287,7 @@ class AgentSession:
         self._messages.append(message)
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str, key: str) -> None:
+    async def _answer(self, text: str, signal: CancelSignal) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -215,27 +300,36 @@ class AgentSession:
         self._emit({"type": "message_start", "message": user})
         self._record(user)
         while True:
-            messages = _with_one_system_message(
-                _tools.with_missing_results(self._messages)
-            )
-            stream = _anthropic.stream(self._client, key, self._model, messages)
+            if signal.cancelled and (run := asyncio.current_task()):
+                # As in pi, a run that ends during its tools ends with an empty answer.
+                # The provider gives up at its first wait, before it sends anything.
+                run.cancel()
+            # Read together, so that no other provider gets the key after a switch.
+            model, key = self._model, self._key
+            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            complete = _tools.with_missing_results(self._messages)
+            messages = for_model(_with_one_system_message(complete), model)
+            stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
-                        self._record(event["message"])
+                        self._record(with_unique_ids(event["message"], self._messages))
                     else:
                         self._emit(event)
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
-            if answer["role"] == "assistant" and answer["stopReason"] != "error":
-                results = await self._run_tools(answer)
+            assert answer["role"] == "assistant"
+            if answer["stopReason"] not in ("error", "aborted"):
+                results = await self._run_tools(answer, signal)
             self._emit({"type": "turn_end", "message": answer, "toolResults": results})
             if not results:
                 break
             self._emit({"type": "turn_start"})
-            self._declare_tools()
+            if not signal.cancelled:
+                self._declare_tools()
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
-        self._emit({"type": "agent_settled"})
+        aborted = answer["stopReason"] == "aborted"
+        self._emit({"type": "agent_settled", "aborted": aborted})
 
     def _declare_tools(self) -> None:
         """Tell the model which tools and prompt text are new since the last request."""
@@ -268,16 +362,21 @@ class AgentSession:
         self._record(system)
 
     async def _notify(
-        self, event: ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
+        self,
+        event: ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd,
+        signal: CancelSignal,
     ) -> None:
         """Tell the extensions and then, as in pi, the subscribers."""
-        await self._extensions.notify(event, self._context())
-        self._emit(event)
+        try:
+            await self._extensions.notify(event, ExtensionContext(self._cwd, signal))
+        finally:
+            # Also if an extension took too long and was cancelled.
+            self._emit(event)
 
-    def _context(self) -> ExtensionContext:
-        return ExtensionContext(self._cwd, self._signal)
-
-    async def _run_tools(self, answer: AssistantMessage) -> list[ToolResultMessage]:
+    async def _run_tools(
+        self, answer: AssistantMessage, signal: CancelSignal
+    ) -> list[ToolResultMessage]:
+        """Every call gets a result, also if the run is cancelled or a subscriber fails."""
         calls = [block for block in answer["content"] if block["type"] == "toolCall"]
         # As in pi, one sequential tool makes all calls of the reply run in order.
         in_order = any(
@@ -285,24 +384,48 @@ class AgentSession:
             for call in calls
         )
         results: list[ToolResultMessage] = []
+        supervisor = _Supervisor(signal)
         for batch in [[call] for call in calls] if in_order else [calls]:
-            results += await self._run_batch(batch, answer["stopReason"] == "length")
+            truncated = answer["stopReason"] == "length"
+            for result in await self._run_batch(batch, truncated, supervisor):
+                with supervisor.keep_going():
+                    self._emit({"type": "message_start", "message": result})
+                with supervisor.keep_going():
+                    self._record(result)
+                results.append(result)
+        if supervisor.failures:
+            raise supervisor.failures[0]
         return results
 
     async def _run_batch(
-        self, calls: list[ToolCall], truncated: bool
+        self, calls: list[ToolCall], truncated: bool, supervisor: "_Supervisor"
     ) -> list[ToolResultMessage]:
-        """Check the calls in order, run them together, record results in that order."""
+        """Check the calls in order, run them together, return results in that order."""
+        signal = supervisor.signal
+        ctx = ExtensionContext(self._cwd, signal)
         results: dict[int, ToolResultMessage] = {}
+        announced: set[int] = set()
+        started: dict[int, float] = {}
+        # What tools returned, in case the extensions do not finish with it.
+        returned: dict[int, tuple[ToolResult, bool]] = {}
         ready: list[tuple[int, RegisteredTool, dict[str, object]]] = []
 
-        async def finish(
-            index: int,
-            result: ToolResult,
-            *,
-            is_error: bool,
-            duration: int | None = None,
-        ) -> None:
+        async def announce(index: int) -> None:
+            announced.add(index)
+            call = calls[index]
+            await self._notify(
+                {
+                    "type": "tool_execution_start",
+                    "toolCallId": call["id"],
+                    "toolName": call["name"],
+                    "args": call["arguments"],
+                },
+                signal,
+            )
+
+        def conclude(
+            index: int, result: ToolResult, is_error: bool
+        ) -> ToolExecutionEnd:
             call = calls[index]
             end: ToolExecutionEnd = {
                 "type": "tool_execution_end",
@@ -311,9 +434,6 @@ class AgentSession:
                 "result": result,
                 "isError": is_error,
             }
-            if duration is not None:
-                end["durationMs"] = duration
-            await self._notify(end)
             message: ToolResultMessage = {
                 "role": "toolResult",
                 "toolCallId": call["id"],
@@ -322,16 +442,43 @@ class AgentSession:
                 "isError": is_error,
                 "timestamp": time.time_ns() // 1_000_000,
             }
-            if duration is not None:
-                message["durationMs"] = duration
+            if index in started:
+                duration = round((time.perf_counter() - started[index]) * 1000)
+                end["durationMs"] = message["durationMs"] = duration
             results[index] = message
+            return end
+
+        async def check() -> None:
+            for index, call in enumerate(calls):
+                if signal.cancelled:
+                    return
+                await announce(index)
+                try:
+                    tool = self._tool(call, truncated)
+                    arguments = await self._extensions.before_call(
+                        tool, call["id"], tool.check(call["arguments"]), ctx
+                    )
+                except ToolError as error:
+                    # It may have been given up, and only now returned.
+                    if index not in results:
+                        end = conclude(index, to_result(str(error)), True)
+                        await self._notify(end, signal)
+                else:
+                    ready.append((index, tool, arguments))
 
         async def run(
-            index: int, tool: RegisteredTool, arguments: dict[str, object]
+            index: int,
+            tool: RegisteredTool,
+            arguments: dict[str, object],
+            updates: asyncio.Queue[ToolExecutionUpdate | None],
+            published: asyncio.Event,
         ) -> None:
+            # Whatever an extension made of its own cancellation, nothing starts now.
+            if signal.cancelled:
+                updates.put_nowait(None)
+                return
             call = calls[index]
             loop = asyncio.get_running_loop()
-            updates: asyncio.Queue[ToolExecutionUpdate | None] = asyncio.Queue()
 
             def progress(partial: str | ToolResult) -> None:
                 update: ToolExecutionUpdate = {
@@ -344,27 +491,20 @@ class AgentSession:
                 # Tools that are not async call this from their own thread.
                 loop.call_soon_threadsafe(updates.put_nowait, update)
 
-            async def publish() -> None:
-                while update := await updates.get():
-                    await self._notify(update)
-
-            ctx = ToolContext(self._cwd, self._signal, call["id"], progress)
-            async with asyncio.TaskGroup() as group:
-                group.create_task(publish())
-                result: ToolResult
-                started = time.perf_counter()
-                is_error = False
-                try:
-                    result = await tool.run(arguments, ctx)
-                except ToolError as error:
-                    result, is_error = to_result(str(error)), True
-                except asyncio.CancelledError:
-                    # Now, because a thread cannot be cancelled in any other way.
-                    self._signal.set()
-                    raise
-                duration = round((time.perf_counter() - started) * 1000)
+            started[index] = time.perf_counter()
+            result: ToolResult
+            is_error = False
+            try:
+                result = await tool.run(
+                    arguments, ToolContext(self._cwd, signal, call["id"], progress)
+                )
+            except ToolError as error:
+                result, is_error = to_result(str(error)), True
+            finally:
                 # Comes after every update that the tool has sent. Later ones are ignored.
                 loop.call_soon(updates.put_nowait, None)
+            returned[index] = result, is_error
+            await published.wait()
             event: ToolResultEvent = {
                 "type": "tool_result",
                 "toolCallId": call["id"],
@@ -373,66 +513,131 @@ class AgentSession:
                 **result,
                 "isError": is_error,
             }
-            event = await self._extensions.after_call(event, self._context())
+            event = await self._extensions.after_call(event, ctx)
             result = {"content": event["content"]}
             if "details" in event:
                 result["details"] = event["details"]
             if "usage" in event:
                 result["usage"] = event["usage"]
-            await finish(index, result, is_error=event["isError"], duration=duration)
+            if index not in results:
+                await self._notify(conclude(index, result, event["isError"]), signal)
 
-        for index, call in enumerate(calls):
-            name = call["name"]
-            await self._notify(
-                {
-                    "type": "tool_execution_start",
-                    "toolCallId": call["id"],
-                    "toolName": name,
-                    "args": call["arguments"],
-                }
-            )
+        async def publish(
+            index: int,
+            updates: asyncio.Queue[ToolExecutionUpdate | None],
+            published: asyncio.Event,
+        ) -> None:
             try:
-                if truncated:
-                    raise ToolError(
-                        f'Tool call "{name}" was not executed: the response hit '
-                        "the output token limit, so its arguments may be truncated. "
-                        "Re-issue the tool call with complete arguments."
-                    )
-                if not (tool := self._tools.get(name)):
-                    available = ", ".join(self._tools)
-                    raise ToolError(
-                        f"Tool {name} not found. Available tools: {available}"
-                    )
-                if "argumentsError" in call:
-                    raise ToolError(
-                        f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
-                    )
-                arguments = await self._extensions.before_call(
-                    tool,
-                    call["id"],
-                    tool.check(call["arguments"]),
-                    self._context(),
-                )
-            except ToolError as error:
-                await finish(index, to_result(str(error)), is_error=True)
-            else:
-                ready.append((index, tool, arguments))
+                while (update := await updates.get()) and index not in results:
+                    await self._notify(update, signal)
+            finally:
+                published.set()
+
+        async def give_up(index: int, end: ToolExecutionEnd) -> None:
+            if index not in announced:
+                await announce(index)
+            await self._notify(end, signal)
+
+        await supervisor.finish(check())
+        work: list[Coroutine[None, None, None]] = []
+        for item in ready:
+            updates: asyncio.Queue[ToolExecutionUpdate | None] = asyncio.Queue()
+            published = asyncio.Event()
+            work += [
+                run(*item, updates, published),
+                publish(item[0], updates, published),
+            ]
+        await supervisor.finish(*work)
+        aborted = to_result("Operation aborted"), True
+        # All of them have a result before an extension hears of the first one.
+        ends = [
+            (index, conclude(index, *returned.get(index, aborted)))
+            for index in range(len(calls))
+            if index not in results
+        ]
+        await supervisor.finish(*(give_up(*end) for end in ends))
+        return [results[index] for index in range(len(calls))]
+
+    def _tool(self, call: ToolCall, truncated: bool) -> RegisteredTool:
+        """The tool to run the call with. Raises ToolError if it cannot run."""
+        name = call["name"]
+        if truncated:
+            raise ToolError(
+                f'Tool call "{name}" was not executed: the response hit '
+                "the output token limit, so its arguments may be truncated. "
+                "Re-issue the tool call with complete arguments."
+            )
+        if not (tool := self._tools.get(name)):
+            available = ", ".join(self._tools)
+            raise ToolError(f"Tool {name} not found. Available tools: {available}")
+        if "argumentsError" in call:
+            raise ToolError(
+                f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
+            )
+        return tool
+
+
+class _Supervisor:
+    """Runs tools and handlers in tasks that the run can give up.
+
+    In the task of the run itself, an extension could swallow its cancellation.
+    """
+
+    def __init__(self, signal: CancelSignal) -> None:
+        self.signal = signal
+        self.failures: list[BaseException] = []
+        """What subscribers and saving raised. For the caller to raise in the end."""
+        self._deadline: float | None = None
+
+    @contextmanager
+    def keep_going(self) -> Generator[None]:
         try:
-            async with asyncio.TaskGroup() as group:
-                for item in ready:
-                    group.create_task(run(*item))
-        except BaseExceptionGroup as failed:
-            # Only the application's own code can fail here, such as a subscriber, and its
-            # exception is what we promise.
-            error: BaseException = failed
-            while isinstance(error, BaseExceptionGroup):
-                error = error.exceptions[0]
-            raise error from error.__cause__
-        ordered = [results[index] for index in range(len(calls))]
-        for result in ordered:
-            self._emit({"type": "message_start", "message": result})
-            self._record(result)
-        return ordered
+            yield
+        except Exception as error:  # noqa: BLE001
+            self.failures.append(error)
+            self.signal.set()
+
+    async def finish(self, *work: Coroutine[None, None, None]) -> None:
+        """Wait for the work. Once the run is cancelled, only for a limited time."""
+        now = asyncio.get_running_loop().time
+        if self.signal.cancelled:
+            # Only what is left to tell the extensions.
+            self._deadline = now() + HURRY_SECONDS
+        running = {asyncio.create_task(item) for item in work}
+        while running and (self._deadline is None or now() < self._deadline):
+            try:
+                done, running = await asyncio.wait(
+                    running,
+                    timeout=self._deadline and self._deadline - now(),
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+            except asyncio.CancelledError:
+                self.signal.set()
+                wait = GRACE_SECONDS if self._deadline is None else HURRY_SECONDS
+                self._deadline = now() + wait
+                continue
+            if self._failed(done):
+                self.signal.set()
+                self._deadline = self._deadline or now() + GRACE_SECONDS
+        for task in running:
+            task.cancel()
+        if running:
+            # Something that cleans up when it is cancelled gets a moment for that.
+            with suppress(asyncio.CancelledError):
+                done, _ = await asyncio.wait(running, timeout=HURRY_SECONDS)
+                self._failed(done)
+
+    def _failed(self, done: set[asyncio.Task[None]]) -> bool:
+        errors = [task.exception() for task in done if not task.cancelled()]
+        self.failures += [error for error in errors if error]
+        return any(errors)
+
+
+def _key(model: Model) -> str:
+    """Get the API key, after checking all else that a request needs."""
+    if model.api == "anthropic-messages":
+        _anthropic.address(model)
+    return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
 def _current_system_message(messages: list[Message]) -> SystemMessage:

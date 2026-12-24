@@ -1,0 +1,493 @@
+import asyncio
+import io
+import os
+import re
+import signal
+import subprocess
+import threading
+import time
+from collections.abc import Generator, Iterator
+from contextlib import contextmanager
+from pathlib import Path
+from typing import Any
+
+import pytest
+from fake_server import (
+    MESSAGE_START,
+    Barrier,
+    FakeServer,
+    anthropic_block,
+    anthropic_reply,
+    anthropic_text,
+    anthropic_tools,
+)
+from test_cli import PPI
+from test_sessions import continue_in_pi, read
+from test_tools import LINGER, Alive, numbered, private_bytes, text
+
+from ppi import (
+    AgentEvent,
+    AgentSession,
+    SessionClosedError,
+    ToolResultMessage,
+    create_agent_session,
+)
+
+NO_USAGE = {
+    **{"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 0},
+    "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+}
+
+
+def recorded(session: AgentSession) -> list[dict[str, object]]:
+    """The messages after the system message, which must be the same on disk."""
+    messages = [dict(message) for message in session.messages[1:]]
+    assert session.session_file
+    entries = read(session.session_file)[4:]
+    assert [entry["message"] for entry in entries] == messages
+    return messages
+
+
+async def stop(session: AgentSession, prompt: asyncio.Task[None], how: str) -> None:
+    """End the prompt in one of the ways that all have to leave the same session."""
+    if how == "abort":
+        await session.abort()
+        await prompt
+    elif how == "close":
+        await session.close()
+        with pytest.raises(SessionClosedError):
+            await prompt
+    else:
+        prompt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+
+
+HOW = pytest.mark.parametrize("how", ["abort", "close", "cancel"])
+
+
+@HOW
+async def test_answer_so_far_is_recorded_as_aborted(
+    server: FakeServer, how: str
+) -> None:
+    barrier = Barrier()
+    call = anthropic_block(
+        1,
+        {"type": "tool_use", "id": "toolu_0", "name": "bash", "input": {}},
+        {"type": "input_json_delta", "partial_json": '{"command": "touch ran'},
+    )
+    # In one piece, so that the start of the call has arrived when the text has.
+    parts = [MESSAGE_START, *anthropic_text(0, "Let me"), *call[:-1]]
+    server.reply("".join(str(part) for part in parts), barrier)
+    events: list[AgentEvent] = []
+    arrived = asyncio.Event()
+
+    def listener(event: AgentEvent) -> None:
+        events.append(event)
+        if event["type"] == "message_update":
+            arrived.set()
+
+    async with await create_agent_session() as session:
+        session.subscribe(listener)
+        prompt = asyncio.create_task(session.prompt("Hi"))
+        await asyncio.wait_for(arrived.wait(), 5)
+        await stop(session, prompt, how)
+        barrier.release()
+        assert await asyncio.to_thread(server.disconnected.wait, 5)
+        _, answer = recorded(session)
+    assert answer["stopReason"] == "aborted"
+    assert answer["errorMessage"] == "This operation was aborted"
+    said, called = session.messages[-1]["content"]
+    assert said == {"type": "text", "text": "Let me"}
+    assert isinstance(called, dict)
+    assert (called["type"], called.get("arguments")) == ("toolCall", {})
+    assert '{"command": "touch ran' in str(called.get("argumentsError"))
+    assert answer["usage"] != NO_USAGE
+    assert [event["type"] for event in events[-4:]] == [
+        *("message_end", "turn_end", "agent_end", "agent_settled")
+    ]
+    assert events[-1] == {"type": "agent_settled", "aborted": True}
+
+
+@HOW
+async def test_prompt_stopped_before_its_request_is_recorded(
+    server: FakeServer, how: str
+) -> None:
+    async with await create_agent_session() as session:
+        prompt = asyncio.create_task(session.prompt("Hi"))
+        # Now the prompt has begun, and the run it started has not.
+        await asyncio.sleep(0)
+        await stop(session, prompt, how)
+        user, answer = recorded(session)
+    assert user["content"] == [{"type": "text", "text": "Hi"}]
+    assert (answer["stopReason"], answer["content"]) == ("aborted", [])
+    assert answer["usage"] == NO_USAGE
+    assert server.requests == []
+
+
+async def test_next_prompt_leaves_the_aborted_answer_out(server: FakeServer) -> None:
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session() as session:
+        await session.abort()
+        prompt = asyncio.create_task(session.prompt("Hi"))
+        await asyncio.to_thread(barrier.reached.wait, 5)
+        # The session is free as soon as abort() returns, and may be told twice.
+        await asyncio.gather(session.abort(), session.abort())
+        await session.prompt("Again")
+        await prompt
+        await session.abort()
+        assert session.last_assistant_text == "Fine"
+    roles = [message["role"] for message in server.requests[1].body["messages"]]
+    assert roles == ["user", "user"]
+
+
+class Tools:
+    """Follows which calls of a prompt have ended."""
+
+    def __init__(self, session: AgentSession, *wanted: str) -> None:
+        self.ended: list[str] = []
+        self.wanted = asyncio.Event()
+        self._wanted = set(wanted)
+        session.subscribe(self._listen)
+
+    def _listen(self, event: AgentEvent) -> None:
+        if event["type"] == "tool_execution_end":
+            self.ended.append(event["toolCallId"])
+            if self._wanted <= set(self.ended):
+                self.wanted.set()
+
+
+def results(session: AgentSession) -> list[ToolResultMessage]:
+    return [m for m in session.messages if m["role"] == "toolResult"]
+
+
+@HOW
+async def test_batch_cut_short_keeps_what_had_finished(
+    server: FakeServer, tmp_path: Path, how: str
+) -> None:
+    alive = Alive(tmp_path / "project")
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "echo hi"}),
+            ("bash", {"command": f"seq 5000; {LINGER}wait"}),
+            ("read", {"path": "gone.txt"}),
+            ("bash", {"command": "sleep 100"}),
+        )
+    )
+    try:
+        async with await create_agent_session() as session:
+            tools = Tools(session, "toolu_0", "toolu_2")
+            prompt = asyncio.create_task(session.prompt("Go"))
+            await asyncio.wait_for(tools.wanted.wait(), 5)
+            await asyncio.to_thread(alive.wait_until_up)
+            await stop(session, prompt, how)
+            await asyncio.to_thread(alive.wait_until_gone)
+            messages = recorded(session)
+            done, long, gone, silent = results(session)
+    finally:
+        alive.kill()
+    assert (text(done), done["isError"]) == ("hi\n", False)
+    assert "No such file" in text(gone)
+    assert (text(silent), silent["isError"]) == ("Command aborted", True)
+    match = re.fullmatch(
+        re.escape(numbered(3001, 5000))
+        + r"\n\n\[Showing lines 3001-5000 of 5000. Full output: (.+)\]"
+        r"\n\nCommand aborted",
+        text(long),
+    )
+    assert match
+    assert long["isError"]
+    assert private_bytes(Path(match[1])).decode() == numbered(1, 5000) + "\n"
+    assert all("durationMs" in result for result in results(session))
+    assert sorted(tools.ended) == [f"toolu_{index}" for index in range(4)]
+    # As in pi, the empty answer after the results says that the run was aborted.
+    assert [message["role"] for message in messages] == [
+        *("user", "assistant", *["toolResult"] * 4, "assistant")
+    ]
+    assert (messages[1]["stopReason"], messages[-1]["stopReason"]) == (
+        *("toolUse", "aborted"),
+    )
+    assert messages[-1]["content"] == []
+    assert len(server.requests) == 1
+
+
+class HungDrive:
+    """Stands in for a network drive that does not answer while `stuck` is opened."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch, project: Path) -> None:
+        self.reached = threading.Event()
+        self.answer = threading.Event()
+        (project / "stuck").write_text("Too late", encoding="utf-8")
+        opens = Path.open
+
+        def slow(path: Path, mode: str = "r", **options: Any) -> object:
+            if path.name != "stuck":
+                return opens(path, mode, **options)
+            self.reached.set()
+            self.answer.wait(20)
+            return io.BytesIO(b"Too late")
+
+        monkeypatch.setattr(Path, "open", slow)
+
+
+@pytest.fixture
+def drive(monkeypatch: pytest.MonkeyPatch, tmp_path: Path) -> Iterator[HungDrive]:
+    drive = HungDrive(monkeypatch, tmp_path / "project")
+    yield drive
+    drive.answer.set()
+
+
+async def test_tool_that_does_not_return_is_given_up(
+    server: FakeServer, drive: HungDrive
+) -> None:
+    server.reply(
+        *anthropic_tools(
+            ("read", {"path": "stuck"}), ("bash", {"command": "echo hi; sleep 100"})
+        )
+    )
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session() as session:
+        tools = Tools(session, "toolu_1")
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.to_thread(drive.reached.wait, 5)
+        prompt.cancel()
+        await asyncio.wait_for(tools.wanted.wait(), 5)
+        assert not prompt.done()
+        # The second time cuts the wait short. The full wait is tested with the command.
+        prompt.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+        before = recorded(session)
+        stuck, silent = results(session)
+        assert (text(stuck), stuck["isError"]) == ("Operation aborted", True)
+        assert stuck.get("durationMs", 0) >= 100
+        assert "Command aborted" in text(silent)
+
+        # Now it does return, while the next prompt runs.
+        drive.answer.set()
+        await session.prompt("Go on")
+        assert recorded(session)[: len(before)] == before
+        assert sorted(tools.ended) == ["toolu_0", "toolu_1"]
+    sent = server.requests[1].body["messages"]
+    assert [block["content"] for block in sent[2]["content"]] == [
+        *(text(stuck), text(silent))
+    ]
+
+
+@pytest.mark.parametrize("failing", ["tool_execution_end", "message_start"])
+async def test_failing_subscriber_does_not_lose_results(
+    server: FakeServer, failing: str
+) -> None:
+    server.reply(
+        *anthropic_tools(("bash", {"command": "echo hi"}), ("read", {"path": "gone"}))
+    )
+    async with await create_agent_session() as session:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == failing and len(session.messages) > 2:
+                raise ZeroDivisionError
+
+        session.subscribe(listener)
+        with pytest.raises(ZeroDivisionError):
+            await session.prompt("Go")
+        recorded(session)
+        first, second = results(session)
+        assert text(first) in ("hi\n", "Command aborted", "hi\n\n\nCommand aborted")
+        assert "No such file" in text(second)
+
+
+def test_end_of_the_event_loop_leaves_the_same_session(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """asyncio.run() cancels every task at once, also the ones inside the session."""
+    alive = Alive(tmp_path / "project")
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "echo hi"}),
+            ("bash", {"command": f"echo half; {LINGER}wait"}),
+            ("read", {"path": "gone.txt"}),
+        )
+    )
+    sessions: list[AgentSession] = []
+
+    async def ask(session: AgentSession) -> None:
+        async with session:
+            await session.prompt("Go")
+
+    async def main() -> asyncio.Task[None]:
+        session = await create_agent_session()
+        sessions.append(session)
+        tools = Tools(session, "toolu_0", "toolu_2")
+        prompt = asyncio.create_task(ask(session))
+        await asyncio.wait_for(tools.wanted.wait(), 5)
+        await asyncio.to_thread(alive.wait_until_up)
+        return prompt
+
+    try:
+        assert asyncio.run(main()).cancelled()
+        alive.wait_until_gone()
+    finally:
+        alive.kill()
+    messages = recorded(sessions[0])
+    assert [text(result) for result in results(sessions[0])][:2] == [
+        *("hi\n", "half\n\n\nCommand aborted")
+    ]
+    assert messages[-1]["stopReason"] == "aborted"
+
+
+@contextmanager
+def started(*command: str | Path) -> Generator[subprocess.Popen[bytes]]:
+    # Tests started in the background ignore SIGINT, and the command would inherit that.
+    previous = signal.signal(signal.SIGINT, signal.SIG_DFL)
+    try:
+        process = subprocess.Popen(
+            command, stdout=subprocess.PIPE, stderr=subprocess.PIPE
+        )
+    finally:
+        signal.signal(signal.SIGINT, previous)
+    with process:
+        try:
+            yield process
+        finally:
+            process.kill()
+
+
+SIGNALS = pytest.mark.parametrize(
+    # As in pi, Ctrl-C ends the command as the signal itself would, so that a shell
+    # script that runs it stops too.
+    ("number", "status"),
+    [(signal.SIGINT, -signal.SIGINT), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
+)
+
+
+@SIGNALS
+def test_signal_during_an_answer_records_it(
+    server: FakeServer, tmp_path: Path, number: signal.Signals, status: int
+) -> None:
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    with started(PPI, "-p", "Hi") as process:
+        assert process.stdout
+        assert os.read(process.stdout.fileno(), 100) == b"Hel"
+        process.send_signal(number)
+        output, errors = process.communicate(timeout=10)
+    assert (process.returncode, output, errors) == (status, b"\n", b"")
+    (path,) = (tmp_path / "home").rglob("*.jsonl")
+    answer = read(path)[-1]["message"]
+    assert (answer["role"], answer["stopReason"]) == ("assistant", "aborted")
+    assert answer["content"] == [{"type": "text", "text": "Hel"}]
+
+
+STUCK = """
+import sys, threading
+from pathlib import Path
+from ppi.cli import main
+
+opens = Path.open
+
+def stuck(path, *args, **options):
+    if path.name == "stuck":
+        print("stuck", flush=True)
+        threading.Event().wait()
+    return opens(path, *args, **options)
+
+Path.open = stuck
+sys.argv = ["ppi", "-p", "Go"]
+sys.exit(main())
+"""
+
+
+def test_command_ends_although_a_tool_does_not(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """After a short time on its own, and at once if it is asked again."""
+    (tmp_path / "project" / "stuck").touch()
+    calls = [("read", {}), ("read", {"path": "stuck"})]
+    python = PPI.with_name("python")
+    server.reply(*anthropic_tools(*calls))
+    server.reply(*anthropic_tools(*calls))
+    with (
+        started(python, "-c", STUCK) as patient,
+        started(python, "-c", STUCK) as impatient,
+    ):
+        for process in (patient, impatient):
+            assert process.stdout
+            assert process.stdout.readline() == b"stuck\n"
+        patient.send_signal(signal.SIGTERM)
+        began = time.monotonic()
+        impatient.send_signal(signal.SIGINT)
+        # Two signals that arrive together count as one.
+        time.sleep(0.05)
+        impatient.send_signal(signal.SIGINT)
+        assert impatient.communicate(timeout=10) == (b"", b"")
+        assert time.monotonic() - began < 1.5
+        assert patient.communicate(timeout=10) == (b"", b"")
+        assert 1.5 < time.monotonic() - began < 5
+    assert (patient.returncode, impatient.returncode) == (143, -signal.SIGINT)
+    for path in (tmp_path / "home").rglob("*.jsonl"):
+        done, given_up, answer = [entry["message"] for entry in read(path)[-3:]]
+        assert "'path' is a required property" in done["content"][0]["text"]
+        assert given_up["content"][0]["text"] == "Operation aborted"
+        assert answer["stopReason"] == "aborted"
+
+
+def test_second_interrupt_ends_a_command_that_nobody_reads(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("x" * 1_000_000))
+    with started(PPI, "-p", "Hi") as process:
+        assert process.stdout
+        # Full from now on, so the command waits in the middle of its output.
+        os.read(process.stdout.fileno(), 1)
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        assert process.wait(5) == 130
+
+
+async def test_aborted_session_goes_on_in_ppi_and_in_pi(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "echo hi"}),
+            ("bash", {"command": "echo half; sleep 100"}),
+        )
+    )
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Never", barrier, " finished"))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session() as session:
+        tools = Tools(session, "toolu_0")
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await asyncio.wait_for(tools.wanted.wait(), 5)
+        await session.abort()
+        await prompt
+        prompt = asyncio.create_task(session.prompt("Go on"))
+        await asyncio.to_thread(barrier.reached.wait, 5)
+        await session.abort()
+        await prompt
+        await session.prompt("Again")
+    assert session.session_file
+    original = session.session_file.read_bytes()
+    copy = await continue_in_pi(server, tmp_path, session.session_file)
+    assert copy.read_bytes().startswith(original)
+
+    def sent(body: dict[str, Any]) -> list[object]:
+        blocks = [
+            block
+            for message in body["messages"]
+            if message["role"] != "system"
+            for block in message["content"]
+        ]
+        return [
+            block.get("text") or block.get("content") or block["id"] for block in blocks
+        ]
+
+    aborted = text(results(session)[1])
+    assert aborted in ("Command aborted", "half\n\n\nCommand aborted")
+    ours = [
+        *("Go", "toolu_0", "toolu_1", "hi\n", aborted),
+        *("Go on", "Again"),
+    ]
+    assert sent(server.requests[2].body) == ours
+    assert sent(server.requests[3].body) == [*ours, "Fine", "More"]

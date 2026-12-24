@@ -82,9 +82,11 @@ class AssistantMessage(TypedDict):
     api: str
     provider: str
     model: str
+    responseModel: NotRequired[str]
+    """The model that answered, if the provider names another one than was asked for."""
     responseId: NotRequired[str]
     usage: Usage
-    stopReason: Literal["pending", "stop", "length", "toolUse", "error"]
+    stopReason: Literal["pending", "stop", "length", "toolUse", "error", "aborted"]
     errorMessage: NotRequired[str]
     timestamp: int
 
@@ -185,6 +187,7 @@ class AgentEnd(TypedDict):
 
 class AgentSettled(TypedDict):
     type: Literal["agent_settled"]
+    aborted: bool
 
 
 type AgentEvent = (
@@ -280,3 +283,11 @@ class ExtensionError(PpiError):
             f'Extension "{extension}" {doing}: {type(cause).__name__}: {cause}{where}'
         )
         self.__cause__ = cause
+
+
+class SettingsError(PpiError):
+    """A setting, or ANTHROPIC_BASE_URL, that cannot be read or used."""
+
+
+class ModelNotFoundError(PpiError):
+    """A model name that fits no provider, or more than one."""
