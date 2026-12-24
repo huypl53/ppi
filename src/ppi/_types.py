@@ -169,6 +169,72 @@ class TextDelta(TypedDict):
     delta: str
 
 
+@with_config(ConfigDict(extra="forbid"))
+class TokenCounts(TypedDict, total=False):
+    """What a request used. ppi works out the cost from the prices of the model."""
+
+    input: Annotated[int, Field(ge=0)]
+    """Without what was read from or written to a cache."""
+    output: Annotated[int, Field(ge=0)]
+    cacheRead: Annotated[int, Field(ge=0)]
+    cacheWrite: Annotated[int, Field(ge=0)]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class StreamTextDelta(TypedDict):
+    type: Literal["text_delta"]
+    delta: str
+    signature: NotRequired[str]
+    """What the provider needs back with the text, as its `textSignature`. The text is
+    then complete, and more of it starts a new block."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class StreamThinkingDelta(TypedDict):
+    type: Literal["thinking_delta"]
+    delta: str
+    signature: NotRequired[str]
+    """The same for thinking, as its `thinkingSignature`."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class StreamToolCall(TypedDict):
+    type: Literal["toolcall_end"]
+    toolCall: ToolCall
+
+
+@with_config(ConfigDict(extra="forbid"))
+class StreamUsage(TypedDict):
+    """All that the request has used so far. The last one counts."""
+
+    type: Literal["usage"]
+    usage: TokenCounts
+
+
+@with_config(ConfigDict(extra="forbid"))
+class StreamDone(TypedDict):
+    type: Literal["done"]
+    reason: Literal["stop", "length", "toolUse"]
+
+
+type StreamEvent = (
+    StreamTextDelta | StreamThinkingDelta | StreamToolCall | StreamUsage | StreamDone
+)
+"""What the `stream_simple` function of a provider yields."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class UsageRecord(TypedDict):
+    """What an extension passes to `append_usage`."""
+
+    kind: str
+    """Names what the model was used for."""
+    provider: str
+    model: str
+    usage: Usage
+    note: NotRequired[str]
+
+
 class AgentStart(TypedDict):
     type: Literal["agent_start"]
 

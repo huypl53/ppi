@@ -37,6 +37,9 @@ def extension(pi):
 
     @pi.register_command("one")
     async def one(args, ctx):
+        import os
+        while args and not os.path.exists(args):
+            await asyncio.sleep(0.01)
         ctx.ui.notify(f"got {await ctx.ui.input('One')!r}")
 
     @pi.register_command("wait")
@@ -85,7 +88,7 @@ def test_command_asks_and_tells(server: FakeServer, asks: str) -> None:
         window.type("\r")
         shown = window.wait("Number from 1 to 2:")
         assert "Which?[2J?\n   1  red\n   2  green blue\n\nNumber" in shown
-        assert "busy · asking?[2J\nRunning a command, Ctrl-C to stop" in shown
+        assert "busy · asking?[2J\nWaiting for you · anthropic" in shown
         window.send("3")
         window.wait("No answer yet")
         window.send("2")
@@ -164,7 +167,25 @@ def test_dialogs_of_tools_come_in_turn_and_pause_the_output(
     assert shown.index("Pick A?") < shown.index("slow is done")
 
 
-def test_streamed_answer_pauses_and_the_draft_stays(
+def test_draft_stays_while_a_dialog_is_open(server: FakeServer, asks: str) -> None:
+    server.reply(*anthropic_reply("Fine"))
+    with opened("-e", asks) as window:
+        window.send("/one now")
+        window.wait("Running a command, Ctrl-C to stop")
+        window.type("Draft")
+        window.wait("> Draft")
+        Path("now").touch()
+        window.wait("Enter to answer")
+        window.send("abc")
+        shown = window.wait("got 'abc'")
+        assert shown.endswith("> Draft\n" + shown.rpartition("\n")[2])
+        window.wait_until_idle()
+        window.type("\r")
+        window.wait("Fine")
+    assert asked(server) == ["Draft"]
+
+
+def test_streamed_answer_pauses_while_a_dialog_is_open(
     server: FakeServer, asks: str
 ) -> None:
     barrier = Barrier()
@@ -222,6 +243,8 @@ def extension(pi):
         ctx.ui.notify(f"{ctx.has_ui} {await ctx.ui.input('First')!r}")
         async def later():
             ctx.ui.notify(f"then {await ctx.ui.input('Second')!r}")
+            await asyncio.sleep(1)
+            ctx.ui.notify(f"at last {await ctx.ui.input('Third')!r}")
         start.task = asyncio.create_task(later())
         await asyncio.sleep(0.1)
 
@@ -239,10 +262,20 @@ def test_dialogs_work_before_the_conversation(server: FakeServer) -> None:
         window.type(CTRL_C)
         window.wait("True None")
         window.wait("Second")
+        time.sleep(0.5)
+        # The conversation does not draw at the same time.
+        assert "anthropic" not in window.wait("Enter to answer")
         window.resize(90)
         window.send("two")
         shown = window.wait("then 'two'")
-        assert "/help lists" not in shown.partition("then")[0]
+        assert "/help lists" not in shown.partition("> two")[0]
+        window.wait("ready\nanthropic")
+        # Nothing runs, but one press too many does not leave.
+        window.wait("Third")
+        window.wait("Enter to answer")
+        window.type(CTRL_C)
+        window.wait("at last None")
+        window.type(CTRL_C + CTRL_C)
         window.wait("ready\nanthropic")
         window.send("Go")
         window.wait("Fine")

@@ -15,14 +15,12 @@ from typing import Any, Literal, Self, cast, get_args
 
 import httpx
 
-from ppi import _anthropic, _changes, _openai, _responses, _tools
+from ppi import _changes, _tools
 from ppi._context import (
     Restored,
-    for_provider,
     request_system_message,
     restore,
     system_change,
-    with_user_first,
 )
 from ppi._contract import (
     ExtensionContext,
@@ -40,16 +38,16 @@ from ppi._extensions import (
     Flags,
     Notice,
 )
-from ppi._http import api_key
 from ppi._models import (
     Model,
     Models,
-    for_model,
+    check_level,
     is_known,
     total_usage,
     usable_level,
     with_unique_ids,
 )
+from ppi._providers import ModelRegistry, request_key, stream
 from ppi._session_file import ReadonlySession, SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
@@ -79,15 +77,10 @@ from ppi._types import (
     ToolResultEvent,
     ToolResultMessage,
     Usage,
+    UsageRecord,
     UserMessage,
 )
 from ppi._ui import ExtensionUI, UserInterface
-
-PROVIDERS = {
-    "anthropic-messages": _anthropic,
-    "openai-completions": _openai,
-    "openai-responses": _responses,
-}
 
 type Listener = Callable[[AgentEvent], None]
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
@@ -144,7 +137,7 @@ async def create_agent_session(
     the given order. One that fails is left out, and the session works without it.
     `on_extension_error` is told about that, and about every later failure. If it raises,
     creating the session or the prompt fails with that exception. By default the error is
-    logged.
+    logged. `model` and the default can be a model of a provider that one registers.
 
     With `tools`, the model can only ever use the tools with these names, whatever
     extensions turn on. Each must exist once the extensions have started. An empty list
@@ -166,42 +159,50 @@ async def create_agent_session(
     not know them yet, pass a function: it gets a list of `FlagInfo` once the extensions
     have loaded, and returns the values.
     """
-    if thinking_level not in (None, *get_args(ThinkingLevel)):
-        raise ValueError(
-            f"thinking_level must be one of {', '.join(get_args(ThinkingLevel))}, not "
-            f"{thinking_level!r}"
-        )
+    check_level(thinking_level)
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
     models = Models(settings or {})
-    chosen = None if model is None else models.find(model)
+    restored = None
     if session_file is None:
-        chosen = chosen or models.default()
-        cwd = current_directory()
-        host = await _load(extensions, on_extension_error, cwd, flags or {})
-        file = SessionFile.new(cwd, persist=persist)
-        return await _started(AgentSession(chosen, models, cwd, file, host, options))
-    if not persist:
+        file = SessionFile.new(current_directory(), persist=persist)
+    elif persist:
+        file, entries = SessionFile.open(session_file)
+    else:
         raise PpiError("A session that continues a file is saved: use persist=True.")
-    file, entries = SessionFile.open(session_file)
     try:
-        restored = restore(entries, file.branch)
-        if not chosen and restored.model:
-            try:
-                chosen = models.find(restored.model)
-            except ModelNotFoundError as error:
-                raise ModelNotFoundError(
-                    f"The session cannot go on with its own model. {error} Or choose "
-                    "another model for the session: use --model, or model= in the SDK."
-                ) from None
-        chosen = chosen or models.default()
-        host = await _load(extensions, on_extension_error, file.cwd, flags or {})
+        if session_file is not None:
+            restored = restore(entries, file.branch)
+        host = ExtensionHost(on_extension_error, file.cwd, models)
+        try:
+            for extension in extensions:
+                await host.load(extension)
+            host.set_flags(flags or {})
+            # Only now, because it may be a model of an extension.
+            chosen = _chosen_model(models, model, restored)
+        except BaseException:
+            await host.close(HURRY_SECONDS)
+            raise
         session = AgentSession(chosen, models, file.cwd, file, host, options, restored)
         return await _started(session)
     except BaseException:
         file.close()
         raise
+
+
+def _chosen_model(models: Models, name: str | None, restored: Restored | None) -> Model:
+    if name is not None:
+        return models.find(name)
+    if not (restored and restored.model):
+        return models.default()
+    try:
+        return models.find(restored.model)
+    except ModelNotFoundError as error:
+        raise ModelNotFoundError(
+            f"The session cannot go on with its own model. {error} Or choose another "
+            "model for the session: use --model, or model= in the SDK."
+        ) from None
 
 
 async def _started(session: "AgentSession") -> "AgentSession":
@@ -212,23 +213,6 @@ async def _started(session: "AgentSession") -> "AgentSession":
             await session.close()
         raise
     return session
-
-
-async def _load(
-    extensions: Sequence[Extension | str | os.PathLike[str] | EntryPoint],
-    report: Callable[[ExtensionError], None],
-    cwd: str,
-    flags: Flags | FlagChooser,
-) -> ExtensionHost:
-    host = ExtensionHost(report, cwd)
-    for extension in extensions:
-        await host.load(extension)
-    try:
-        host.set_flags(flags)
-    except BaseException:
-        await host.close(HURRY_SECONDS)
-        raise
-    return host
 
 
 type _Delivery = Literal["steer", "followUp"]
@@ -630,13 +614,16 @@ class AgentSession:
                 "This session is closed. Create a new one to choose a model."
             )
         model = self._models.find(name)
-        key = _key(model)
+        key = request_key(model)
         self._file.append(
             "model_change",
             save=self._file.exists,
             provider=model.provider,
             modelId=model.id,
         )
+        self._use(model, key)
+
+    def _use(self, model: Model, key: str) -> None:
         self._model, self._key = model, key
         level = usable_level(model, self._wanted_level, is_chosen=self._is_level_chosen)
         if level != self._level:
@@ -644,6 +631,11 @@ class AgentSession:
                 "thinking_level_change", save=self._file.exists, thinkingLevel=level
             )
         self._level = level
+
+    def _renew_model(self) -> None:
+        """Take over what an extension changed about the provider of the model."""
+        if not self._is_running:
+            self._use(self._models.renewed(self._model), "")
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -721,7 +713,9 @@ class AgentSession:
         return bool(self._run and not self._run.done())
 
     def _begin(self, first: _Queued) -> asyncio.Task[None]:
-        self._key = _key(self._model)
+        # A provider can have been registered again since the last run.
+        model = self._models.renewed(self._model)
+        self._use(model, request_key(model))
         self._signal = CancelSignal()
         self._hurry = False
         self._supervisor = _Supervisor(self._signal, lambda: self._hurry)
@@ -802,10 +796,11 @@ class AgentSession:
                 loop.call_soon_threadsafe(stop)
 
         session = ReadonlySession(self._file)
+        models = ModelRegistry(self._models, self._extensions, self._client, signal)
         ui = ExtensionUI(self._ui, signal, self._dialog)
         has_ui = self._ui is not None
         return ExtensionContext(
-            self._cwd, self._model, session, signal, abort, ui, has_ui
+            self._cwd, self._model, models, session, signal, abort, ui, has_ui
         )
 
     async def _notify(self, event: Notice) -> None:
@@ -956,6 +951,10 @@ class AgentSession:
         self._file.append(
             "custom", save=self._file.exists, customType=custom_type, **fields
         )
+
+    def _append_usage(self, record: UsageRecord) -> None:
+        self._file.append("usage", save=self._file.exists, **record)
+        self._usage = total_usage([self._usage, record["usage"]])
 
     def _all_tools(self) -> dict[str, RegisteredTool]:
         return {
@@ -1128,19 +1127,15 @@ class AgentSession:
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key, level = self._model, self._key, self._level
-            provider = PROVIDERS[model.api]
             system = request_system_message(self._messages)
             if self._forced_prompt is not None:
                 system["sections"] = {"": self._forced_prompt}
-            context = [system, *map(for_provider, others)]
-            context = with_user_first(_tools.with_missing_results(context))
-            context = for_model(context, model)
-            stream = provider.stream(
-                self._client, key, model, level, context, self._prepare
+            reply = stream(
+                self._client, key, model, level, system, others, self._prepare
             )
             entry_id, transient = "", False
-            async with aclosing(stream):
-                async for event in stream:
+            async with aclosing(reply):
+                async for event in reply:
                     if event["type"] == "message_end":
                         # From the provider, whatever extensions make of the message.
                         transient = event["transient"]
@@ -1675,13 +1670,6 @@ def _texts(queue: list[_Queued]) -> list[str]:
 
 def _now() -> int:
     return time.time_ns() // 1_000_000
-
-
-def _key(model: Model) -> str:
-    """Get the API key, after checking all else that a request needs."""
-    if model.api == "anthropic-messages":
-        _anthropic.address(model)
-    return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
 def _prompt_sections(

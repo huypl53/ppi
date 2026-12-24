@@ -28,6 +28,14 @@ _Avoid_: Plugin, bundle
 The Python environment in the agent's own directory that holds the agent and all installed **Packages**. The command runs in it once there is a **Package**.
 _Avoid_: Virtual environment, sandbox
 
+**Provider**:
+A service that answers requests to its models, with its own address and API key. It is built in, or comes from the settings or an **Extension**.
+_Avoid_: Vendor, backend
+
+**Completion**:
+A request to a model that an **Extension** makes itself, and that is not part of the conversation.
+_Avoid_: Side call, sub-request
+
 **Session**:
 The persisted record of one conversation, holding **Entries** arranged as a tree. It is the only execution record the agent keeps.
 _Avoid_: Trace, log, history, transcript

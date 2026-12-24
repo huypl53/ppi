@@ -118,12 +118,14 @@ class Window:
     def _is_drawn(self) -> bool:
         """The status line comes last, after what moved up above the prompt."""
         begun = b"\x1b[?2004h" in self.raw
-        last = self.text.rpartition("\n")[2]
-        # The second one is that of a dialog before the conversation.
-        return not begun or "anthropic" in last or "Ctrl-C to give no" in last
+        status = self.text.rpartition("\n")[2]
+        # The last one is that of a dialog before the conversation.
+        ends = ("anthropic/", "acme/", "Ctrl-C to give no")
+        return not begun or any(end in status for end in ends)
 
     def wait_until_idle(self) -> str:
-        return self.wait(lambda text: "Ctrl-C to" not in text)
+        busy = ("Ctrl-C to", "Waiting for you")
+        return self.wait(lambda text: not any(state in text for state in busy))
 
     def leave(self) -> int:
         """Read until the process has ended, and return its status."""
@@ -1051,3 +1053,51 @@ def test_json_mode_never_starts_a_conversation(server: FakeServer) -> None:
     with started(PPI, "--mode", "json") as window:
         assert window.leave() == 2
         assert "--mode json needs a prompt" in window.text
+
+
+ACME = """
+import asyncio
+from pathlib import Path
+
+
+def extension(pi):
+    async def stream(request):
+        asked = request.messages[-1]["content"][0]["text"]
+        yield {"type": "usage", "usage": {"input": 1000}}
+        yield {"type": "text_delta", "delta": f"{request.model.id} was "}
+        if asked == "Switch":
+            pi.set_model("acme/two")
+            while not Path("go").exists():
+                await asyncio.sleep(0.01)
+        yield {"type": "text_delta", "delta": "asked: " + asked}
+        yield {"type": "done", "reason": "stop"}
+
+    cost = {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0}
+    models = [{"id": "one", "cost": cost}, {"id": "two"}]
+    config = {"api": "acme-chat", "models": models}
+    pi.register_provider("acme", config, stream_simple=stream)
+"""
+
+
+def test_extension_can_provide_and_change_the_model(tmp_path: Path) -> None:
+    Path("acme.py").write_text(ACME, encoding="utf-8")
+    warning = "the prices of acme/two are not known"
+    with started(PPI, "-e", "acme.py", "--model", "acme/one") as window:
+        window.wait("/help lists the commands")
+        window.send("Hi")
+        window.wait("one was asked: Hi\n\n>\nacme/one · 1,000 tokens · $0.0010")
+        window.send("Switch")
+        shown = window.wait("stop · acme/two")
+        assert "one was\n" in shown
+        assert warning not in shown
+        window.type("draft")
+        window.wait("> draft")
+        Path("go").touch()
+        window.wait(warning)
+        window.wait("\n\n> draft\nacme/two · 2,000 tokens · unknown cost")
+        assert "one was asked: Switch\n" in window.text
+        window.send(" more")
+        window.wait("two was asked: draft more")
+        assert window.wait_until_idle().count(warning) == 1
+    answers = [m["model"] for m in messages(tmp_path) if m["role"] == "assistant"]
+    assert answers == ["one", "one", "two"]

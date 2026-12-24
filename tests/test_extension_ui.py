@@ -584,6 +584,20 @@ async def test_no_dialog_outlives_what_it_belongs_to(
     await session.close()
 
 
+async def test_no_dialog_opens_while_the_session_closes(server: FakeServer) -> None:
+    answers: list[object] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_shutdown")
+        async def end(event: Any, ctx: ExtensionContext) -> None:
+            answers.append(await ctx.ui.confirm("Sure?"))
+
+    user = User(True)
+    async with await create_agent_session(extensions=[extension], ui=user):
+        pass
+    assert (answers, user.seen) == ([None], [])
+
+
 async def test_wrong_use_of_the_interface_is_explained(server: FakeServer) -> None:
     found: list[str] = []
 

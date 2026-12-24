@@ -12,7 +12,7 @@ import typing
 from collections.abc import Awaitable, Callable, Generator
 from contextlib import contextmanager
 from dataclasses import dataclass, field
-from typing import Any
+from typing import TYPE_CHECKING, Any
 
 import jsonschema
 from pydantic import PydanticUserError, TypeAdapter, ValidationError
@@ -25,6 +25,9 @@ from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult, describe
 from ppi._ui import UserInterface
+
+if TYPE_CHECKING:
+    from ppi._providers import ModelRegistry
 
 MAX_ERRORS = 10
 
@@ -39,6 +42,8 @@ class ExtensionContext:
     cwd: str
     model: Model
     """The model that the next request uses."""
+    models: "ModelRegistry"
+    """To look up models, and to ask one something yourself."""
     session: ReadonlySession
     """For what the extension saved with `append_entry`, among others."""
     signal: CancelSignal

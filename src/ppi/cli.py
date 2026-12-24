@@ -19,6 +19,7 @@ from ppi import (
     AssistantMessage,
     ExtensionError,
     FlagInfo,
+    Model,
     PpiError,
     SessionInfo,
     ThinkingLevel,
@@ -619,12 +620,8 @@ async def _run_prompt(
             return 1
         if name is not None:
             session.set_name(name)
-        if session.model.cost is None:
-            _report(
-                f"Warning: the prices of {session.model.provider}/{session.model.id} "
-                "are not known, so its cost is recorded as zero. Set them in "
-                "~/.ppi/settings.json."
-            )
+        warned: set[str] = set()
+        _warn_about_prices(session.model, warned)
         if session.lost_lines:
             _report(
                 f"Warning: the last {session.lost_lines} line(s) of "
@@ -644,6 +641,14 @@ async def _run_prompt(
         elif not terminal:
             session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
+
+        def check_model(event: AgentEvent) -> None:
+            # An extension can choose another one at any time. Not in the middle of an
+            # answer, because the warning would be part of its text.
+            if event["type"] == "message_end":
+                _warn_about_prices(session.model, warned)
+
+        session.subscribe(check_model)
         if dialogs:
             from ppi.interactive import Conversation
 
@@ -720,6 +725,17 @@ def _write(answer: TextIO | None, text: str) -> None:
         raise
     except OSError as error:
         raise PpiError(f"Could not write to stdout: {error.strerror}.") from error
+
+
+def _warn_about_prices(model: Model, warned: set[str]) -> None:
+    name = f"{model.provider}/{model.id}"
+    if model.cost is None and name not in warned:
+        warned.add(name)
+        _report(
+            f"Warning: the prices of {name} are not known, so its "
+            "cost is recorded as zero. Set them in ~/.ppi/settings.json, or in the "
+            "extension that adds the provider."
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

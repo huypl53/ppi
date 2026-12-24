@@ -347,10 +347,11 @@ class Dialogs(UserInterface):
         self.status: dict[str, str] = {}
         self._answer: asyncio.Future[str | None] | None = None
         """For the open dialog, what the user types, or None without an answer."""
+        self.dismissed = float("-inf")
+        """When the user last closed one without an answer."""
         self._parse: Callable[[str], str | None] = str
         """The answer that a text means, or None if it means none."""
         self._label = self._hint = ""
-        self._is_closed = False
         self.field = TextArea(
             prompt=lambda: self._label,
             multiline=False,
@@ -416,12 +417,8 @@ class Dialogs(UserInterface):
         if not self._answer or self._answer.done():
             return False
         self._answer.set_result(None)
+        self.dismissed = time.monotonic()
         return True
-
-    def close(self) -> None:
-        """From now on nobody can answer."""
-        self._is_closed = True
-        self.dismiss()
 
     async def wait_until_closed(self) -> None:
         while self._answer:
@@ -430,8 +427,6 @@ class Dialogs(UserInterface):
     async def _ask(
         self, question: str, label: str, parse: Callable[[str], str | None]
     ) -> str | None:
-        if self._is_closed:
-            return None
         app = self.terminal.app
         self.terminal.show(f"\n{question}", "bold")
         self.terminal.pause()
@@ -471,10 +466,10 @@ class Dialogs(UserInterface):
             await app.run_async(handle_sigint=False, set_exception_handler=False)
         except EOFError:
             # The terminal has gone. The conversation will notice, too.
-            self.close()
+            pass
         finally:
             self.terminal.app = None
-        return answer.result()
+        return answer.result() if answer.done() else None
 
     def _accept(self, buffer: Buffer) -> bool:
         text = " ".join(buffer.text.splitlines()).strip()
@@ -605,7 +600,6 @@ class Conversation:
             # The terminal has gone.
             return 128 + signal.SIGHUP
         finally:
-            self._dialogs.close()
             while tasks := self._running_commands | (
                 {self._prompting} if self._prompting else set()
             ):
@@ -747,8 +741,6 @@ class Conversation:
     def _interrupt(self) -> None:
         now = time.monotonic()
         if self._dialogs.dismiss():
-            # One press too many must not leave.
-            self._stopped = now
             return
         for command in self._running_commands:
             _cancel(command)
@@ -763,7 +755,8 @@ class Conversation:
             self._app.invalidate()
         elif self._running_commands:
             self._app.invalidate()
-        elif now - self._stopped < STOP_SECONDS:
+        elif now - max(self._stopped, self._dialogs.dismissed) < STOP_SECONDS:
+            # One press too many must not leave.
             self._stopped = now
         elif now - self._cleared < DOUBLE_PRESS_SECONDS:
             self._quit()
@@ -925,7 +918,9 @@ class Conversation:
         return [("dim", " · ".join(map(_flat, texts)))]
 
     def _status(self) -> StyleAndTextTuples:
-        if self._is_stopping:
+        if self._dialogs.is_open:
+            state = "Waiting for you · "
+        elif self._is_stopping:
             state = "Stopping, Ctrl-C to not wait for tools · "
             # The session offers that only to whoever sent the prompt.
             state = state if self._prompting else "Stopping · "
