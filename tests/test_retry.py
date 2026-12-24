@@ -47,7 +47,8 @@ class Api:
     def error(self, code: str, message: str) -> str:
         """An error in the middle of a stream."""
         if self.model.startswith("anthropic"):
-            return sse({"type": "error", "error": {"type": code, "message": message}})
+            error = {"type": code, "code": code, "message": message}
+            return sse({"type": "error", "error": error})
         if self.model.startswith("openai"):
             return sse({"type": "error", "code": code, "message": message})
         return f"data: {json.dumps({'error': {'code': code, 'message': message}})}\n\n"
@@ -77,7 +78,6 @@ EVERY_API = pytest.mark.parametrize("api", APIS, ids=["anthropic", "chat", "resp
 @pytest.fixture
 def settings(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
     monkeypatch.setenv("OPENAI_API_KEY", "dummy-key")
-    monkeypatch.setattr("ppi._session.RETRY_SECONDS", 0.001)
     local = {"baseUrl": f"{server.url}/v1", "apiKey": "$OPENAI_API_KEY"}
     return {"providers": {"local": local, "openai": {"baseUrl": f"{server.url}/v1"}}}
 
@@ -122,6 +122,8 @@ def refusal(message: str, code: str | None = None) -> str:
         ((529, refusal("Overloaded")), "error 529: Overloaded"),
         ((200, ("overloaded_error", "Overloaded")), "Overloaded"),
         ((200, ("rate_limit_exceeded", "Wait")), "Wait"),
+        ((200, ("502", "Oops")), "Oops"),
+        ((200, ("1302", "Rate limit reached")), "Rate limit reached"),
         ((200, ("server_error", "Oops")), "Oops"),
         ((200, None), "stream ended before the reply did"),
         ((200, Drop()), "peer closed connection"),
@@ -243,6 +245,7 @@ async def test_unreachable_provider_is_retried(
         (200, "Come back in May", "insufficient_quota", "plan and billing"),
         (200, "Too much", "context_length_exceeded", "Start a new one"),
         (200, "At most 500 tools", "invalid_request_error", ""),
+        (200, "Server error in your input", "400", "Check the model and"),
     ],
 )
 async def test_failure_that_would_come_again_is_only_explained(
@@ -447,39 +450,82 @@ def test_signal_ends_the_wait(
     assert outline(read(path)[5:]) == ["error", "context_edit", "aborted"]
 
 
-async def test_pi_goes_on_with_the_same_conversation(
+def said(body: dict[str, Any]) -> list[tuple[str, str]]:
+    """What ppi and pi both send to Anthropic, whatever else pi adds."""
+    return [
+        (message["role"], block.get("text", block["type"]))
+        for message in body["messages"]
+        if message["role"] != "system"
+        for block in message["content"]
+    ]
+
+
+@EVERY_API
+async def test_context_is_the_same_wherever_the_session_goes_on(
     server: FakeServer,
     settings: dict[str, Any],
+    api: Api,
     pi: tuple[Path, Path],
     tmp_path: Path,
 ) -> None:
-    server.reply(*anthropic_tools(("bash", {"command": "true"})))
-    server.reply(MESSAGE_START, *anthropic_text(0, "Half"), Drop())
-    server.reply(*anthropic_reply("Fine"))
-    async with await create_agent_session(settings=settings) as session:
-        await session.prompt("Hi")
+    folder = tmp_path / "home" / ".ppi"
+    folder.mkdir()
+    (folder / "settings.json").write_text(json.dumps(settings), encoding="utf-8")
+    server.reply(*api.half, Drop())
+    server.reply("Busy", status=503)
+    server.reply(*api.answer("Fine"))
+    async with await create_agent_session(
+        model=api.model, settings=settings
+    ) as session:
+        await session.prompt("One")
+        # The last attempt fails too, and is not taken out.
+        for _ in range(4):
+            server.reply(*api.half, Drop())
+        await session.prompt("Two")
         path = session.session_file
         assert path
-        server.reply(*anthropic_reply("More"))
-        await session.prompt("Go on")
-    before = path.read_bytes()
+        assert outline(entries(session)) == [
+            *["error", "context_edit"] * 2,
+            *("stop", "user", *["error", "context_edit"] * 3, "error"),
+        ]
+        saved = path.read_bytes()
+        server.reply(*api.answer("Live"))
+        await session.prompt("Three")
+    second, live = server.requests[3].body, server.requests[-1].body
+    text = json.dumps(live)
+    assert "Fine" in text
+    assert "Ha" not in re.findall(r'"text": "(\w+)', text)
+    path.write_bytes(saved)
+
+    server.reply(*api.answer("More"))
+    # Copied first, because then the fork is the latest session.
+    forked = await asyncio.to_thread(run, "--fork", str(path), "-p", "Three", typed="3")
+    assert (forked.returncode, forked.stdout) == (0, "More\n"), forked.stderr
+    assert server.requests[-1].body == live
+
+    server.reply(*api.answer("More"))
+    earlier = await asyncio.to_thread(run, "--fork", str(path), "-p", "Two", typed="2")
+    assert earlier.returncode == 0, earlier.stderr
+    assert server.requests[-1].body == second
+
+    for copy in path.parent.glob("*.jsonl"):
+        if copy != path:
+            copy.unlink()
+    server.reply(*api.answer("More"))
+    resumed = await asyncio.to_thread(run, "-c", "-p", "Three")
+    assert (resumed.returncode, resumed.stdout) == (0, "More\n"), resumed.stderr
+    assert server.requests[-1].body == live
+    assert path.read_bytes().startswith(saved)
+
+    if not api.model.startswith("anthropic"):
+        return
+    path.write_bytes(saved)
     server.reply(*anthropic_reply("Pi here"))
     found, home = pi
-    arguments = ("--session", str(path), "-p", "Bye")
-    run = asyncio.to_thread(
+    arguments = ("--session", str(path), "-p", "Three")
+    answer = asyncio.to_thread(
         run_pi, found, home, tmp_path / "project", server, *arguments
     )
-    assert "Pi here" in await run
-
-    def said(body: dict[str, Any]) -> list[tuple[str, str]]:
-        return [
-            (message["role"], block.get("text", block["type"]))
-            for message in body["messages"]
-            for block in message["content"]
-            if message["role"] != "system"
-        ]
-
-    mine, theirs = said(server.requests[-2].body), said(server.requests[-1].body)
-    assert theirs == [*mine, ("assistant", "More"), ("user", "Bye")]
-    assert ("assistant", "Half") not in theirs
-    assert path.read_bytes().startswith(before)
+    assert "Pi here" in await answer
+    assert said(server.requests[-1].body) == said(live)
+    assert path.read_bytes().startswith(saved)

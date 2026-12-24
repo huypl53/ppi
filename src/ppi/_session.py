@@ -62,9 +62,6 @@ PROVIDERS = {
 type Listener = Callable[[AgentEvent], None]
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
 
-GRACE_SECONDS = 2.0
-"""How long tools may take to clean up and return once the run is cancelled."""
-
 MAX_RETRIES = 3
 """How often a request is sent again if the provider fails only for now, as in pi."""
 
@@ -72,6 +69,9 @@ MAX_RETRIES = 3
 # that last longer than the 14 seconds of all waits turn out to be common.
 RETRY_SECONDS = 2.0
 """How long to wait before the first retry. Each later wait is twice as long."""
+
+GRACE_SECONDS = 2.0
+"""How long tools may take to clean up and return once the run is cancelled."""
 
 HURRY_SECONDS = 0.1
 """How long they get when the prompt is cancelled a second time."""

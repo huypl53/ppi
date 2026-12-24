@@ -188,6 +188,7 @@ ERROR = '{"type":"error","error":{"type":"x","message":"Told why"}}'
         ),
     ],
 )
+@pytest.mark.usefixtures("no_retries")
 async def test_provider_failure_ends_as_an_error_message(
     server: FakeServer, status: int, parts: list[str], expected: str
 ) -> None:

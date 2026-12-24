@@ -197,7 +197,7 @@ def failure_kind(error: object, status: int | None = None) -> FailureKind | None
 
     Pi only looks at the text, and so repeats a refused request that mentions a 500.
     """
-    if isinstance(error, dict) and str(error.get("code")).isdecimal():
+    if isinstance(error, dict) and re.fullmatch("[45][0-9]{2}", str(error.get("code"))):
         # OpenRouter and others put the status there.
         status = int(error["code"])
     text = str(error)[:10_000]
