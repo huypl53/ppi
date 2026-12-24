@@ -15,7 +15,7 @@ from ppi._session_file import (
 from ppi._signal import CancelSignal
 from ppi._tools import ExecResult
 from ppi._types import (
-    AgentEnd,
+    AgentEndEvent,
     AgentEvent,
     AgentMessage,
     AgentSettled,
@@ -73,7 +73,7 @@ __all__ = [
     "MessageUpdate",
     "MessageStart",
     "AgentSettled",
-    "AgentEnd",
+    "AgentEndEvent",
     "AgentStart",
     "AgentMessage",
     "AgentSession",

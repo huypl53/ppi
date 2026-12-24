@@ -219,7 +219,12 @@ def _printable(text: str) -> str:
 
 def _report(text: str) -> None:
     """Show an error or a warning, which can quote a server or an imported file."""
-    print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+    try:
+        print("\n".join(map(_printable, text.split("\n"))), file=sys.stderr)
+    except OSError:
+        # Nobody can read it, which must not end the run. Python would fail again when it
+        # flushes stderr at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stderr.fileno())
 
 
 def _choose(what: str, options: list[str]) -> int:
@@ -387,10 +392,7 @@ async def _run_prompt(
         session.subscribe(note)
         await session.prompt(prompt)
         if show_usage:
-            print(
-                _describe(session.usage, session.model.cost is not None),
-                file=sys.stderr,
-            )
+            _report(_describe(session.usage, session.model.cost is not None))
     # There is none if an extension took care of the prompt.
     if answers:
         last = answers[-1]
@@ -398,10 +400,9 @@ async def _run_prompt(
             _report(last.get("errorMessage", ""))
             return 1
         if last["stopReason"] == "length":
-            print(
-                "The answer was truncated: the model reached its output "
-                "limit. Ask for a shorter one.",
-                file=sys.stderr,
+            _report(
+                "The answer was truncated: the model reached its output limit. Ask for "
+                "a shorter one."
             )
             return 1
     return 0
@@ -415,9 +416,17 @@ def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
-            block["type"] == "text" for block in message["content"]
+            block["type"] == "text" and block["text"] for block in message["content"]
         ):
             print(file=answer, flush=True)
+            if message["stopReason"] == "error":
+                # It cannot be taken back, and that of a retry would seem to continue it.
+                _report("The text above is incomplete, because the request failed.")
+    elif event["type"] == "auto_retry_start":
+        _report(
+            f"Retrying in {event['delayMs'] / 1000:g} s ({event['attempt']} of "
+            f"{event['maxAttempts']}): {event['errorMessage']}"
+        )
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

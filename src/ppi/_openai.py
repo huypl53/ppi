@@ -15,15 +15,18 @@ from ppi._http import (
     FAILURES,
     Prepare,
     ProviderError,
+    ReplyEnd,
     events,
     explain,
+    failure_kind,
+    is_transient,
+    stream_error,
     with_arguments,
 )
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
-    MessageEnd,
     MessageStart,
     MessageUpdate,
     ToolCall,
@@ -66,7 +69,7 @@ async def stream(
     model: Model,
     messages: list[Message],
     prepare: Prepare,
-) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
+) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
     Cancelling it ends it with an "aborted" message, which holds the reply so far.
@@ -81,7 +84,7 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = False
+    started = transient = False
     finish_reason = None
     calls: list[_Call] = []
     try:
@@ -89,8 +92,7 @@ async def stream(
             # Read past the finish reason to the end: the usage comes after it.
             async for chunk in chunks:
                 if error := chunk.get("error"):
-                    detail = error.get("message") if isinstance(error, dict) else error
-                    raise ProviderError(f"{model.provider} error: ", detail or error)
+                    raise stream_error(model.provider, error)
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
                 answered = chunk.get("model") or model.id
@@ -132,7 +134,8 @@ async def stream(
                     finish_reason = choice.get("finish_reason") or finish_reason
         if not finish_reason:
             raise ProviderError(
-                f"The {model.provider} stream ended before the reply did. Try again."
+                f"The {model.provider} stream ended before the reply did.",
+                kind="transient",
             )
         stop_reason = _stop_reason(finish_reason, model)
         if stop_reason == "toolUse" and all(
@@ -145,14 +148,18 @@ async def stream(
             )
         message = {**message, "stopReason": stop_reason}
     except FAILURES as error:
-        failure = explain(error, model.provider, "OpenAI", model.address_setting, key)
+        failure = explain(
+            *(error, model.provider, "OpenAI", model.address_setting, key),
+            model.key_variable,
+        )
         message = {**message, "stopReason": "error", "errorMessage": failure}
+        transient = is_transient(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
     message = _with_calls(message, calls)
     if not started:
         yield {"type": "message_start", "message": message}
-    yield {"type": "message_end", "message": message}
+    yield {"type": "message_end", "message": message, "transient": transient}
 
 
 def _chunks(
@@ -306,7 +313,9 @@ def _stop_reason(reason: str, model: Model) -> Literal["stop", "length", "toolUs
             return "length"
         case "tool_calls" | "function_call":
             return "toolUse"
-    raise ProviderError(f"{model.provider} ended the reply with: ", reason)
+    # Such as "error" and "network_error", which some servers send.
+    kind = "transient" if "error" in str(reason) else failure_kind(reason)
+    raise ProviderError(f"{model.provider} ended the reply with: ", reason, kind)
 
 
 def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]:

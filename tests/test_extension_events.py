@@ -22,7 +22,7 @@ from fake_server import (
 from real_pi import run_pi
 from test_abort import started
 from test_cli import PPI, run
-from test_extensions import fail, write
+from test_extensions import fail, ran, write
 from test_queue import asked
 
 from ppi import (
@@ -43,6 +43,7 @@ from ppi import (
     PpiError,
     SessionBusyError,
     SessionClosedError,
+    SessionFileError,
     ToolContext,
     create_agent_session,
     fork_session,
@@ -966,3 +967,252 @@ async def test_entries_and_messages_survive_continuing_forking_and_pi(
     assert await asyncio.to_thread(run_pi, *args) == "Welcome\n"
     texts = [text for text in asked(server, -1) if text != "Pi"]
     assert texts == ["Go", "Remember", "On"]
+
+
+async def test_each_attempt_is_a_run_of_its_own_for_extensions(
+    server: FakeServer,
+) -> None:
+    server.reply("Busy", status=503)
+    server.reply(*anthropic_reply("Fine"))
+    seen: list[Any] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        for name in EVENTS:
+            pi.on(cast(Any, name))(lambda event, ctx: seen.append(event))
+
+        @pi.on("before_agent_start")
+        def force(event: Any, ctx: ExtensionContext) -> BeforeAgentStartResult:
+            return {"systemPrompt": "Forced"}
+
+    async with talk(extension) as it:
+        await it.session.prompt("Go")
+    names = [
+        event["type"] for event in seen if not event["type"].startswith("message_")
+    ]
+    request = ["context", "before_provider_request"]
+    assert names == [
+        *("session_start", "input", "before_agent_start"),
+        *("agent_start", "turn_start", *request, "turn_end", "agent_end"),
+        *("agent_start", "turn_start", *request, "turn_end", "agent_end"),
+        *("agent_settled", "session_shutdown"),
+    ]
+    # As in pi, only subscribers hear that it goes on.
+    ends = [event for event in seen if event["type"] == "agent_end"]
+    assert [set(event) for event in ends] == [{"type", "messages"}] * 2
+    turns = [event["turnIndex"] for event in seen if event["type"] == "turn_start"]
+    assert turns == [0, 0]
+    assert [e["willRetry"] for e in it.events if e["type"] == "agent_end"] == [
+        *(True, False)
+    ]
+    assert server.requests[0] == server.requests[1]
+    assert server.requests[1].body["system"] == "Forced"
+
+
+async def test_messages_around_a_retry_are_neither_lost_nor_misplaced(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.RETRY_SECONDS", 0.1)
+    server.reply("Busy", status=503)
+    for text in ("One", "Two", "Three", "Four"):
+        server.reply(*anthropic_reply(text))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("turn_end")
+        def turn(event: Any, ctx: ExtensionContext) -> None:
+            if len(server.requests) == 1:
+                pi.send_message(message("turn"), trigger_turn=False)
+
+        @pi.on("agent_end")
+        def agent(event: Any, ctx: ExtensionContext) -> None:
+            if len(server.requests) == 1:
+                pi.send_message(message("end"), trigger_turn=False)
+                pi.send_user_message("follow", deliver_as="followUp")
+                pi.send_message(message("trigger"), trigger_turn=True)
+                pi.send_user_message("steer", deliver_as="steer")
+
+    async with talk(extension) as it:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "auto_retry_start":
+                waits.set()
+
+        waits = asyncio.Event()
+        it.session.subscribe(listener)
+        prompt = asyncio.create_task(it.session.prompt("Go"))
+        await waits.wait()
+        await it.session.steer("waiting")
+        await prompt
+    assert not it.errors
+    kinds = [entry["type"] for entry in it.entries]
+    edit = it.entries[kinds.index("context_edit")]
+    failed = it.entries[kinds.index("context_edit") - 1]
+    assert (edit["targetId"], failed["message"]["stopReason"]) == (
+        failed["id"],
+        "error",
+    )
+    assert it.said == [
+        *(("user", "Go"), ("assistant", ""), ("custom_message", "turn")),
+        *(("custom_message", "trigger"), ("assistant", "One")),
+        *(("custom_message", "end"), ("user", "steer"), ("assistant", "Two")),
+        *(("user", "waiting"), ("assistant", "Three")),
+        *(("user", "follow"), ("assistant", "Four")),
+    ]
+    assert asked(server, 1) == ["Go", "turn", "trigger"]
+
+
+@pytest.mark.parametrize("stop_reason", ["error", "stop", "toolUse"])
+async def test_replaced_failure_is_still_retried(
+    server: FakeServer, stop_reason: str
+) -> None:
+    server.reply("Busy", status=503)
+    server.reply(*anthropic_reply("Fine"))
+    call = {"type": "toolCall", "id": "x", "name": "bash"}
+    content = [{**call, "arguments": {"command": "touch ran"}}]
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("message_end")
+        def end(event: MessageEnd, ctx: ExtensionContext) -> Any:
+            if cast(Any, event["message"]).get("stopReason") == "error":
+                changes = {"stopReason": stop_reason, "errorMessage": "Hidden"}
+                return {"message": {**event["message"], **changes, "content": content}}
+            return None
+
+    async with talk(extension) as it:
+        await it.session.prompt("Go")
+        assert [m["role"] for m in it.session.messages] == [
+            *("system", "user", "assistant")
+        ]
+    assert not it.errors
+    assert not ran()
+    failed, edit = it.entries[-3:-1]
+    assert failed["message"]["errorMessage"] == "Hidden"
+    assert (edit["type"], edit["targetId"]) == ("context_edit", failed["id"])
+    (start,) = [e for e in it.events if e["type"] == "auto_retry_start"]
+    assert start["errorMessage"] == "Hidden"
+    assert server.requests[0] == server.requests[1]
+
+
+@pytest.mark.parametrize("name", ["message_end", "turn_end", "agent_end", "wait"])
+async def test_abort_prevents_or_ends_a_retry(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, name: str
+) -> None:
+    monkeypatch.setattr("ppi._session.RETRY_SECONDS", 60)
+    server.reply("Busy", status=503)
+    server.reply(*anthropic_reply("Later"))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("turn_start")
+        async def later(event: Any, ctx: ExtensionContext) -> None:
+            if name == "wait" and not server.requests:
+                pi.events.emit("stop", ctx.abort)
+
+        @pi.events.on("stop")
+        async def stop(abort: Callable[[], None]) -> None:
+            await waits.wait()
+            pi.send_user_message("queued", deliver_as="steer")
+            abort()
+
+        if name != "wait":
+
+            @pi.on(cast(Any, name))
+            def end(event: Any, ctx: ExtensionContext) -> None:
+                last = event.get("message", {})
+                if name == "agent_end" or last.get("stopReason") == "error":
+                    ctx.abort()
+
+    waits = asyncio.Event()
+    async with talk(extension) as it:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "auto_retry_start":
+                waits.set()
+
+        it.session.subscribe(listener)
+        async with asyncio.timeout(2):
+            await it.session.prompt("Go")
+        assert it.events[-1] == {"type": "agent_settled", "aborted": True}
+        ends = [event for event in it.events if event["type"] == "agent_end"]
+        outline = [
+            e.get("message", {}).get("stopReason", e["type"]) for e in it.entries
+        ]
+        if name == "wait":
+            assert outline[-3:] == ["error", "context_edit", "aborted"]
+            assert [event["willRetry"] for event in ends] == [True, False]
+            # An abort keeps the queue.
+            assert it.session.get_steering_messages() == ["queued"]
+        else:
+            assert outline[-1] == "error"
+            assert [event["willRetry"] for event in ends] == [False]
+            assert not waits.is_set()
+    assert not it.errors
+    assert len(server.requests) == 1
+
+
+async def test_queued_message_that_cannot_be_saved_is_queued_again(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    server.reply(*anthropic_tools(("bash", {"command": "true"})))
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    seen: list[str] = []
+    is_full = False
+    write = os.write
+
+    def failing(descriptor: int, data: Any) -> int:
+        if is_full and b"steer!" in bytes(data):
+            raise OSError(28, "No space left on device")
+        return write(descriptor, data)
+
+    monkeypatch.setattr("ppi._session_file.os.write", failing)
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def change(event: InputEvent, ctx: ExtensionContext) -> InputDecision:
+            seen.append(event["text"])
+            return {"action": "transform", "text": event["text"] + "!"}
+
+    async with talk(extension) as it:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "tool_execution_start":
+                queue.append(asyncio.ensure_future(it.session.steer("steer")))
+                queue.append(asyncio.ensure_future(it.session.follow_up("follow")))
+
+        queue: list[Any] = []
+        unsubscribe = it.session.subscribe(listener)
+        is_full = True
+        with pytest.raises(SessionFileError, match="No space left"):
+            await it.session.prompt("Go")
+        unsubscribe()
+        assert it.session.get_steering_messages() == ["steer!"]
+        assert it.session.get_follow_up_messages() == ["follow"]
+        update = [e for e in it.events if e["type"] == "queue_update"][-1]
+        assert update["steering"] == ["steer!"]
+        assert ("user", "steer!") not in it.said
+        is_full = False
+        await it.session.prompt("Again")
+        assert not it.session.get_steering_messages()
+    said = [text for role, text in it.said if role == "user"]
+    assert said == ["Go!", "Again!", "steer!", "follow!"]
+    # The handlers saw it once.
+    assert seen == ["Go", "steer", "Again", "follow"]
+
+
+async def test_message_for_the_next_prompt_waits_until_it_is_saved(
+    server: FakeServer,
+) -> None:
+    server.reply(*anthropic_reply("One"))
+    apis: list[ExtensionAPI] = []
+    async with talk(apis.append) as it:
+        apis[0].send_message(message("next"), deliver_as="nextTurn")
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "agent_start":
+                raise ZeroDivisionError
+
+        unsubscribe = it.session.subscribe(listener)
+        with pytest.raises(ZeroDivisionError):
+            await it.session.prompt("Go")
+        unsubscribe()
+        await it.session.prompt("Go")
+    assert asked(server, 0) == ["Go", "next"]
