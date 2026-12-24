@@ -570,7 +570,7 @@ def test_command_shows_usage_and_cost(server: FakeServer, settings_file: Path) -
     [
         ("{oops", "line 1"),
         ("[]", "must be a JSON object"),
-        ("[" * 100_000, "nested too deeply"),
+        ("[" * 1_000_000, "nested too deeply"),
     ],
 )
 def test_command_explains_a_broken_settings_file(
