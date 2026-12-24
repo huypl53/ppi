@@ -20,6 +20,8 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import PydanticSerializationError
 from referencing import Registry
 
+from ppi._models import Model
+from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult, describe
 
@@ -34,13 +36,20 @@ class ExtensionContext:
     """
 
     cwd: str
+    model: Model
+    """The model that the next request uses."""
+    session: ReadonlySession
+    """For what the extension saved with `append_entry`, among others."""
     signal: CancelSignal
     """Set when the user interrupts. There is always one: outside a run it is not set.
 
     Return soon after that. What still runs two seconds later is cancelled.
     """
     abort: Callable[[], None]
-    """Stop the run as the user can. It returns at once, and does not wait for the end."""
+    """Stop the run as the user can. It returns at once, and does not wait for the end.
+
+    It works in threads too. Once the run is over, it does nothing.
+    """
 
 
 @dataclass(frozen=True)
