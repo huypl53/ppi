@@ -1,0 +1,190 @@
+"""A scripted HTTP server that stands in for model providers.
+
+It runs on a thread with real sockets, so the SDK, a `ppi` process and any other
+program can all talk to it.
+"""
+
+import json
+import threading
+from dataclasses import dataclass
+from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
+from typing import Any
+
+TIMEOUT = 10
+
+
+class Barrier:
+    """Put one between two chunks to hold the stream open there until `release()`."""
+
+    def __init__(self) -> None:
+        self.reached = threading.Event()
+        self._released = threading.Event()
+
+    def release(self) -> None:
+        self._released.set()
+
+    def hold(self) -> None:
+        self.reached.set()
+        self._released.wait(TIMEOUT)
+
+
+@dataclass
+class Request:
+    path: str
+    headers: dict[str, str]
+    body: Any
+
+
+@dataclass
+class Reply:
+    parts: tuple[str | Barrier, ...]
+    status: int
+    content_type: str
+
+
+class FakeServer:
+    def __init__(self) -> None:
+        self.requests: list[Request] = []
+        self.disconnected = threading.Event()
+        """Set once a client has closed a connection."""
+        self._replies: list[Reply] = []
+        self._barriers: list[Barrier] = []
+
+        fake = self
+
+        class Handler(BaseHTTPRequestHandler):
+            protocol_version = "HTTP/1.1"
+
+            def do_POST(self) -> None:
+                body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
+                headers = {name.lower(): value for name, value in self.headers.items()}
+                fake.requests.append(Request(self.path, headers, body))
+                if fake._replies:
+                    reply = fake._replies.pop(0)
+                else:
+                    reply = Reply(("No reply scripted",), 500, "text/plain")
+                try:
+                    self._send(reply)
+                except ConnectionError:
+                    self.close_connection = True
+
+            def _send(self, reply: Reply) -> None:
+                self.send_response(reply.status)
+                self.send_header("Content-Type", reply.content_type)
+                self.send_header("Transfer-Encoding", "chunked")
+                self.end_headers()
+                for part in reply.parts:
+                    if isinstance(part, Barrier):
+                        part.hold()
+                    else:
+                        data = part.encode()
+                        self.wfile.write(b"%x\r\n%s\r\n" % (len(data), data))
+                self.wfile.write(b"0\r\n\r\n")
+
+            def finish(self) -> None:
+                super().finish()
+                fake.disconnected.set()
+
+            def log_message(self, format: str, *args: Any) -> None:
+                pass
+
+        self._server = ThreadingHTTPServer(("127.0.0.1", 0), Handler)
+        self._server.daemon_threads = True
+        self.url = f"http://127.0.0.1:{self._server.server_port}"
+        self._thread = threading.Thread(target=self._server.serve_forever, args=(0.01,))
+        self._thread.start()
+
+    def reply(
+        self,
+        *parts: str | Barrier,
+        status: int = 200,
+        content_type: str = "text/event-stream",
+    ) -> None:
+        """Queue the answer to the next request. Each string is sent as one chunk."""
+        self._barriers += [part for part in parts if isinstance(part, Barrier)]
+        self._replies.append(Reply(parts, status, content_type))
+
+    def close(self) -> None:
+        for barrier in self._barriers:
+            barrier.release()
+        self._server.shutdown()
+        self._thread.join()
+        self._server.server_close()
+
+
+def sse(event: dict[str, Any]) -> str:
+    data = json.dumps(event, ensure_ascii=False)
+    return f"event: {event['type']}\ndata: {data}\n\n"
+
+
+# Event shapes: https://platform.claude.com/docs/en/build-with-claude/streaming
+MESSAGE_START = sse(
+    {
+        "type": "message_start",
+        "message": {
+            "id": "msg_1",
+            "type": "message",
+            "role": "assistant",
+            "content": [],
+            "model": "claude-opus-5-5",
+            "stop_reason": None,
+            "stop_sequence": None,
+            "usage": {
+                "input_tokens": 25,
+                "cache_creation_input_tokens": 3,
+                "cache_read_input_tokens": 2,
+                "output_tokens": 1,
+            },
+        },
+    }
+)
+
+
+def anthropic_block(
+    index: int, block: dict[str, Any], *deltas: dict[str, Any] | Barrier
+) -> list[str | Barrier]:
+    return [
+        sse({"type": "content_block_start", "index": index, "content_block": block}),
+        *(
+            delta
+            if isinstance(delta, Barrier)
+            else sse({"type": "content_block_delta", "index": index, "delta": delta})
+            for delta in deltas
+        ),
+        sse({"type": "content_block_stop", "index": index}),
+    ]
+
+
+def anthropic_text(index: int, *parts: str | Barrier) -> list[str | Barrier]:
+    return anthropic_block(
+        index,
+        {"type": "text", "text": ""},
+        *(
+            part if isinstance(part, Barrier) else {"type": "text_delta", "text": part}
+            for part in parts
+        ),
+    )
+
+
+def anthropic_stop(reason: str = "end_turn", **delta: Any) -> list[str]:
+    return [
+        sse(
+            {
+                "type": "message_delta",
+                "delta": {"stop_reason": reason, "stop_sequence": None, **delta},
+                "usage": {"output_tokens": 15},
+            }
+        ),
+        sse({"type": "message_stop"}),
+    ]
+
+
+def anthropic_reply(
+    *parts: str | Barrier, stop_reason: str = "end_turn"
+) -> list[str | Barrier]:
+    """A complete Anthropic answer that streams each string as one text delta."""
+    return [
+        MESSAGE_START,
+        *anthropic_text(0, *parts),
+        *anthropic_stop(stop_reason),
+    ]

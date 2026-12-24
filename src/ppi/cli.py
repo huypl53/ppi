@@ -1,13 +1,66 @@
 import argparse
+import asyncio
+import os
+import sys
 from importlib.metadata import version
 
+from ppi import AgentEvent, PpiError, create_agent_session
 
-def main() -> None:
+
+def main() -> int:
     parser = argparse.ArgumentParser(
         description="A small coding agent for the terminal."
     )
     parser.add_argument(
         "--version", action="version", version=f"%(prog)s {version('ppi-agent')}"
     )
-    parser.parse_args()
-    parser.print_help()
+    parser.add_argument(
+        "-p", "--print", action="store_true", help="answer the prompt and exit"
+    )
+    parser.add_argument("prompt", nargs="?")
+    args = parser.parse_args()
+    if not args.print and args.prompt is None:
+        parser.print_help()
+        return 0
+    if not (args.print and args.prompt):
+        parser.error("-p and a prompt must be given together")
+    try:
+        return asyncio.run(_print_answer(args.prompt))
+    except PpiError as error:
+        print(error, file=sys.stderr)
+    except BrokenPipeError:
+        # The reader has gone. Python would fail again when it flushes stdout at exit.
+        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+    return 1
+
+
+async def _print_answer(prompt: str) -> int:
+    async with await create_agent_session() as session:
+        session.subscribe(_print_event)
+        await session.prompt(prompt)
+        answer = session.messages[-1]
+    if answer["role"] == "assistant":
+        if answer["stopReason"] == "error":
+            print(answer.get("errorMessage"), file=sys.stderr)
+            return 1
+        if answer["stopReason"] == "length":
+            print(
+                "The answer was truncated: the model reached its output "
+                "limit. Ask for a shorter one.",
+                file=sys.stderr,
+            )
+            return 1
+    return 0
+
+
+def _print_event(event: AgentEvent) -> None:
+    if event["type"] == "message_update":
+        update = event["assistantMessageEvent"]
+        if update["type"] == "text_delta":
+            print(update["delta"], end="", flush=True)
+    elif event["type"] == "message_end":
+        message = event["message"]
+        if message["role"] == "assistant" and any(
+            block["type"] == "text" for block in message["content"]
+        ):
+            print(flush=True)
