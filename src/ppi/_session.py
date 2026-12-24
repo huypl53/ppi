@@ -33,6 +33,7 @@ from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
 from ppi._models import (
     Model,
     Models,
+    check_level,
     is_known,
     total_usage,
     usable_level,
@@ -139,11 +140,7 @@ async def create_agent_session(
 
     `on_event` subscribes before the extensions start. See `AgentSession.subscribe`.
     """
-    if thinking_level not in (None, *get_args(ThinkingLevel)):
-        raise ValueError(
-            f"thinking_level must be one of {', '.join(get_args(ThinkingLevel))}, not "
-            f"{thinking_level!r}"
-        )
+    check_level(thinking_level)
     if isinstance(tools, str):
         raise TypeError("tools must be a list of names, not one string")
     options = _Options(tools, thinking_level, append_system_prompt, on_event)

@@ -7,7 +7,7 @@ import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict
+from typing import TYPE_CHECKING, NotRequired, TypedDict, get_args
 from uuid import uuid4
 
 from ppi._http import check_address
@@ -61,9 +61,9 @@ class Model:
     api: str = "openai-completions"
     """Or "openai-responses" or "anthropic-messages", or what the extension calls it that
     streams the replies."""
-    stream_simple: "StreamFunction | None" = field(default=None, repr=False)
+    _stream_simple: "StreamFunction | None" = field(default=None, repr=False)
     """Of the extension that does so."""
-    has_registered_address: bool = field(default=False, repr=False)
+    _has_registered_address: bool = field(default=False, repr=False)
     """Whether the address comes from an extension."""
 
     @property
@@ -74,7 +74,7 @@ class Model:
     @property
     def address_setting(self) -> str:
         """What to check if the address does not work."""
-        if self.has_registered_address:
+        if self._has_registered_address:
             return f"{self.provider}'s baseUrl"
         built_in = _PROVIDERS.get(self.provider)
         if built_in and built_in.base_url == self.base_url:
@@ -219,8 +219,8 @@ class Models:
                     base_url=provider.base_url,
                     key_variable=provider.key_variable,
                     api=provider.api,
-                    stream_simple=stream_simple,
-                    has_registered_address=provider.has_registered_address,
+                    _stream_simple=stream_simple,
+                    _has_registered_address=provider._has_registered_address,
                 )
                 for key, model in known.items()
                 if model.provider == name
@@ -303,7 +303,8 @@ class Models:
         raise ModelNotFoundError(
             f"Model {name!r} is not known. Write it as provider/model, where the "
             f"provider is one of: {', '.join(self._providers)}. Other providers can "
-            "be added in the settings."
+            "be added in the settings, or by an extension: load it with -e, or with "
+            "extensions= in the SDK."
         )
 
 
@@ -358,8 +359,8 @@ def _provider(
         provider,
         base_url=base_url.rstrip("/"),
         api=api,
-        stream_simple=stream_simple,
-        has_registered_address=by_extension and ("baseUrl" in settings or not base_url),
+        _stream_simple=stream_simple,
+        _has_registered_address=by_extension and "baseUrl" in settings,
     )
     if "apiKey" in settings:
         key = settings["apiKey"]
@@ -454,6 +455,14 @@ def cost(
     }
 
 
+def check_level(level: object) -> None:
+    levels = get_args(ThinkingLevel)
+    if level not in (None, *levels):
+        raise ValueError(
+            f"thinking_level must be one of {', '.join(levels)}, not {level!r}"
+        )
+
+
 def is_known(name: str) -> bool:
     provider, _, id_ = name.partition("/")
     return id_ in _TABLE.get(provider, {})
@@ -543,7 +552,7 @@ def _sent_id(id_: str, api: str, model: Model, is_foreign: bool) -> str:
     own = _own_id(id_, api)
     if is_foreign:
         return _call_id(own, model)
-    if model.api == "openai-completions" or model.stream_simple:
+    if model.api == "openai-completions" or model._stream_simple:
         # Only OpenAI has a rule. The other servers accept what they gave.
         return id_
     return _call_id(own, model) + id_.removeprefix(own)

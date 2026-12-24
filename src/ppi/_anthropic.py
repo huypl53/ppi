@@ -214,7 +214,7 @@ def address(model: Model) -> tuple[str, str]:
     """The base URL, and what to call it in an error."""
     # As with the official clients, an address in the code comes first. The variable is
     # not meant for the keys of other providers.
-    is_theirs = model.provider != "anthropic" or model.has_registered_address
+    is_theirs = model.provider != "anthropic" or model._has_registered_address
     if not is_theirs and (url := os.environ.get("ANTHROPIC_BASE_URL")):
         check_address(url, "ANTHROPIC_BASE_URL")
         return url, "ANTHROPIC_BASE_URL"

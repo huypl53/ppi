@@ -5,6 +5,7 @@ import json
 import signal
 import time
 from collections.abc import AsyncGenerator, Callable
+from dataclasses import replace
 from pathlib import Path
 from typing import Any, cast
 
@@ -35,11 +36,14 @@ from ppi import (
     ExtensionContext,
     ExtensionError,
     ModelNotFoundError,
+    SessionClosedError,
     SettingsError,
     StreamEvent,
     StreamRequest,
     ToolContext,
+    ToolResultMessage,
     Usage,
+    UserMessage,
     create_agent_session,
 )
 
@@ -149,11 +153,17 @@ async def test_replacing_a_built_in_provider(
     answer, _, _ = await ask(redirect, model=None)
     assert answer["usage"]["cost"]["total"] > 0
     assert server.requests[0].headers["x-api-key"] == "dummy-key"
-    async with talk(redirect, replace) as it:
+    contexts: list[ExtensionContext] = []
+
+    def look(pi: ExtensionAPI) -> None:
+        pi.on("session_start")(lambda event, ctx: contexts.append(ctx))
+
+    async with talk(redirect, replace, look):
         # The last registration counts, and nothing of the one before.
-        assert not it.session.model.has_registered_address
-        known = [m for m in it.session._models.known() if m.provider == "anthropic"]
-        assert [m.id for m in known] == ["own"]
+        known = [m for m in contexts[0].models.get_all() if m.provider == "anthropic"]
+        assert [(m.id, m.base_url) for m in known] == [
+            ("own", "https://api.anthropic.com")
+        ]
 
 
 async def test_the_last_registration_of_a_name_keeps_no_key_of_another(
@@ -269,6 +279,208 @@ async def test_a_protocol_of_its_own(server: FakeServer) -> None:
     assert [e["assistantMessageEvent"]["contentIndex"] for e in updates] == [0, 0, 1]
     assert outline(found)[-4:] == ["user", "toolUse", "toolResult", "stop"]
     assert not server.requests
+
+
+async def test_an_event_can_be_used_again() -> None:
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        if len(request.messages) > 1:
+            yield {"type": "done", "reason": "stop"}
+            return
+        delta: Any = {"type": "text_delta", "delta": ""}
+        for letter in "abcdef":
+            delta["delta"] = letter
+            yield delta
+        call: Any = {"type": "toolCall", "id": "1", "name": "none", "arguments": {}}
+        call["arguments"]["list"] = [1]
+        yield {"type": "toolcall_end", "toolCall": call}
+        call["arguments"]["list"].append(2)
+        yield {"type": "done", "reason": "stop"}
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("message_update")
+        async def slow(event: Any, ctx: ExtensionContext) -> None:
+            for _ in range(20):
+                await asyncio.sleep(0)
+
+    _, _, found = await ask(acme(stream), extension)
+    answers = [e["message"] for e in found if e["type"] == "message"]
+    text, call = next(m["content"] for m in answers if m["role"] == "assistant")
+    assert text["type"] == "text"
+    assert text["text"] == "abcdef"
+    assert call["type"] == "toolCall"
+    assert call["arguments"] == {"list": [1]}
+
+
+async def test_the_stream_function_gets_copies(server: FakeServer) -> None:
+    def adapted(message: UserMessage | AssistantMessage | ToolResultMessage) -> str:
+        for block in message["content"]:
+            if block["type"] == "text":
+                block["text"] = f"<{block['text']}>"
+        return "".join(b["text"] for b in message["content"] if b["type"] == "text")
+
+    sent: list[list[str]] = []
+
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        sent.append([adapted(message) for message in request.messages])
+        for tool in request.tools:
+            tool["parameters"].pop("properties")
+        yield {"type": "done", "reason": "stop"}
+
+    async with await create_agent_session(
+        model="acme/one", extensions=[acme(stream)]
+    ) as session:
+        await session.prompt("Hi")
+        await session.prompt("More")
+        first = session.messages[1]
+        assert first["role"] == "user"
+        assert first["content"][0]["text"] == "Hi"
+    assert sent[-1] == ["<Hi>", "", "<More>"]
+    server.reply(*anthropic_reply("Hello"))
+    async with talk() as it:
+        await it.session.prompt("Hi")
+    for tool in server.requests[0].body["tools"]:
+        assert tool["input_schema"]["properties"]
+
+
+@pytest.mark.parametrize("model", ["anthropic/claude-opus-5-6", "acme/one"])
+async def test_request_handlers_get_two_seconds_after_an_interrupt(model: str) -> None:
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        await request.on_payload({})
+        yield {"type": "text_delta", "delta": "never"}
+
+    waiting = asyncio.Event()
+    order: list[str] = []
+
+    def watch(pi: ExtensionAPI) -> None:
+        @pi.on("before_provider_request")
+        async def slow(event: Any, ctx: ExtensionContext) -> None:
+            waiting.set()
+            await ctx.signal.wait()
+            await asyncio.sleep(0.3)
+            order.append("handler")
+
+    async with await create_agent_session(
+        model=model, extensions=[acme(stream), watch]
+    ) as session:
+        run = asyncio.create_task(session.prompt("Hi"))
+        await waiting.wait()
+        await session.abort()
+        order.append("settled")
+        await run
+        answer = session.messages[-1]
+        assert answer["role"] == "assistant"
+        assert (answer["stopReason"], answer["content"]) == ("aborted", [])
+    assert order == ["handler", "settled"]
+
+
+@pytest.mark.parametrize("last", [{"type": "nonsense"}, {"type": "done"}])
+async def test_a_function_that_goes_on_is_ended(last: Any) -> None:
+    ended = asyncio.Event()
+
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        try:
+            yield event({**last, **({"reason": "stop"} if len(last) == 1 else {})})
+            await asyncio.Event().wait()
+        finally:
+            ended.set()
+
+    seen: list[bool] = []
+    async with await create_agent_session(
+        model="acme/one", extensions=[acme(stream)]
+    ) as session:
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "message_end":
+                seen.append(ended.is_set())
+
+        session.subscribe(listener)
+        await session.prompt("Hi")
+        # A finished one has a moment to end by itself, and is cancelled after that.
+        assert seen[-1] == (last["type"] == "nonsense")
+        await asyncio.wait_for(ended.wait(), 1)
+
+
+async def test_a_wrong_model_ends_what_extensions_have_begun() -> None:
+    ended: list[bool] = []
+    apis: list[ExtensionAPI] = []
+
+    async def extension(pi: ExtensionAPI) -> None:
+        async def work(data: Any) -> None:
+            try:
+                await asyncio.Event().wait()
+            finally:
+                ended.append(True)
+
+        apis.append(pi)
+        pi.events.on("go", work)
+        pi.events.emit("go")
+        await asyncio.sleep(0.01)
+
+    with pytest.raises(ModelNotFoundError):
+        await create_agent_session(model="nobody/1", extensions=[extension])
+    assert ended == [True]
+    with pytest.raises(SessionClosedError):
+        apis[0].events.emit("go")
+
+
+async def test_a_completion_asks_the_provider_and_not_the_address_of_the_model(
+    server: FakeServer,
+) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    answers: list[AssistantMessage] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        async def ask(event: Any, ctx: ExtensionContext) -> None:
+            model = ctx.models.find("anthropic/claude-opus-5-6")
+            other = replace(
+                model, api="openai-completions", base_url=f"{server.url}/elsewhere"
+            )
+            answers.append(await ctx.models.complete(other, "Hi"))
+
+    async with talk(extension) as it:
+        assert not it.errors
+    assert [request.path for request in server.requests] == ["/v1/messages"]
+    assert answers[0]["provider"] == "anthropic"
+
+
+async def test_tool_calls_of_a_completion_have_ids_of_their_own() -> None:
+    call: Any = {"type": "toolCall", "id": "same", "name": "a", "arguments": {}}
+
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        yield {"type": "toolcall_end", "toolCall": call}
+        yield {"type": "toolcall_end", "toolCall": call}
+        yield {"type": "done", "reason": "toolUse"}
+
+    answers: list[AssistantMessage] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        async def ask(event: Any, ctx: ExtensionContext) -> None:
+            answers.append(await ctx.models.complete("acme/one", "Hi"))
+
+    async with talk(acme(stream), extension) as it:
+        assert not it.errors
+    ids = [b["id"] for b in answers[0]["content"] if b["type"] == "toolCall"]
+    assert len(set(ids)) == 2
+
+
+async def test_a_refusal_shows_what_the_server_said() -> None:
+    async def stream(request: StreamRequest) -> AsyncGenerator[StreamEvent]:
+        response = httpx.Response(400, request=httpx.Request("GET", "http://a"))
+        raise httpx.HTTPStatusError(
+            "400: at most 500 tokens", request=response.request, response=response
+        )
+        yield {"type": "done", "reason": "stop"}
+
+    answer, _, found = await ask(acme(stream))
+    # There is no baseUrl to check, and a 500 in the text is no failure of the server.
+    assert answer.get("errorMessage") == (
+        "The request to acme failed: HTTPStatusError: 400: at most 500 tokens. Check "
+        "the model."
+    )
+    assert outline(found)[-1:] == ["error"]
+    assert "context_edit" not in outline(found)
 
 
 def event(value: Any) -> StreamEvent:
@@ -406,6 +618,15 @@ async def test_a_session_goes_on_with_a_registered_model(server: FakeServer) -> 
         assert session.last_assistant_text == "Two"
     with pytest.raises(ModelNotFoundError, match="cannot go on with its own model"):
         await create_agent_session(session_file=path)
+    result = run("-c", "-p", "More")
+    assert result.returncode == 1
+    assert "or by an extension: load it with -e" in result.stderr
+
+
+async def test_the_default_model_can_need_an_extension() -> None:
+    settings = {"defaultProvider": "acme", "defaultModel": "one"}
+    with pytest.raises(SettingsError, match="or by an extension: load it with -e"):
+        await create_agent_session(settings=settings)
 
 
 async def test_the_model_can_be_set_during_a_run(server: FakeServer) -> None:
@@ -627,6 +848,11 @@ async def test_wrong_arguments_of_model_calls(server: FakeServer) -> None:
             await ctx.models.complete(ctx.model, "Hi", tools=cast(Any, [{"name": 5}]))
         with pytest.raises(APIKeyError):
             await ctx.models.complete("openai/gpt-6-luna", "Hi")
+        with pytest.raises(ValueError, match="thinking_level must be one of"):
+            level = cast(Any, "silly")
+            await ctx.models.complete(ctx.model, "Hi", thinking_level=level)
+        with pytest.raises(TypeError, match="system_prompt must be text"):
+            await ctx.models.complete(ctx.model, "Hi", system_prompt=cast(Any, 5))
         spent = it.session.usage
         good = {"kind": "x", "provider": "a", "model": "b", "usage": spent}
         for change in ({"usage": {}}, {"kind": 5}, {"usage": {**spent, "input": -1}}):
@@ -666,6 +892,15 @@ def test_the_command_uses_a_registered_provider() -> None:
     assert (result.returncode, result.stdout) == (0, "Hello\n")
     assert "1,000" in result.stderr
     assert "Warning" not in result.stderr
+    switch = """
+    @pi.on("agent_start")
+    def switch(event, ctx) -> None:
+        pi.set_model("acme/other")
+"""
+    write("switch.py", EXTENSION + switch)
+    result = run("-e", "switch.py", "--model", "acme/one", "-p", "Hi")
+    assert result.returncode == 0
+    assert result.stderr.count("the prices of acme/other are not known") == 1
     result = run("-e", "acme.py", "--model", "acmee/one", "-p", "Hi")
     assert result.returncode == 1
     assert "Model 'acmee/one' is not known" in result.stderr

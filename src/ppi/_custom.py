@@ -6,7 +6,7 @@ import time
 from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import aclosing
 from dataclasses import dataclass, field
-from typing import Annotated, Any
+from typing import Annotated, Any, cast
 
 import httpx
 from pydantic import Field, TypeAdapter, ValidationError
@@ -35,7 +35,9 @@ from ppi._types import (
     ThinkingLevel,
     TokenCounts,
     Tool,
+    ToolResultMessage,
     Usage,
+    UserMessage,
     describe,
 )
 
@@ -57,8 +59,8 @@ class StreamRequest:
     api_key: str = field(repr=False)
     """Empty if the provider was registered without an `apiKey`."""
     system_prompt: str
-    messages: list[Message]
-    """The conversation, without system messages."""
+    messages: list[UserMessage | AssistantMessage | ToolResultMessage]
+    """A copy of the conversation, without system messages."""
     tools: list[Tool]
     thinking_level: ThinkingLevel
     """"off" can also mean that nobody chose one."""
@@ -70,6 +72,14 @@ class StreamRequest:
     )
     """Await this with the body of the request, and send what it returns: so
     `before_provider_request` handlers see and change it."""
+
+
+@dataclass
+class _Payload:
+    """What `on_payload` was called with."""
+
+    payload: dict[str, Any]
+    prepared: asyncio.Future[dict[str, Any]]
 
 
 type StreamFunction = Callable[[StreamRequest], AsyncGenerator[StreamEvent]]
@@ -88,7 +98,7 @@ async def stream(
     prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply, and end it like the built-in providers whatever goes wrong."""
-    function = model.stream_simple
+    function = model._stream_simple
     assert function
     message: AssistantMessage = {
         "role": "assistant",
@@ -101,6 +111,19 @@ async def stream(
         "timestamp": time.time_ns() // 1_000_000,
     }
     system = [message for message in messages if message["role"] == "system"]
+    # None comes after the last event.
+    events: asyncio.Queue[object] = asyncio.Queue()
+    signal = CancelSignal()
+
+    async def on_payload(payload: dict[str, Any]) -> dict[str, Any]:
+        # For the reader to do: this task is given up long before the handlers are.
+        prepared: asyncio.Future[dict[str, Any]] = (
+            asyncio.get_running_loop().create_future()
+        )
+        events.put_nowait(_Payload(payload, prepared))
+        return await prepared
+
+    # Copies, because the function may adapt them in place.
     request = StreamRequest(
         model=model,
         api_key=key,
@@ -110,14 +133,18 @@ async def stream(
             for section in message["sections"].values()
             if section
         ),
-        messages=[message for message in messages if message["role"] != "system"],
-        tools=[tool for message in system for tool in message.get("toolsAdded", [])],
+        messages=[
+            json_copy(message) for message in messages if message["role"] != "system"
+        ],
+        tools=[
+            json_copy(tool)
+            for message in system
+            for tool in message.get("toolsAdded", [])
+        ],
         thinking_level=level,
-        signal=CancelSignal(),
-        on_payload=prepare,
+        signal=signal,
+        on_payload=on_payload,
     )
-    # None comes after the last event.
-    events: asyncio.Queue[object] = asyncio.Queue()
     producer: asyncio.Task[None] | None = None
     started = transient = is_cancelled = False
     try:
@@ -126,7 +153,7 @@ async def stream(
         producer = asyncio.create_task(_produce(function, request, events))
         producer.add_done_callback(lambda _: events.put_nowait(None))
         while message["stopReason"] == "pending":
-            event = await _next(events, producer, model)
+            event = await _next(events, producer, model, prepare)
             if not started:
                 started = True
                 yield {"type": "message_start", "message": message}
@@ -147,12 +174,13 @@ async def stream(
         failure = _failure(error, model)
         transient = is_transient(failure)
         text = explain(
-            *(failure, model.provider, model.api, model.address_setting, key),
+            *(failure, model.provider, model.api),
+            *(model.address_setting if model.base_url else "", key),
             model.key_variable,
         )
         message = {**message, "stopReason": "error", "errorMessage": text}
     finally:
-        request.signal._set()
+        signal._set()
         if producer:
             if message["stopReason"] in ("pending", "error"):
                 producer.cancel()
@@ -187,17 +215,26 @@ async def _produce(
                     raise TypeError("stream_simple yielded None")
                 if request.signal.cancelled:
                     return
-                events.put_nowait(event)
+                events.put_nowait(_checked(event, request.model))
                 # One that never waits must not keep the reader from its turn.
                 await asyncio.sleep(0)
 
 
 async def _next(
-    events: asyncio.Queue[object], producer: asyncio.Task[None], model: Model
+    events: asyncio.Queue[object],
+    producer: asyncio.Task[None],
+    model: Model,
+    prepare: Prepare,
 ) -> StreamEvent:
     try:
-        async with asyncio.timeout(SILENCE_SECONDS):
-            event = await events.get()
+        while True:
+            async with asyncio.timeout(SILENCE_SECONDS):
+                event = await events.get()
+            if not isinstance(event, _Payload):
+                break
+            prepared = await prepare(event.payload)
+            if not event.prepared.done():
+                event.prepared.set_result(prepared)
     except TimeoutError:
         raise ProviderError(
             f"{model.provider} sent nothing for {SILENCE_SECONDS:g} seconds.",
@@ -209,14 +246,20 @@ async def _next(
         raise ProviderError(
             f"The {model.provider} stream ended before the reply did.", kind="transient"
         )
+    if isinstance(event, ProviderError):
+        raise event
+    return cast(StreamEvent, event)
+
+
+def _checked(event: object, model: Model) -> StreamEvent | ProviderError:
     try:
-        # A copy, because the function may go on to change what it has yielded.
+        # A copy, because the function may change it before the reader gets to it.
         return json_copy(_EVENT.validate_python(event, strict=True))
     except ValidationError as error:
         reason = "; ".join(problems(error)[:3])
     except (TypeError, ValueError, RecursionError) as error:
         reason = f"it does not fit in JSON: {error}"
-    raise ProviderError(
+    return ProviderError(
         f"The extension of {model.provider} yielded something that is no event of a "
         "stream: ",
         reason,

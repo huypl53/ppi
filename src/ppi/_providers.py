@@ -13,7 +13,14 @@ from ppi._context import for_provider, with_user_first
 from ppi._contract import problems
 from ppi._extensions import ExtensionHost, conversation
 from ppi._http import Prepare, ReplyEnd, api_key
-from ppi._models import Model, Models, for_model, usable_level, with_unique_ids
+from ppi._models import (
+    Model,
+    Models,
+    check_level,
+    for_model,
+    usable_level,
+    with_unique_ids,
+)
 from ppi._signal import CancelSignal
 from ppi._tools import with_missing_results
 from ppi._types import (
@@ -37,7 +44,7 @@ _TOOLS = TypeAdapter(list[Tool])
 
 def request_key(model: Model) -> str:
     """Get the API key, after checking all else that a request needs."""
-    if model.api == "anthropic-messages" and not model.stream_simple:
+    if model.api == "anthropic-messages" and not model._stream_simple:
         _anthropic.address(model)
     return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
@@ -55,7 +62,7 @@ def stream(
     context = [system, *map(for_provider, messages)]
     context = with_user_first(with_missing_results(context))
     context = for_model(context, model)
-    provider = _custom if model.stream_simple else PROVIDERS[model.api]
+    provider = _custom if model._stream_simple else PROVIDERS[model.api]
     return provider.stream(client, key, model, level, context, prepare)
 
 
@@ -93,6 +100,8 @@ class ModelRegistry:
     ) -> AssistantMessage:
         """Ask a model something that does not become part of the conversation.
 
+        A `Model` only names one: a copy of it with other fields changes nothing.
+
         `messages` is the text of the user, or a conversation without system messages.
         The model only names the tools it wants to call. Nothing runs them.
 
@@ -108,6 +117,9 @@ class ModelRegistry:
         name = model if isinstance(model, str) else f"{model.provider}/{model.id}"
         # Looked up again, so that a key only goes where its provider is.
         model = self.find(name)
+        check_level(thinking_level)
+        if not isinstance(system_prompt, str):
+            raise TypeError(f"system_prompt must be text, not {system_prompt!r}")
         given = conversation(messages)
         try:
             declared = _TOOLS.validate_python(list(tools), strict=True)

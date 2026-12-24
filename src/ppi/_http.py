@@ -299,6 +299,7 @@ def explain(
     key: str,
     key_variable: str | None,
 ) -> str:
+    """`address` is what to check, or empty if ppi does not know the address."""
     if isinstance(error, ProviderError):
         text = error.words + quote(error.quoted, key)
         match error.kind:
@@ -324,7 +325,7 @@ def explain(
             case "proxy":
                 advice = PROXY_ADVICE
             case "refused":
-                advice = f"Check the model and {address}."
+                advice = f"Check the model{address and f' and {address}'}."
             case _:
                 return text
         return f"{text.rstrip().removesuffix('.')}. {advice}"
