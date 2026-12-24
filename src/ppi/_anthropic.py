@@ -94,7 +94,7 @@ async def stream(
                     *done, block = message["content"]
                     delta = event["delta"]
                     if delta["type"] == "input_json_delta":
-                        tool_input.append(delta["partial_json"])
+                        tool_input.append(str(delta["partial_json"]))
                         continue
                     message = {**message, "content": [*done, _extend(block, delta)]}
                     if delta["type"] == "text_delta":
