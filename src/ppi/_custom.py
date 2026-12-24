@@ -176,7 +176,7 @@ async def stream(
         transient, overflow = is_transient(failure), is_overflow(failure)
         text = explain(
             *(failure, model.provider, model.api),
-            *(model.address_setting if model.base_url else "", key),
+            *(model._address_setting if model.base_url else "", key),
             model.key_variable,
         )
         message = {**message, "stopReason": "error", "errorMessage": text}

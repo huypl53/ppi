@@ -1,20 +1,37 @@
 """A small terminal coding agent, extended through Python extensions and packages."""
 
-from ppi._contract import CommandContext, ExtensionContext, ToolContext
-from ppi._custom import StreamRequest
+from ppi._context import HistoryItem
+from ppi._contract import (
+    CommandContext,
+    Compact,
+    ExtensionContext,
+    ToolContext,
+    ToolFunction,
+    ToolOutput,
+)
+from ppi._custom import StreamFunction, StreamRequest
 from ppi._extensions import (
+    CommandHandler,
     CommandInfo,
     EventBus,
     Extension,
     ExtensionAPI,
+    FlagChooser,
     FlagInfo,
+    Flags,
+    Handler,
     ToolInfo,
 )
 from ppi._guidance import Resource, ResourceKind, read_front_matter
-from ppi._models import Model, ModelCost, load_settings
-from ppi._project import ProjectInfo, load_project_trust, save_project_trust
+from ppi._models import Model, ModelCost, PriceTier, Rates, load_settings
+from ppi._project import (
+    ProjectInfo,
+    TrustChooser,
+    load_project_trust,
+    save_project_trust,
+)
 from ppi._providers import ModelRegistry
-from ppi._session import AgentSession, create_agent_session
+from ppi._session import AgentSession, Listener, create_agent_session
 from ppi._session_file import (
     ReadonlySession,
     SessionInfo,
@@ -34,16 +51,21 @@ from ppi._types import (
     AgentStart,
     APIKeyError,
     AssistantMessage,
+    AutoRetryEnd,
+    AutoRetryStart,
     BeforeAgentStartEvent,
     BeforeAgentStartResult,
     BeforeProviderRequestEvent,
+    CompactionEnd,
     CompactionError,
     CompactionPreparation,
     CompactionReason,
     CompactionResult,
     CompactionSettings,
+    CompactionStart,
     ContextEvent,
     ContextReplacement,
+    Cost,
     CustomMessage,
     ExtensionError,
     FileOperations,
@@ -58,6 +80,7 @@ from ppi._types import (
     NewCustomMessage,
     PpiError,
     QueuedMessages,
+    QueueUpdate,
     SessionBeforeCompactEvent,
     SessionBeforeCompactResult,
     SessionBusyError,
@@ -67,11 +90,21 @@ from ppi._types import (
     SessionShutdownEvent,
     SessionStartEvent,
     SettingsError,
+    StreamDone,
     StreamEvent,
+    StreamTextDelta,
+    StreamThinkingDelta,
+    StreamToolCall,
+    StreamUsage,
+    SubscriberAgentEnd,
+    SubscriberTurnEnd,
+    SubscriberTurnStart,
     SystemMessage,
     TextContent,
+    TextDelta,
     ThinkingContent,
     ThinkingLevel,
+    TokenCounts,
     Tool,
     ToolCall,
     ToolCallDecision,
@@ -79,6 +112,7 @@ from ppi._types import (
     ToolExecutionEnd,
     ToolExecutionStart,
     ToolExecutionUpdate,
+    ToolReference,
     ToolResult,
     ToolResultEvent,
     ToolResultMessage,
@@ -89,10 +123,41 @@ from ppi._types import (
     UsageRecord,
     UserMessage,
 )
-from ppi._ui import UserInterface
+from ppi._ui import NoticeType, UserInterface
 from ppi_launcher._contents import find_packages
 
 __all__ = [
+    "AutoRetryEnd",
+    "AutoRetryStart",
+    "CompactionEnd",
+    "CompactionStart",
+    "Cost",
+    "QueueUpdate",
+    "StreamDone",
+    "StreamTextDelta",
+    "StreamThinkingDelta",
+    "StreamToolCall",
+    "StreamUsage",
+    "SubscriberAgentEnd",
+    "SubscriberTurnEnd",
+    "SubscriberTurnStart",
+    "TextDelta",
+    "TokenCounts",
+    "ToolReference",
+    "NoticeType",
+    "Listener",
+    "TrustChooser",
+    "PriceTier",
+    "Rates",
+    "CommandHandler",
+    "FlagChooser",
+    "Flags",
+    "Handler",
+    "StreamFunction",
+    "HistoryItem",
+    "Compact",
+    "ToolFunction",
+    "ToolOutput",
     "APIKeyError",
     "AgentEvent",
     "MessageEnd",

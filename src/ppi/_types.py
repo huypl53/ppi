@@ -239,7 +239,7 @@ class AgentStart(TypedDict):
     type: Literal["agent_start"]
 
 
-class TurnStart(TypedDict):
+class SubscriberTurnStart(TypedDict):
     type: Literal["turn_start"]
 
 
@@ -281,6 +281,12 @@ class ToolResult(TypedDict):
 
 
 class ToolExecutionUpdate(TypedDict):
+    """What a tool tells while it runs.
+
+    The first one, without any text, comes before the tool starts if an extension has
+    changed the input. The `args` are then those that really run.
+    """
+
     type: Literal["tool_execution_update"]
     toolCallId: str
     toolName: str
@@ -297,7 +303,7 @@ class ToolExecutionEnd(TypedDict):
     durationMs: NotRequired[int]
 
 
-class TurnEnd(TypedDict):
+class SubscriberTurnEnd(TypedDict):
     type: Literal["turn_end"]
     message: Message
     toolResults: list[ToolResultMessage]
@@ -310,7 +316,7 @@ class AgentEndEvent(TypedDict):
     messages: list[AgentMessage]
 
 
-class AgentEnd(AgentEndEvent):
+class SubscriberAgentEnd(AgentEndEvent):
     """`agent_end` as subscribers get it."""
 
     willRetry: bool
@@ -375,7 +381,7 @@ class AgentSettled(TypedDict):
 
 
 class QueuedMessages(TypedDict):
-    """The texts of the user that wait to be sent, in order."""
+    """The texts that wait to be sent as messages of the user, in order."""
 
     steering: list[str]
     followUp: list[str]
@@ -389,15 +395,15 @@ class QueueUpdate(QueuedMessages):
 
 type AgentEvent = (
     AgentStart
-    | TurnStart
+    | SubscriberTurnStart
     | MessageStart
     | MessageUpdate
     | MessageEnd
     | ToolExecutionStart
     | ToolExecutionUpdate
     | ToolExecutionEnd
-    | TurnEnd
-    | AgentEnd
+    | SubscriberTurnEnd
+    | SubscriberAgentEnd
     | AutoRetryStart
     | AutoRetryEnd
     | CompactionStart
@@ -532,7 +538,7 @@ class TurnStartEvent(TypedDict):
     timestamp: int
 
 
-class TurnEndEvent(TurnEnd):
+class TurnEndEvent(SubscriberTurnEnd):
     """`turn_end` as extensions get it."""
 
     turnIndex: int

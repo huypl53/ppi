@@ -1293,11 +1293,13 @@ def test_interrupt_before_the_prompt_leaves_no_copy(
     )
     source = write(tmp_path / "pi.jsonl", user("Hi"), answer(text("Hello")))
     args = [option, source, "-e", "slow.py", "-p", "b"]
-    with started(PPI, *args, stdin=subprocess.PIPE) as process:
-        assert process.stdin
+    # Only `--fork` asks something. With the other one, a pipe would be for the prompt.
+    stdin = subprocess.PIPE if option == "--fork" else subprocess.DEVNULL
+    with started(PPI, *args, stdin=stdin) as process:
         assert process.stderr
-        process.stdin.write(b"2\n")
-        process.stdin.flush()
+        if process.stdin:
+            process.stdin.write(b"2\n")
+            process.stdin.flush()
         while b"loading" not in (shown := process.stderr.readline()):
             assert shown
         # It is there while the extension loads.

@@ -570,12 +570,15 @@ class ExtensionAPI:
           interrupted, the message is saved as it was. If you change a system message,
           ppi, like pi, adds one with its own text again before the next turn.
         - `context`: before each request. Change `event["messages"]`, or return
-          `{"messages": [...]}`, to send something else. The session stays as it is.
+          `{"messages": [...]}`, to send something else. The session stays as it is, and
+          as in pi, the request for the summary of a compaction has all of it.
           System messages are not included.
         - `before_provider_request`: the body of the request, in the format of the API.
           Change `event["payload"]` or return another one.
         - `tool_call`: before a tool runs. Change `event["input"]`, or block the call by
           returning `{"block": True, "reason": "..."}`. An error in the handler blocks it.
+          The input has the changes of the extensions that were loaded before this one.
+          Those after it can still change it, so load a permission gate last.
           The input includes the defaults of the function's own arguments, if JSON can
           hold them. It lacks a `default_factory`, the defaults inside of a nested model,
           and what a tool with `parameters` does about arguments that are left out.
@@ -773,7 +776,7 @@ class ExtensionAPI:
         the new one. Raises an APIKeyError if its key is missing, and changes nothing.
         """
         name = model if isinstance(model, str) else f"{model.provider}/{model.id}"
-        self._session.set_model(name)
+        self._session._set_model(name, _audit.acting_for(self._name))
 
     def get_active_tools(self) -> list[str]:
         """The names of the tools that the model may call."""
@@ -798,7 +801,7 @@ class ExtensionAPI:
         """
         if isinstance(names, str):
             raise TypeError("set_active_tools needs a list of names, not one string")
-        self._session._set_active_tools(names)
+        self._session._set_active_tools(self._name, names)
 
     async def create_child_session(
         self,
@@ -1467,7 +1470,7 @@ class ExtensionHost:
                 blocked = bool(decision and decision["block"])
                 if not blocked:
                     # Checked after each handler, so that the next one, which may be a
-                    # permission gate, sees exactly what would run.
+                    # permission gate, sees what would run without those after it.
                     wanted = tool.check(given["input"])
                     if not _audit.is_same(arguments, wanted):
                         # Without the input, because this may not be the last change.

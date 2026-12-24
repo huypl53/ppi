@@ -55,6 +55,12 @@ def actor() -> Actor:
     return _actor.get() or {}
 
 
+def acting_for(extension: str) -> Actor:
+    """What this extension is doing, as far as that is known."""
+    who = actor()
+    return who if who.get("extension") == extension else {"extension": extension}
+
+
 @contextmanager
 def acting(who: Actor) -> Generator[None]:
     token = _actor.set(who)

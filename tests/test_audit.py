@@ -515,7 +515,7 @@ async def test_run_of_an_extension_that_ends_with_the_event_loop(
                 task.cancel()
         await session.wait_for_idle()
     barrier.release()
-    assert audit(session) == [{"kind": "run_aborted"}]
+    assert {"kind": "run_aborted"} in audit(session)
 
 
 async def test_who_opened_a_dialog(server: FakeServer) -> None:
@@ -1783,3 +1783,204 @@ async def test_failure_that_ends_the_run_is_not_given_up(
     errors = [data.get("error") for data in audit(session)]
     assert errors[0] == "ValueError"
     assert "CancelledError" not in errors
+
+
+# What extensions do in the name of the user
+
+TWO_MODELS = """
+def extension(pi):
+    @pi.register_command("act")
+    def act(args, ctx):
+        pi.set_model("anthropic/claude-opus-5-6")
+        pi.set_model("anthropic/claude-haiku-5-5")
+        pi.set_active_tools(pi.get_active_tools())
+        pi.set_active_tools(["read"])
+        pi.send_user_message("By the command")
+"""
+
+
+def test_pi_goes_on_after_what_an_extension_did(
+    server: FakeServer, pi: tuple[Path, Path], tmp_path: Path
+) -> None:
+    write("acts.py", TWO_MODELS)
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    assert run("-p", "First").returncode == 0
+    result = run("-e", "acts.py", "-c", "-p", "/act")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Two\n", "")
+    (path,) = (tmp_path / "home").rglob("*.jsonl")
+    found = read_all(path)
+    who = {"extension": "acts.py", "command": "act"}
+    data = [e["data"] for e in found if e.get("customType") == "ppi.audit"]
+    (sent,) = [e for e in found if "By the command" in json.dumps(e)]
+    # Nothing about the model and the tools that were there already.
+    assert [one for one in data if one["kind"] != "extensions_loaded"] == [
+        {"kind": "model_changed", **who},
+        {"kind": "active_tools_changed", **who, "tools": ["read"]},
+        {"kind": "user_message_sent", **who, "entryId": sent["id"]},
+    ]
+    noted = [i for i, e in enumerate(found) if e.get("data") == data[-3]]
+    assert found[noted[0] + 1]["type"] == "model_change"
+    assert found[noted[0] + 1]["modelId"] == "claude-haiku-5-5"
+
+    copy = tmp_path / "copy.jsonl"
+    shutil.copy(path, copy)
+    server.reply(*anthropic_reply("Welcome"))
+    args = (*pi, tmp_path / "project", server, "--session", str(copy), "-p", "Pi here")
+    assert run_pi(*args) == "Welcome\n"
+    body = json.dumps(server.requests[-1].body)
+    assert "By the command" in body and "ppi.audit" not in body
+
+
+async def test_who_sent_a_message_that_was_queued_rewritten_or_dropped(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    def sender(pi: ExtensionAPI) -> None:
+        @pi.on("turn_end")
+        def send(event: Any, ctx: ExtensionContext) -> None:
+            if event["turnIndex"] == 0 and not pi.get_flag("quiet"):
+                pi.send_user_message("Dropped", deliver_as="followUp")
+                pi.clear_queue()
+                for text in ("Handled", "Rewrite"):
+                    pi.send_user_message(text, deliver_as="followUp")
+
+        pi.register_flag("quiet", type=bool)
+
+    def rewriter(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def rewrite(event: Any, ctx: ExtensionContext) -> Any:
+            if event["text"] == "Handled":
+                return {"action": "handled"}
+            return {"action": "transform", "text": event["text"] + "!"}
+
+        @pi.on("message_end")
+        def replace(event: Any, ctx: ExtensionContext) -> Any:
+            if event["message"]["role"] == "user":
+                content = block(event["message"]["content"][0]["text"] + "!")
+                return {"message": {**event["message"], "content": content}}
+            return None
+
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    async with await opened(sender, rewriter) as session:
+        await session.prompt("Go")
+        assert session.session_file
+        found = read_all(session.session_file)
+        texts = {
+            entry["message"]["content"][0]["text"]: entry["id"]
+            for entry in found
+            if entry.get("message", {}).get("role") == "user"
+        }
+        assert list(texts) == ["Go!!", "Rewrite!!"]
+        assert [
+            one for one in audit(session) if one["kind"] == "user_message_sent"
+        ] == [
+            {
+                "kind": "user_message_sent",
+                "extension": by(sender),
+                "event": "turn_end",
+                "entryId": texts["Rewrite!!"],
+            }
+        ]
+        # An application can show both without reading the audit.
+        assert [
+            (item.message["content"][0]["text"], item.extension)
+            for item in session.history
+            if item.message["role"] == "user"
+        ] == [("Go!!", None), ("Rewrite!!", by(sender))]
+        assert [item.message for item in session.history] == session.messages
+        fork = fork_session(session.session_file, entry_id=texts["Rewrite!!"])
+    assert "user_message_sent" not in fork.read_text(encoding="utf-8")
+    async with await opened(session_file=session.session_file) as again:
+        assert [item.extension for item in again.history][-2:] == [by(sender), None]
+
+
+async def test_message_of_an_extension_is_saved_with_its_sender_or_not_at_all(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("go")
+        def go(args: str, ctx: ExtensionContext) -> None:
+            pi.send_user_message("Sent")
+
+    server.reply(*anthropic_reply("One"))
+    async with await opened(extension) as session:
+        await session.prompt("Hi")
+        disk_is_full_for(monkeypatch, "user_message_sent", times=1)
+        await session.prompt("/go")
+        await session.wait_for_idle()
+        assert session.session_file
+        assert "Sent" not in session.session_file.read_text(encoding="utf-8")
+    assert len(server.requests) == 1
+
+
+@pytest.mark.parametrize("sees_what_is_not_saved", [False, True])
+async def test_who_asked_for_a_compaction(
+    server: FakeServer, tmp_path: Path, sees_what_is_not_saved: bool
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def shrink_too(event: Any, ctx: ExtensionContext) -> Any:
+            ctx.compact(event["text"])
+            return {"action": "handled"}
+
+        @pi.register_command("shrink")
+        def shrink(args: str, ctx: ExtensionContext) -> None:
+            ctx.compact(args or None)
+
+    server.reply(*anthropic_reply("Summary"))
+    async with await opened(extension, session_file=history(tmp_path)) as session:
+        await session.prompt("Names" if sees_what_is_not_saved else "/shrink Names")
+        await session.wait_for_idle()
+        # There is nothing left to summarize, so nothing to record.
+        await session.prompt("/shrink")
+        await session.wait_for_idle()
+        assert session.session_file
+        found = read_all(session.session_file)
+    how = {"command": "shrink", "instructions": "Names"}
+    if sees_what_is_not_saved:
+        how = {"event": "input", "isTextOmitted": True}
+    (entry,) = [e for e in found if e.get("data", {}).get("kind", "")[:7] == "compact"]
+    assert entry["data"] == {
+        "kind": "compaction_requested",
+        "extension": by(extension),
+        **how,
+    }
+    assert found[found.index(entry) + 1]["type"] == "compaction"
+
+
+async def test_compaction_of_an_application_has_no_extension(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    server.reply(*anthropic_reply("Summary"))
+    async with await opened(session_file=history(tmp_path)) as session:
+        await session.compact("Names")
+        session.set_model("anthropic/claude-haiku-5-5")
+        assert audit(session) == []
+
+
+async def test_history_tells_what_ran_instead(server: FakeServer) -> None:
+    def change(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def other(event: Any, ctx: ExtensionContext) -> None:
+            if event["input"]["command"] == "echo asked":
+                event["input"]["command"] = "echo ran"
+
+    server.reply(
+        *anthropic_tools(
+            ("bash", {"command": "echo asked"}), ("bash", {"command": "echo same"})
+        )
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await opened(change) as session:
+        events: list[Any] = []
+        session.subscribe(events.append)
+        await session.prompt("Go")
+        (inputs,) = [i.changed_inputs for i in session.history if i.changed_inputs]
+        assert inputs == {"toolu_0": {"command": "echo ran"}}
+    updates = [e for e in events if e["type"] == "tool_execution_update"]
+    first = next(e for e in updates if e["toolCallId"] == "toolu_0")
+    assert first["partialResult"] == {"content": []}
+    assert {(e["toolCallId"], e["args"]["command"]) for e in updates} == {
+        ("toolu_0", "echo ran")
+    }

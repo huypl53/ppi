@@ -28,6 +28,11 @@ class UserInterface:
     that goes on after `asyncio.CancelledError` keeps all later ones waiting.
     """
 
+    has_user: bool = True
+    """Whether somebody is there to answer. Set it to False if not: `ctx.has_ui` is then
+    false and no dialog is opened. `notify` still gets what a command reports, and the
+    warnings and errors of others. Their other messages are for somebody who watches."""
+
     def notify(self, message: str, type: NoticeType = "info") -> None:
         """Show a message. It does not wait for the user."""
 
@@ -78,7 +83,7 @@ class ExtensionUI(UserInterface):
         something out of what a tool returns.
         """
         self._user = user or UserInterface()
-        self.has_user = user is not None
+        self.has_user = user is not None and user.has_user
         self._signal = signal
         self._turn = turn
         self._statuses = statuses
@@ -94,7 +99,10 @@ class ExtensionUI(UserInterface):
             raise ValueError(
                 f'The type of a message is "info", "warning" or "error", not {type!r}'
             )
-        self._tell(self._user.notify, _text(message, "The message"), type)
+        _text(message, "The message")
+        # The user has started the command, and waits for what it says.
+        if self.has_user or type != "info" or "command" in _audit.actor():
+            self._tell(self._user.notify, message, type)
 
     def set_status(self, key: str, text: str | None) -> None:
         if text is not None:

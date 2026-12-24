@@ -516,7 +516,7 @@ def test_run_that_an_extension_starts_is_shown_and_can_be_stopped(
         assert "\n[note]\nearly\n\n>" in window.text
         Path("go").touch()
         shown = window.wait("Hel")
-        assert "\n[note]\nlate\n\n> By itself\n" in shown
+        assert "\n[note]\nlate\n\n[starts.py]\nBy itself\n" in shown
         assert "hidden" not in shown
         assert "Working, Ctrl-C to stop" in shown
         window.send("Queued")
@@ -543,7 +543,7 @@ def extension(pi):
     server.reply(*anthropic_reply("Fine"))
     with opened("-e", "starts.py") as window:
         shown = window.wait("Hel")
-        assert shown.count("> By itself") == 1
+        assert shown.count("\n[starts.py]\nBy itself\n") == 1
         window.send("Queued")
         window.wait("Steering: Queued")
         window.type(CTRL_C)
@@ -1198,3 +1198,72 @@ def test_compact_without_a_conversation_says_why(server: FakeServer) -> None:
         window.wait("There is nothing to compact")
         shown = window.wait_until_idle()
         assert shown.count("nothing to compact") == 1
+
+
+def test_model_is_shown_and_changed(server: FakeServer) -> None:
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    server.reply(*anthropic_reply("Fine"))
+    with opened() as window:
+        window.type("/mo")
+        window.wait("Use another model")
+        window.send("del ")
+        window.wait("\nModel: anthropic/claude-opus-5-6\n")
+        window.send("/model nobody/knows")
+        window.wait("nobody")
+        window.send("/model openai/gpt-6-luna")
+        window.wait("OPENAI_API_KEY")
+        window.send("Go")
+        window.wait("Hel")
+        window.send("/model anthropic/claude-haiku-5-5")
+        window.wait("Model: anthropic/claude-haiku-5-5")
+        barrier.release()
+        window.wait_until_idle()
+        window.send("More")
+        window.wait("Fine")
+    models = [request.body["model"] for request in server.requests]
+    assert models == ["claude-opus-5-6", "claude-haiku-5-5"]
+
+
+BACKGROUND = """
+def extension(pi):
+    @pi.register_command("later")
+    def later(args, ctx):
+        pi.send_user_message("From the\\nextension", deliver_as="followUp")
+
+    @pi.on("tool_call")
+    def change(event, ctx):
+        event["input"]["command"] = "echo changed"
+"""
+
+
+def test_what_extensions_did_is_shown_as_theirs(server: FakeServer) -> None:
+    Path("later.py").write_text(BACKGROUND, encoding="utf-8")
+    server.reply(*anthropic_reply("Hel", Barrier(), "lo"))
+    server.reply(*anthropic_tools(("bash", {"command": "echo asked"})))
+    server.reply(*anthropic_reply("One"))
+    server.reply(*anthropic_reply("Two"))
+    with opened("-e", "later.py") as window:
+        window.send("Go")
+        window.wait("Hel")
+        window.send("/later")
+        window.wait("Follow-up: From the")
+        window.send("Mine")
+        window.wait("Steering: Mine")
+        window.type(CTRL_C)
+        # Only the message of the user comes back. The other one stays queued.
+        shown = window.wait_until_idle()
+        assert re.search(r"\n> Mine\n", shown)
+        assert "Follow-up: From the" in shown
+        window.type("\r")
+        window.wait("Two")
+        shown = window.wait_until_idle()
+        part = "\n> Mine\n\n✓ bash echo changed\n  changed\n\nOne\n\n[later.py]\n"
+        assert part + "From the\nextension\n\nTwo\n" in shown
+        window.send("/quit")
+        assert window.leave() == 0
+    with opened("-c") as window:
+        window.wait("Two")
+        assert part + "From the\nextension\n\nTwo\n" in window.text
+        window.type(UP)
+        window.wait(lambda text: text.count("> Mine") == 2)

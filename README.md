@@ -41,11 +41,13 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
 
+With `-p`, input that is piped to `ppi` comes before the prompt, as in pi, or is the prompt: `git diff | ppi -p "Review this"`. `ppi` waits for its end, so add `< /dev/null` in a shell loop or if the program that starts `ppi` leaves stdin open. In a conversation, `/model NAME` changes the model, and `/model` shows it.
+
 `--usage` shows the tokens and cost after the answer, or when you leave a conversation. A project can have settings of its own, once you [trust](#project-trust) it. `packages` lists the installed [packages](#packages), and `extensions` the [built-in extensions](#built-in-extensions) that are on.
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
 
-Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. It also tells what extensions changed: see [Audit](#audit). Only your user account can read the files. Use `--no-session` to save nothing.
+Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file format, so pi can open a copy of it. A session can contain secrets: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. Commands of `bash` see your environment, so one like `env` puts your API keys into the session. It also tells what extensions changed: see [Audit](#audit). Only your user account can read the files. Use `--no-session` to save nothing.
 
 - `ppi -c` continues the latest session of the current directory. `-r` lets you choose one, and `--session` takes a path or the start of an ID. `-n` gives a session a name.
 - `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
@@ -55,7 +57,7 @@ A session works in the directory it was started in, also when you continue it fr
 
 If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds, as in pi. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
 
-A long conversation is compacted, as in pi: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. If it cannot be written, the conversation goes on as it was.
+A long conversation is compacted, as in pi: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. As in pi, the request for the summary has what a `context` handler hides from the model. If it cannot be written, the conversation goes on as it was.
 
 Ctrl-C stops the agent, also while it waits to try again, and in a conversation you can go on typing. For a second after the agent has stopped, Ctrl-C does nothing there, so that one press too many neither clears your text nor ends `ppi`. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
@@ -485,7 +487,7 @@ def extension(pi: ExtensionAPI) -> None:
 ppi -e push.py --branch dev
 ```
 
-- `ctx.ui` has `select`, `confirm` and `input`, which wait for the user, and `notify` and `set_status`, which do not. A status stays in view until you set it to `None`.
+- `ctx.ui` has `select`, `confirm` and `input`, which wait for the user, and `notify` and `set_status`, which do not. A status stays in view until you set it to `None`. With `-p` and `--mode json`, stderr gets every `notify` of a command, and of other code only warnings and errors.
 - **No answer is `None`, and is not a "no".** You get it at once if there is no user, as with `ppi -p` and `--mode json`, and also when the user closes the dialog with Ctrl-C or Escape, or the run ends. A permission gate must therefore allow a call only if `confirm` `is True`, or if `select` returned the very option that allows it. `ctx.has_ui` tells whether a user is present, for example to give another reason.
 - Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting. A tool that opens a dialog must be `async`.
 - A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, as in pi, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
@@ -512,7 +514,7 @@ for command in session.commands:
 await session.prompt("/push origin")
 ```
 
-The task that shows a dialog is cancelled when the run or the session ends. `prompt` runs commands, so do not pass it a text that starts with a slash and that you do not trust.
+The task that shows a dialog is cancelled when the run or the session ends. Set `has_user = False` in it if nobody can answer: it then gets no dialogs, and from `notify` the same as `ppi -p`. `prompt` runs commands, so do not pass it a text that starts with a slash and that you do not trust.
 
 ### What to know
 
@@ -523,6 +525,8 @@ What `context` and `before_provider_request` handlers change goes only into the 
 An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate. An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt. An application does the same with `await session.wait_for_idle()`, and `session.is_idle` tells whether it has to.
 
 An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets, or by returning a `ToolResult` with `"isError": True`, which keeps its `details` and `usage`. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
+
+A `tool_call` handler sees the input with the changes of the extensions that were loaded before its own. One that comes later can still change it, and the gate is not asked again. So load a gate last: `-e` comes first, then the extensions of the project, yours, the packages and the built-in ones. What really ran is on the screen and in the [Audit](#audit).
 
 A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
@@ -568,6 +572,10 @@ The file starts with your first prompt, as in pi. If you open a new session, ans
 | `message_replaced` | An extension replaced a message before it was saved: the next one in the file with this role and, if it is a result, this `toolCallId`. One with the role `custom` is an entry of the type `custom_message`, which has no role. | `role` |
 | `input_rewritten`, `input_handled` | An extension changed what you wrote, or took care of it, so the agent did not see it. | |
 | `context_changed`, `request_changed`, `system_prompt_changed` | An extension changed what the model gets, but not the session. The first two come once for each request. | |
+| `user_message_sent` | An extension wrote the message of the user that is the entry with this ID. One without this came from you, the application or the parent. | `entryId` |
+| `model_changed` | An extension chose the model in the next entry, or the parent did, if `by` is `parent`. | `by` |
+| `active_tools_changed` | An extension turned tools on or off. | `tools` with all that are on now |
+| `compaction_requested` | An extension, or the parent, asked for the compaction that follows, or for the summary that failed if a `usage` entry follows. | `instructions`, or `isTextOmitted` if they may quote what another handler takes out, `by` |
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
 | `handler_failed` | A handler or command of an extension failed. For `tool_result` and `message_end`, a `CancelledError` says that it did not finish after an interrupt, so the result or message was saved without its change. | `error` with the type of the exception |
 | `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |

@@ -1,11 +1,14 @@
 import argparse
 import asyncio
+import errno
 import io
 import json
 import os
 import re
+import select
 import signal
 import sys
+import time
 import traceback
 from collections import Counter
 from collections.abc import Callable, Coroutine, Mapping
@@ -21,6 +24,7 @@ from ppi import (
     ExtensionError,
     FlagInfo,
     Model,
+    NoticeType,
     PpiError,
     ProjectInfo,
     ResourceKind,
@@ -28,6 +32,7 @@ from ppi import (
     SettingsError,
     ThinkingLevel,
     Usage,
+    UserInterface,
     create_agent_session,
     fork_session,
     import_session,
@@ -48,6 +53,12 @@ STUCK_SECONDS = 1.0
 LISTED_FILES = 10
 """How many files of a project are named, so that the question fits in a small window."""
 
+PIPED_SECONDS = 2.0
+"""How long the end of the piped input may take before we say what we wait for."""
+
+MAX_PIPED = 10_000_000
+"""In bytes. No model can read that much."""
+
 _FLAG = "flag "
 """What the names of extension flags begin with among the arguments."""
 
@@ -60,6 +71,8 @@ _CONTROL = re.compile(
     r"\x1b\[[0-9;:]*m|"
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
 )
+_UNFINISHED = re.compile(r"(?:\x1b(?:\[[0-9;:]*)?|\r)\Z")
+"""What the next part of a text may still make a colour or the end of a line."""
 _INVISIBLE = re.compile(
     "[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u2060-\u2065\u206a-\u206f"
     "\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
@@ -187,10 +200,21 @@ def main() -> int:
     if args.help:
         work = _help(parser, _reserve_stdout(), args.extensions, args.approve)
         asyncio.run(_answer_and_exit(work))
-    if not (unknown and _may_have_flags(args)):
-        _checked_prompt(parser, parser.parse_args())
-    # Otherwise only the extensions can tell what is a flag, its value or the prompt.
+    # Only the extensions can tell what is a flag, its value or the prompt.
+    is_known = not (unknown and _may_have_flags(args))
+    if is_known:
+        args = parser.parse_args()
     interactive = not args.print and args.mode != "json"
+    piped = ""
+    if not interactive and not (args.resume or args.fork):
+        # Those ask something, and stdin has the answer.
+        try:
+            piped = _piped()
+        except PpiError as error:
+            _report(str(error))
+            return 1
+    if is_known:
+        _checked_prompt(parser, args, piped)
     if interactive and not _has_terminal():
         parser.error(
             "a conversation needs a terminal for its input and output. Without one, "
@@ -217,6 +241,7 @@ def main() -> int:
                 parser,
                 answer,
                 terminal,
+                piped=piped,
                 source=source,
                 name=args.name,
                 model=args.model,
@@ -249,16 +274,56 @@ def _may_have_flags(args: argparse.Namespace) -> bool:
     )
 
 
+def _piped() -> str:
+    """What was piped to us, to its end, as in pi."""
+    # It is None if it was closed.
+    if not sys.stdin or sys.stdin.isatty():
+        return ""
+    data = bytearray()
+    deadline = time.monotonic() + PIPED_SECONDS
+    is_told = False
+    try:
+        while len(data) <= MAX_PIPED:
+            left = None if is_told else max(0.0, deadline - time.monotonic())
+            if not select.select([0], [], [], left)[0] or left == 0:
+                is_told = True
+                _report(
+                    "Waiting for the end of the input that is piped to ppi. If there is "
+                    "none, start ppi with < /dev/null."
+                )
+                continue
+            part = os.read(0, 65536)
+            if not part:
+                break
+            data += part
+    except OSError as error:
+        # Under nohup it is only open for writing.
+        if error.errno != errno.EBADF:
+            raise PpiError(f"Could not read stdin: {error.strerror}.") from error
+    if len(data) > MAX_PIPED:
+        raise PpiError(
+            f"The piped input is larger than {MAX_PIPED // 1_000_000} MB. Save it in a "
+            "file, and name that in the prompt."
+        )
+    return data.decode(errors="replace").removeprefix("\ufeff").strip()
+
+
 def _checked_prompt(
-    parser: argparse.ArgumentParser, args: argparse.Namespace
+    parser: argparse.ArgumentParser, args: argparse.Namespace, piped: str
 ) -> str | None:
     """The prompt, or None for a conversation. Exits if it does not fit the options."""
-    if args.mode == "json" and not args.prompt:
-        parser.error("--mode json needs a prompt")
-    is_single = args.print or args.mode == "json"
-    if is_single != bool(args.prompt) or args.prompt == "":
-        parser.error("-p and a prompt must be given together")
-    return args.prompt
+    if not args.print and args.mode != "json":
+        if args.prompt is not None:
+            parser.error("-p and a prompt must be given together")
+        return None
+    if args.prompt == "" or not (args.prompt or piped):
+        option = "-p" if args.print else "--mode json"
+        parser.error(f"{option} needs a prompt, as an argument or piped to ppi")
+    if not args.prompt:
+        return piped
+    # As in pi. But a file or a web page must not run a command of an extension.
+    start = "\n" if piped.startswith("/") else ""
+    return f"{start}{piped}{args.prompt}"
 
 
 def _add_flags(parser: argparse.ArgumentParser, flags: list[FlagInfo]) -> None:
@@ -605,6 +670,7 @@ async def _print_answer(
     answer: TextIO | None,
     terminal: "Terminal | None",
     *,
+    piped: str,
     source: Path | Callable[[], Path] | None,
     name: str | None,
     model: str | None,
@@ -685,6 +751,7 @@ async def _print_answer(
             parser,
             answer,
             dialogs,
+            piped=piped,
             source=source,
             unused=unused,
             name=name,
@@ -725,6 +792,7 @@ async def _run_prompt(
     answer: TextIO | None,
     dialogs: "Dialogs | None",
     *,
+    piped: str,
     source: Path | Callable[[], Path] | None,
     unused: dict[Path, int],
     name: str | None,
@@ -763,7 +831,7 @@ async def _run_prompt(
             return {}
         _add_flags(parser, flags)
         args = parser.parse_args()
-        prompt = _checked_prompt(parser, args)
+        prompt = _checked_prompt(parser, args, piped)
         return {
             name.removeprefix(_FLAG): value
             for name, value in vars(args).items()
@@ -800,7 +868,7 @@ async def _run_prompt(
         thinking_level=thinking_level,
         append_system_prompt=append_system_prompt,
         on_event=write if as_json else None,
-        ui=dialogs,
+        ui=dialogs or _Reports(),
         flags=choose_flags,
         discover=True,
         trust_project=approve or partial(_choose_trust, dialogs, set()),
@@ -836,7 +904,9 @@ async def _run_prompt(
             for event in waiting or []:
                 write(event)
         elif not dialogs:
-            session.subscribe(partial(_print_event, answer))
+            is_terminal = answer is not None and answer.isatty()
+            text = _TerminalText() if is_terminal else None
+            session.subscribe(partial(_print_event, answer, text))
         session.subscribe(note)
 
         def check_model(event: AgentEvent) -> None:
@@ -878,13 +948,45 @@ async def _run_prompt(
     return 0
 
 
-def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
+class _Reports(UserInterface):
+    """Shows on stderr what extensions report while nobody is there to answer."""
+
+    has_user = False
+
+    def notify(self, message: str, type: NoticeType = "info") -> None:
+        _report(message)
+
+
+class _TerminalText:
+    """Makes the parts of an answer printable, also if one ends within an escape code."""
+
+    def __init__(self) -> None:
+        self._held = ""
+
+    def add(self, delta: str) -> str:
+        text = self._held + delta
+        unfinished = _UNFINISHED.search(text)
+        end = unfinished.start() if unfinished else len(text)
+        self._held = text[end:]
+        return printable(text[:end])
+
+    def rest(self) -> str:
+        rest, self._held = self._held, ""
+        return printable(rest)
+
+
+def _print_event(
+    answer: TextIO | None, terminal: _TerminalText | None, event: AgentEvent
+) -> None:
     if event["type"] == "message_update":
         update = event["assistantMessageEvent"]
         if update["type"] == "text_delta":
-            _write(answer, update["delta"])
+            delta = update["delta"]
+            _write(answer, terminal.add(delta) if terminal else delta)
     elif event["type"] == "message_end":
         message = event["message"]
+        if terminal:
+            _write(answer, terminal.rest())
         if message["role"] == "assistant" and any(
             block["type"] == "text" and block["text"] for block in message["content"]
         ):

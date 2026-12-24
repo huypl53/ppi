@@ -74,7 +74,7 @@ class Model:
         return is_known(f"{self.provider}/{self.id}")
 
     @property
-    def address_setting(self) -> str:
+    def _address_setting(self) -> str:
         """What to check if the address does not work."""
         if self._has_registered_address:
             return f"{self.provider}'s baseUrl"
