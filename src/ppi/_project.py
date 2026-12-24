@@ -60,7 +60,7 @@ class ProjectInfo:
     path: str
     """Its directory, without symbolic links."""
     resources: tuple[Resource, ...]
-    """The settings file, and the files of extensions, skills and prompt templates.
+    """The settings file, and the files of extensions, skills, prompt templates and agents.
 
     Also instruction files that are links to a place outside of their repository, because
     the others need no approval. Every file can be a symbolic link. If the directory of the
@@ -296,6 +296,9 @@ def _look_into(
     add("skill", find_shared_skills(path, warnings))
     if not is_own:
         add("prompt", find_templates(folder / "prompts", warnings))
+        # Also if nothing uses them now, because the yes will count once something does.
+        # That reads them itself, and says what is wrong with them.
+        add("agent", find_templates(folder / "agents", []))
     links = guidance.load_instructions(_global_folder(), path, is_approved=False)
     add("instructions", links)
     return ProjectInfo(str(path), tuple(resources)), problem

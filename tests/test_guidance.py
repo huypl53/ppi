@@ -29,7 +29,7 @@ from ppi import (
     create_agent_session,
     save_project_trust,
 )
-from ppi._front_matter import split_front_matter
+from ppi._front_matter import Field, split_front_matter
 from ppi._project import Resources
 from ppi.cli import as_typed
 
@@ -819,6 +819,10 @@ def test_a_skill_is_shown_as_it_was_called() -> None:
 # Front matter, whose expected values come from the library that pi uses
 
 
+def split(text: str) -> tuple[dict[str, Field], str]:
+    return split_front_matter(text, ("name", "description"))
+
+
 @pytest.mark.parametrize(
     ("text", "value"),
     [
@@ -844,14 +848,20 @@ def test_a_skill_is_shown_as_it_was_called() -> None:
         ("'true'", "true"),
         ("yes", "yes"),
         ("1.2.3", "1.2.3"),
-        # No texts.
-        *((text, None) for text in ("12", "~", "[x, y]", "\n- x\n- y", "-1.5e3", "0x1f", "")),
+        # Lists of names.
+        ("[x, 'y-z' ]  # c", ["x", "y-z"]),
+        ("[\n  x,\n  y,\n  ]", ["x", "y"]),
+        ("\n- x # c\n- \"y\"", ["x", "y"]),
+        ("\n  - x-y\n  # c\n  -  z", ["x-y", "z"]),
+        ("[]", []),
+        # Anything else.
+        *((text, None) for text in ("12", "~", "[x", "[x y]", "[[x]]", "\n- x: y", "{x: y}", "-1.5e3", "0x1f", "")),
     ],
 )  # fmt: skip
 def test_front_matter(text: str, value: object) -> None:
     for end in ("\n", "\r\n"):
         whole = f"\ufeff---\n# c\ndescription: {text}\nname: x\n---\n\nbody\n"
-        found, body = split_front_matter(whole.replace("\n", end))
+        found, body = split(whole.replace("\n", end))
         assert (found.get("description"), found["name"], body) == (value, "x", "body")
 
 
@@ -863,7 +873,7 @@ def test_front_matter(text: str, value: object) -> None:
     ],
 )  # fmt: skip
 def test_fields_that_nobody_reads_can_be_anything(text: str) -> None:
-    found, _ = split_front_matter(f"---\n{text}\ndescription: a\n{text}\n---\nbody")
+    found, _ = split(f"---\n{text}\ndescription: a\n{text}\n---\nbody")
     assert found == {"description": "a"}
 
 
@@ -877,7 +887,7 @@ def test_fields_that_nobody_reads_can_be_anything(text: str) -> None:
 )  # fmt: skip
 def test_front_matter_that_cannot_be_read(text: str) -> None:
     with pytest.raises(ValueError, match="front matter"):
-        split_front_matter(f"---\ndescription: {text}\n---\nbody")
+        split(f"---\ndescription: {text}\n---\nbody")
 
 
 @pytest.mark.parametrize(
@@ -891,17 +901,17 @@ def test_front_matter_takes_no_long_time(text: str, filler: str) -> None:
     filled = text.format(filler * (60_000 // len(filler)))
     start = time.perf_counter()
     with suppress(ValueError):
-        split_front_matter(f"---\n{filled}\n---\n")
+        split(f"---\n{filled}\n---\n")
     assert time.perf_counter() - start < 1
 
 
 @pytest.mark.parametrize("text", ["body", "", "---", "--- no end", "---\n---\nbody"])
 def test_text_without_front_matter(text: str) -> None:
-    assert split_front_matter(text)[0] == {}
+    assert split(text)[0] == {}
 
 
 def test_front_matter_that_is_indented() -> None:
-    found, _ = split_front_matter("---\n  name: a\n  description: |\n    b\n---\n")
+    found, _ = split("---\n  name: a\n  description: |\n    b\n---\n")
     assert found == {"name": "a", "description": "b\n"}
 
 

@@ -276,6 +276,8 @@ class ToolResult(TypedDict):
     """Data for extensions and applications, stored in the session. Must fit in JSON."""
     usage: NotRequired[Usage]
     """What the tool itself spent on model calls."""
+    isError: NotRequired[bool]
+    """True reports a failure, as an exception does, but keeps the details and the usage."""
 
 
 class ToolExecutionUpdate(TypedDict):

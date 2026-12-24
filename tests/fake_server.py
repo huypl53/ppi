@@ -49,6 +49,7 @@ class Reply:
     parts: tuple[str | Barrier, ...]
     status: int
     content_type: str
+    to: str = ""
 
 
 REQUIRED = {
@@ -193,6 +194,7 @@ class FakeServer:
         self.disconnected = threading.Event()
         """Set once a client has closed a connection."""
         self._replies: list[Reply] = []
+        self._choosing = threading.Lock()
         self._responses = ResponsesHistory()
         self._barriers: list[Barrier] = []
 
@@ -210,10 +212,8 @@ class FakeServer:
                 if is_responses and (error := fake._responses.refuse(body)):
                     refusal = {"error": {"message": error, "code": None}}
                     reply = Reply((json.dumps(refusal),), 400, "application/json")
-                elif fake._replies:
-                    reply = fake._replies.pop(0)
                 else:
-                    reply = Reply(("No reply scripted",), 500, "text/plain")
+                    reply = fake._next_reply(body)
                 if is_responses:
                     fake._responses.learn(body["model"], reply)
                 try:
@@ -259,10 +259,25 @@ class FakeServer:
         *parts: str | Barrier,
         status: int = 200,
         content_type: str = "text/event-stream",
+        to: str = "",
     ) -> None:
-        """Queue the answer to the next request. Each string is sent as one chunk."""
+        """Queue the answer to the next request. Each string is sent as one chunk.
+
+        With `to`, it is for the next request of a conversation whose first message has
+        that text, because several sessions can talk at the same time.
+        """
         self._barriers += [part for part in parts if isinstance(part, Barrier)]
-        self._replies.append(Reply(parts, status, content_type))
+        self._replies.append(Reply(parts, status, content_type, to))
+
+    def _next_reply(self, body: Any) -> Reply:
+        first = json.dumps((body.get("messages") or [None])[0])
+        with self._choosing:
+            fitting = [reply for reply in self._replies if reply.to in first]
+            if not fitting:
+                return Reply(("No reply scripted",), 500, "text/plain")
+            chosen = next((reply for reply in fitting if reply.to), fitting[0])
+            self._replies = [item for item in self._replies if item is not chosen]
+            return chosen
 
     def close(self) -> None:
         for barrier in self._barriers:

@@ -13,7 +13,7 @@ from html import escape
 from pathlib import Path
 from typing import Literal
 
-from ppi._front_matter import split_front_matter
+from ppi._front_matter import Field, split_front_matter
 from ppi._types import ExtensionError, PpiError
 
 _INSTRUCTIONS = (
@@ -28,11 +28,16 @@ _INSTRUCTIONS = (
 MAX_BYTES = 1_000_000
 """The size of a file, which is more than most models can read at once."""
 
+_FIELDS = ("name", "description", "disable-model-invocation", "argument-hint")
+"""What ppi reads of skills and prompt templates."""
+
 MAX_PATHS = 10_000
 """How much is looked at below one directory of skills, where links can lead anywhere."""
 
 
-type ResourceKind = Literal["settings", "extension", "skill", "prompt", "instructions"]
+type ResourceKind = Literal[
+    "settings", "extension", "skill", "prompt", "agent", "instructions"
+]
 
 
 @dataclass(frozen=True)
@@ -251,6 +256,24 @@ def _read(path: Path, *, is_place: bool = False) -> str:
     return data.decode("utf-8", errors="replace").removeprefix("\ufeff")
 
 
+def read_front_matter(
+    path: str | os.PathLike[str], fields: Collection[str]
+) -> tuple[dict[str, Field], str]:
+    """Read a Markdown file that begins with fields between `---`, as skills do.
+
+    Returns those of the `fields` that it has, and the text below. A value is a text, true
+    or false, or a list of names, and None if it is anything else. All other fields are
+    skipped.
+
+    Raises a PpiError that names the file and the cause if it cannot be read, is no regular
+    file or larger than 1 MB, or if one of the fields is wrong.
+    """
+    try:
+        return split_front_matter(_read(Path(path)), fields)
+    except (OSError, ValueError) as error:
+        raise PpiError(f"Could not use {os.fspath(path)}: {_why(error)}.") from error
+
+
 def _distinct(paths: Iterable[Path]) -> Iterator[Path]:
     """Each file once, because a project can link to the directories of the user."""
     seen: set[str] = set()
@@ -328,7 +351,7 @@ class Guidance:
         for path in _distinct(paths):
             is_declared = path.name == "SKILL.md"
             try:
-                fields, _ = split_front_matter(_read(path))
+                fields, _ = split_front_matter(_read(path), _FIELDS)
                 description = fields.get("description")
                 if not isinstance(description, str) or not description.strip():
                     raise ValueError(
@@ -368,7 +391,7 @@ class Guidance:
                     raise ValueError(
                         "a command cannot have white space in its name. Rename the file"
                     )
-                fields, content = split_front_matter(_read(path))
+                fields, content = split_front_matter(_read(path), _FIELDS)
             except (OSError, ValueError) as error:
                 self.warnings.append(
                     f"The prompt template in {path} was left out: {_why(error)}."
@@ -458,7 +481,7 @@ class Guidance:
         kind, _, short = name.partition("skill:")
         if not kind and (skill := self._skills.get(short)):
             try:
-                _, content = split_front_matter(_read(skill.path))
+                _, content = split_front_matter(_read(skill.path), _FIELDS)
             except (OSError, ValueError) as error:
                 problem = PpiError(
                     f"The skill in {skill.path} could not be read: {_why(error)}. "

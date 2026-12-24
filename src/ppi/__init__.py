@@ -10,7 +10,7 @@ from ppi._extensions import (
     FlagInfo,
     ToolInfo,
 )
-from ppi._guidance import Resource, ResourceKind
+from ppi._guidance import Resource, ResourceKind, read_front_matter
 from ppi._models import Model, ModelCost, load_settings
 from ppi._project import ProjectInfo, load_project_trust, save_project_trust
 from ppi._providers import ModelRegistry
@@ -25,7 +25,7 @@ from ppi._session_file import (
     session_info,
 )
 from ppi._signal import CancelSignal
-from ppi._tools import ExecResult
+from ppi._tools import ExecResult, truncate_output
 from ppi._types import (
     AgentEndEvent,
     AgentEvent,
@@ -184,6 +184,8 @@ __all__ = [
     "list_sessions",
     "load_project_trust",
     "load_settings",
+    "read_front_matter",
     "save_project_trust",
     "session_info",
+    "truncate_output",
 ]

@@ -436,14 +436,15 @@ def _kill_group(pid: int) -> bool:
 class _Output:
     """Keeps the end of a command's output, and saves all of it once that is not all."""
 
-    def __init__(self) -> None:
+    def __init__(self, note: str | None = None) -> None:
+        """`note` says where the full output is, so that none is saved here."""
         self.size = 0
         self._newlines = 0
         self._end = b""
         self._unsaved = b""
         self._decoder = codecs.getincrementaldecoder("utf-8")("replace")
         self._file: BinaryIO | None = None
-        self._saved = ""
+        self._saved = note
 
     def add(self, data: bytes, *, final: bool = False) -> None:
         # What the model sees is always valid text, and the saved copy is what came.
@@ -451,11 +452,11 @@ class _Output:
         self.size += len(text)
         self._newlines += text.count(b"\n")
         self._end = (self._end + text)[-2 * MAX_BYTES :]
-        if not self._saved:
+        if self._saved is None:
             self._unsaved += data
         if self._file:
             self._save(data)
-        elif not self._saved and self._is_long():
+        elif self._saved is None and self._is_long():
             try:
                 # Only the owner can read it, and nobody deletes it, as in pi.
                 descriptor, path = tempfile.mkstemp(prefix="ppi-bash-", suffix=".log")
@@ -496,7 +497,8 @@ class _Output:
             showing = f"last {_size(len(kept))} of line {first}."
         # Ignored are the bytes of a character that was cut in two.
         text = b"\n".join(lines).decode("utf-8", "ignore")
-        return f"{text}\n\n[Showing {showing} {self._saved}]"
+        showing = f"{showing} {self._saved or ''}".rstrip()
+        return f"{text}\n\n[Showing {showing}]"
 
     def _lines(self) -> int:
         return self._newlines + (not self._end.endswith(b"\n"))
@@ -517,7 +519,7 @@ class _Output:
 
     def delete(self) -> None:
         """Delete the full copy, if there is one."""
-        if self._file:
+        if self._file and self._saved:
             self._file.close()
             self._file = None
             with suppress(OSError):
@@ -525,6 +527,18 @@ class _Output:
 
     def _fail(self, error: OSError) -> None:
         self._saved = f"Could not save the full output: {error.strerror or error}"
+
+
+def truncate_output(text: str, note: str) -> str:
+    """Shorten a text for the model as `bash` does with its output.
+
+    That leaves the last 2000 lines or 50KB, whichever is less. If something is missing,
+    the text then ends with which lines are shown, and with `note`, which should say where
+    the rest is.
+    """
+    output = _Output(note)
+    output.add(text.encode(errors="replace"), final=True)
+    return output.text()
 
 
 def _size(count: int) -> str:

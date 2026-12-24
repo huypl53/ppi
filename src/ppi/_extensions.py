@@ -328,11 +328,12 @@ class ExtensionAPI:
         one dictionary, and the context.
 
         It returns a string, a `ToolResult`, or None. To report a failure it raises an
-        exception, whose text the model gets as an error. A function that is not async runs in a thread.
+        exception, whose text the model gets as an error, or a `ToolResult` with `isError`. A function that is not async runs in a thread.
 
         `prompt_snippet` is the tool's line in the list of tools in the system prompt, and
         `prompt_guidelines` are added to the rules there. With `sequential`, no other call
-        of the same reply runs at the same time.
+        of the same reply runs at the same time. A child session has replies of its own, so
+        there the tool can run at the same time. Lock a file if that must not happen.
 
         A tool can be registered at any time. The model sees it from the next request on.
         Types must be defined at module level and imported at run time.
