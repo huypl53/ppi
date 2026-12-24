@@ -536,7 +536,12 @@ def test_command_shows_usage_and_cost(server: FakeServer, settings_file: Path) -
 
 
 @pytest.mark.parametrize(
-    ("text", "expected"), [("{oops", "line 1"), ("[]", "must be a JSON object")]
+    ("text", "expected"),
+    [
+        ("{oops", "line 1"),
+        ("[]", "must be a JSON object"),
+        ('{"defaultModel": "typo"}', "'typo' is not known"),
+    ],
 )
 def test_command_explains_a_broken_settings_file(
     settings_file: Path, text: str, expected: str

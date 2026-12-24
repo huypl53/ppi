@@ -200,10 +200,10 @@ def load_settings() -> dict[str, object]:
     path = Path.home() / ".ppi" / "settings.json"
     try:
         settings = json.loads(path.read_text(encoding="utf-8"))
-        Models(settings)
+        Models(settings).default()
     except (FileNotFoundError, NotADirectoryError):
         return {}
-    except (OSError, ValueError, SettingsError) as error:
+    except (OSError, ValueError, SettingsError, ModelNotFoundError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
     return settings
 

@@ -1,5 +1,6 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
+import json
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -8,7 +9,7 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._http import FAILURES, ProviderError, events, explain
+from ppi._http import without_key
 from ppi._models import Model, cost
 from ppi._types import (
     AssistantMessage,
@@ -26,6 +27,10 @@ from ppi._types import (
 MAX_TOKENS = 32_000
 
 
+class _ProviderError(Exception):
+    pass
+
+
 async def stream(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
@@ -41,12 +46,13 @@ async def stream(
         "timestamp": time.time_ns() // 1_000_000,
     }
     started = False
+    failure = None
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages)) as stream_events:
+        async with aclosing(_events(client, key, model, messages)) as events:
             # Read past message_stop to the end, so that the connection is reused.
-            async for event in stream_events:
+            async for event in events:
                 kind = event["type"]
                 if kind == "message_start":
                     usage |= event["message"].get("usage") or {}
@@ -55,7 +61,7 @@ async def stream(
                         "responseId": event["message"]["id"],
                         "usage": _usage(usage, model),
                     }
-                    if event["message"].get("model", model.id) != model.id:
+                    if (event["message"].get("model") or model.id) != model.id:
                         answered = event["message"]["model"]
                         message = {**message, "responseModel": answered}
                     started = True
@@ -90,21 +96,35 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    raise ProviderError(f"Anthropic error: {event['error']['message']}")
+                    raise _ProviderError(
+                        f"Anthropic error: {event['error']['message']}"
+                    )
         if message["stopReason"] == "pending":
-            raise ProviderError(
+            raise _ProviderError(
                 "The Anthropic stream ended before the reply did. Try again."
             )
-    except FAILURES as error:
-        address = "ANTHROPIC_BASE_URL or the baseUrl setting of anthropic"
-        failure = explain(error, "Anthropic", "Anthropic", address, key)
+    except _ProviderError as error:
+        failure = str(error)
+    except (httpx.HTTPError, httpx.InvalidURL) as error:
+        detail = str(error) or type(error).__name__
+        failure = (
+            f"The request to Anthropic failed: {detail}. "
+            "Check the network and ANTHROPIC_BASE_URL."
+        )
+    except (ValueError, LookupError, TypeError, AttributeError) as error:
+        failure = (
+            f"Anthropic sent an unexpected response: {error!r}. "
+            "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
+        )
+    if failure:
+        failure = without_key(failure, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
 
 
-def _events(
+async def _events(
     client: httpx.AsyncClient, key: str, model: Model, messages: list[Message]
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [
@@ -113,13 +133,7 @@ def _events(
         if message["role"] == "system"
         for section in message["sections"].values()
     ]
-    base_url = os.environ.get("ANTHROPIC_BASE_URL") or model.base_url
-    return events(
-        client,
-        "Anthropic",
-        key,
-        f"{base_url.rstrip('/')}/v1/messages",
-        {"x-api-key": key, "anthropic-version": "2026-10-21"},
+    body = json.dumps(
         {
             "model": model.id,
             "max_tokens": model.max_tokens or MAX_TOKENS,
@@ -127,7 +141,36 @@ def _events(
             "system": "\n\n".join(system),
             "messages": _to_anthropic(messages),
         },
+        ensure_ascii=False,
     )
+    # As in pi, half a surrogate pair is left out, because it cannot be sent.
+    body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
+    base_url = os.environ.get("ANTHROPIC_BASE_URL") or model.base_url
+    async with client.stream(
+        "POST",
+        f"{base_url.rstrip('/')}/v1/messages",
+        headers={
+            "x-api-key": key,
+            "anthropic-version": "2026-10-21",
+            "content-type": "application/json",
+        },
+        content=body.encode(),
+    ) as response:
+        if response.status_code != 200:
+            await response.aread()
+            try:
+                detail = response.json()["error"]["message"]
+            except (ValueError, LookupError, TypeError):
+                detail = without_key(response.text, key)[:500] or response.reason_phrase
+            raise _ProviderError(f"Anthropic error {response.status_code}: {detail}")
+        # Not aiter_lines(): it also splits at characters such as U+2028, which
+        # may appear unescaped inside the JSON.
+        buffer = b""
+        async for chunk in response.aiter_bytes():
+            *lines, buffer = (buffer + chunk).split(b"\n")
+            for line in lines:
+                if line.startswith(b"data:"):
+                    yield json.loads(line.removeprefix(b"data:"))
 
 
 def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:
@@ -138,12 +181,12 @@ def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length"]:
             return "length"
         case "refusal":
             details = delta.get("stop_details") or {}
-            raise ProviderError(
+            raise _ProviderError(
                 details.get("explanation")
                 or "The model refused to complete the request."
             )
         case reason:
-            raise ProviderError(f"Unhandled stop reason: {reason}")
+            raise _ProviderError(f"Unhandled stop reason: {reason}")
 
 
 def _extend(

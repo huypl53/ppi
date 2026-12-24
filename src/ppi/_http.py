@@ -1,4 +1,8 @@
-"""What both providers share: keys, streamed requests and their failures."""
+"""API keys, and streamed requests with their failures.
+
+shortcut: the Anthropic provider still has its own copy of `events` and `explain`, use
+these there once the tool loop (ticket 4) is merged.
+"""
 
 import json
 import os
@@ -64,7 +68,7 @@ async def events(
             try:
                 detail = response.json()["error"]["message"]
             except (ValueError, LookupError, TypeError):
-                text = _without_key(response.text, key)
+                text = without_key(response.text, key)
                 detail = text[:500] or response.reason_phrase
             raise ProviderError(f"{provider} error {response.status_code}: {detail}")
         # Not aiter_lines(): it also splits at characters such as U+2028, which
@@ -78,7 +82,7 @@ async def events(
                     yield json.loads(data)
 
 
-def explain(error: Exception, provider: str, api: str, address: str, key: str) -> str:
+def explain(error: Exception, provider: str, address: str, key: str) -> str:
     if isinstance(error, ProviderError):
         failure = str(error)
     elif isinstance(error, httpx.HTTPError | httpx.InvalidURL):
@@ -90,11 +94,11 @@ def explain(error: Exception, provider: str, api: str, address: str, key: str) -
     else:
         failure = (
             f"{provider} sent an unexpected response: {error!r}. "
-            f"Check that {address} is an {api}-compatible API."
+            f"Check that {address} is an OpenAI-compatible API."
         )
-    return _without_key(failure, key)
+    return without_key(failure, key)
 
 
-def _without_key(text: str, key: str) -> str:
+def without_key(text: str, key: str) -> str:
     """Some servers quote the key they reject, and sessions store the error."""
     return text.replace(key, "[API key]") if key else text

@@ -84,7 +84,7 @@ async def stream(
     except FAILURES as error:
         # Not the address itself: it can hold a password, and sessions store the error.
         address = f"the baseUrl setting of {model.provider}"
-        failure = explain(error, model.provider, "OpenAI", address, key)
+        failure = explain(error, model.provider, address, key)
         message = {**message, "stopReason": "error", "errorMessage": failure}
     if not started:
         yield {"type": "message_start", "message": message}
