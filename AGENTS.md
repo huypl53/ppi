@@ -1,5 +1,7 @@
 You are working on `ppi`, a small terminal coding agent in Python. It ports the concepts of the pi coding agent and is extended through Python extensions and packages.
 
+@AGENTS.local.md
+
 ## Guidelines
 
 - Keep the core small. Prefer solving a need with an extension or package over adding to the core.
