@@ -663,8 +663,9 @@ class ExtensionAPI:
         """Send a message as if the user had typed it. The model always answers it.
 
         While the agent works, `deliver_as` is needed: `steer` sends it before the next
-        answer, `followUp` once the agent would otherwise stop. `input` handlers get the
-        text first, with the source "extension". What goes wrong then is reported.
+        answer, `followUp` once the agent would otherwise stop. The agent works as soon as
+        a first message has been sent. `input` handlers get the text first, with the
+        source "extension". What goes wrong then is reported.
         """
         self._session._send_user_message(self._name, text, deliver_as)
 
