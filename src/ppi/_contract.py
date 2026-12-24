@@ -6,7 +6,6 @@ import contextvars
 import functools
 import inspect
 import json
-import math
 import re
 import threading
 import typing
@@ -74,6 +73,8 @@ class RegisteredTool:
     """Raises if a typed function does not accept the arguments."""
     defaults: dict[str, object] = field(default_factory=dict)
     """Of a typed function, as far as its schema shows them."""
+    changes_files: bool = False
+    """The run waits for the built-in tools that do, so that nothing changes after it."""
 
     def check(self, arguments: dict[str, object]) -> dict[str, object]:
         """The arguments to run the tool with, and the defaults. Raises ToolError."""
@@ -117,13 +118,19 @@ class RegisteredTool:
 
     async def run(self, arguments: dict[str, object], ctx: ToolContext) -> ToolResult:
         """Raises ToolError with what to tell the model if the tool fails."""
-        try:
+
+        def start() -> Awaitable[ToolOutput | Awaitable[ToolOutput]] | ToolOutput:
+            # Checked here, because `call` starts this a moment later.
+            if ctx.signal.cancelled:
+                raise ToolError("Operation aborted")
             if _is_async(self.function):
-                output = await call(self.function, arguments, ctx)
-            else:
-                output = await call(_in_thread, self.function, arguments, ctx)
-                if inspect.isawaitable(output):
-                    output = await call(lambda: output)
+                return self.function(arguments, ctx)
+            return _in_thread(self.function, arguments, ctx)
+
+        try:
+            output = await call(start)
+            if inspect.isawaitable(output):
+                output = await call(lambda: output)
             return to_result(output)
         except ToolError:
             raise
@@ -441,7 +448,11 @@ def _validator(schema: dict[str, Any]) -> jsonschema.protocols.Validator:
 def _coerce(
     validator: jsonschema.protocols.Validator, arguments: dict[str, Any]
 ) -> None:
-    """Accept what models often send: "5" for 5, and null for an argument left out."""
+    """Accept what models often send.
+
+    That is "5" for 5, null for an argument left out, and for a list its JSON as text or
+    its only item.
+    """
     for error in list(validator.iter_errors(arguments)):
         for cause in (error, *(error.context or ())):
             if cause.validator != "type" or not cause.absolute_path:
@@ -453,22 +464,27 @@ def _coerce(
             if cause.instance is None and isinstance(holder, dict):
                 holder.pop(key, None)
                 break
-            if isinstance(cause.instance, str):
+            value = cause.instance
+            if isinstance(value, str):
                 try:
-                    value = json.loads(cause.instance)
+                    value = json_copy(json.loads(value))
                 except (ValueError, RecursionError):
                     continue
-                expected = cause.validator_value
-                expected = [expected] if isinstance(expected, str) else expected
-                if (
-                    "boolean" in expected
-                    if isinstance(value, bool)
-                    else isinstance(value, int | float)
-                    and {"number", "integer"} & {*expected}
-                    and abs(value) < math.inf
-                ):
-                    holder[key] = value
-                    break
+            expected = cause.validator_value
+            expected = {expected} if isinstance(expected, str) else {*expected}
+            if isinstance(value, dict) and cause is error:
+                value = [value]
+            if (
+                isinstance(value, list)
+                and "array" in expected
+                or isinstance(value, bool)
+                and "boolean" in expected
+                or isinstance(value, int | float)
+                and not isinstance(value, bool)
+                and expected & {"number", "integer"}
+            ):
+                holder[key] = value
+                break
 
 
 def _problems(error: ValidationError) -> list[str]:

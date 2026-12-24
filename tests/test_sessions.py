@@ -62,10 +62,10 @@ async def test_conversation_has_the_same_entries_as_in_pi(
     assert session.session_file
     ours, pis = read(session.session_file), read(FIXTURES / f"{fixture}.jsonl")
 
-    # Pi recorded text.jsonl without tools, and tool.jsonl with two more than ppi has.
+    # Pi recorded text.jsonl without tools.
     declared = ours[3]["message"].pop("toolsAdded")
-    assert [tool["name"] for tool in declared] == ["read", "bash"]
-    theirs = pis[3]["message"].pop("toolsAdded", declared)[:2]
+    assert [tool["name"] for tool in declared] == ["read", "bash", "edit", "write"]
+    theirs = pis[3]["message"].pop("toolsAdded", declared)
     for mine, other in zip(declared, theirs, strict=True):
         assert mine["parameters"] == other["parameters"]
 

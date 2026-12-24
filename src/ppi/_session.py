@@ -1,15 +1,16 @@
 import asyncio
 import logging
+import math
 import os
 import time
 from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from pathlib import Path
-from typing import Self
+from typing import Any, Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _tools
+from ppi import _anthropic, _openai, _responses, _tools
 from ppi._contract import (
     ExtensionContext,
     RegisteredTool,
@@ -42,6 +43,12 @@ from ppi._types import (
     Usage,
     UserMessage,
 )
+
+PROVIDERS = {
+    "anthropic-messages": _anthropic,
+    "openai-completions": _openai,
+    "openai-responses": _responses,
+}
 
 type Listener = Callable[[AgentEvent], None]
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
@@ -126,6 +133,7 @@ class AgentSession:
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
         self._signal = CancelSignal()
+        self._hurry = False
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -211,6 +219,7 @@ class AgentSession:
             )
         self._key = _key(self._model)
         signal = self._signal = CancelSignal()
+        self._hurry = False
         # Its own task, so that the run can record how it ended before the caller goes on.
         run = self._run = asyncio.create_task(self._answer(text, signal))
         cancelled = None
@@ -219,6 +228,7 @@ class AgentSession:
                 await asyncio.wait([run])
             except asyncio.CancelledError as error:
                 if cancelled:
+                    self._hurry = True
                     run.cancel()
                 cancelled = error
                 self._stop()
@@ -312,7 +322,7 @@ class AgentSession:
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
-            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            provider = PROVIDERS[model.api]
             complete = _tools.with_missing_results(self._messages)
             messages = for_model(_with_one_system_message(complete), model)
             stream = provider.stream(self._client, key, model, messages)
@@ -378,7 +388,7 @@ class AgentSession:
             for call in calls
         )
         results: list[ToolResultMessage] = []
-        supervisor = _Supervisor(signal)
+        supervisor = _Supervisor(signal, lambda: self._hurry)
         for batch in [[call] for call in calls] if in_order else [calls]:
             truncated = answer["stopReason"] == "length"
             for result in await self._run_batch(batch, truncated, supervisor):
@@ -513,6 +523,9 @@ class AgentSession:
                 # Tools that are not async call this from their own thread.
                 loop.call_soon_threadsafe(updates.put_nowait, update)
 
+            returning = asyncio.Event()
+            if tool.changes_files:
+                supervisor.changes[asyncio.current_task()] = returning
             started[index] = time.perf_counter()
             result: ToolResult
             is_error = False
@@ -523,6 +536,7 @@ class AgentSession:
             except ToolError as error:
                 result, is_error = to_result(str(error)), True
             finally:
+                returning.set()
                 # Comes after every update that the tool has sent. Later ones are ignored.
                 loop.call_soon(updates.put_nowait, None)
             returned[index] = result, is_error
@@ -611,11 +625,15 @@ class _Supervisor:
     In the task of the run itself, an extension could swallow its cancellation.
     """
 
-    def __init__(self, signal: CancelSignal) -> None:
+    def __init__(self, signal: CancelSignal, is_hurried: Callable[[], bool]) -> None:
         self.signal = signal
+        self.changes: dict[asyncio.Task[Any] | None, asyncio.Event] = {}
+        """Set once the tool of the task, which changes a file, has returned."""
+        self._is_hurried = is_hurried
         self.failures: list[BaseException] = []
         """What subscribers and saving raised. For the caller to raise in the end."""
-        self._deadline: float | None = None
+        self._deadline = math.inf
+        self._overtime = False
 
     @contextmanager
     def keep_going(self) -> Generator[None]:
@@ -628,32 +646,58 @@ class _Supervisor:
     async def finish(self, *work: Coroutine[None, None, None]) -> None:
         """Wait for the work. Once the run is cancelled, only for a limited time."""
         now = asyncio.get_running_loop().time
-        if self.signal.cancelled:
-            # Only what is left to tell the extensions.
-            self._deadline = now() + HURRY_SECONDS
+        if work and self.signal.cancelled:
+            self._limit()
+            if self._deadline <= now() and not self._overtime:
+                # Once, to tell the extensions what became of the calls.
+                self._overtime = True
+                self._deadline = now() + HURRY_SECONDS
         running = {asyncio.create_task(item) for item in work}
-        while running and (self._deadline is None or now() < self._deadline):
+        while running and now() < self._deadline:
             try:
                 done, running = await asyncio.wait(
                     running,
-                    timeout=self._deadline and self._deadline - now(),
+                    timeout=None
+                    if self._deadline == math.inf
+                    else self._deadline - now(),
                     return_when=asyncio.FIRST_EXCEPTION,
                 )
             except asyncio.CancelledError:
-                self.signal._set()
-                wait = GRACE_SECONDS if self._deadline is None else HURRY_SECONDS
-                self._deadline = now() + wait
+                self._limit()
                 continue
             if self._failed(done):
-                self.signal._set()
-                self._deadline = self._deadline or now() + GRACE_SECONDS
+                self._limit()
         for task in running:
             task.cancel()
-        if running:
-            # Something that cleans up when it is cancelled gets a moment for that.
+        # A change to a file that has begun goes on after that, and its result counts.
+        changing = running & self.changes.keys()
+        await self._wait_for_changes(changing)
+        # What cleans up when it is cancelled gets a moment for that, and so do the
+        # handlers of a change that ended only now.
+        end = now() + HURRY_SECONDS
+        while running and now() < end:
             with suppress(asyncio.CancelledError):
-                done, _ = await asyncio.wait(running, timeout=HURRY_SECONDS)
+                done, running = await asyncio.wait(running, timeout=end - now())
                 self._failed(done)
+        for task in running & changing:
+            task.cancel()
+
+    async def _wait_for_changes(self, tasks: set[asyncio.Task[None]]) -> None:
+        for task in tasks:
+            while not self.changes[task].is_set():
+                with suppress(asyncio.CancelledError):
+                    await self.changes[task].wait()
+
+    def _limit(self) -> None:
+        """Set the signal and the deadline, which only ever moves closer.
+
+        The end of the event loop cancels us too, more than once, but only the caller of
+        the prompt can shorten the time.
+        """
+        self.signal._set()
+        seconds = HURRY_SECONDS if self._is_hurried() else GRACE_SECONDS
+        limit = asyncio.get_running_loop().time() + seconds
+        self._deadline = min(self._deadline, limit)
 
     def _failed(self, done: set[asyncio.Task[None]]) -> bool:
         errors = [task.exception() for task in done if not task.cancelled()]

@@ -1,11 +1,18 @@
 """What extensions can and cannot do once the run is cancelled."""
 
 import asyncio
+import os
+import signal
+import threading
+import time
+from contextlib import suppress
+from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_server import FakeServer, anthropic_reply, anthropic_tools
-from test_abort import HOW, recorded, results, stop
+from fake_server import FakeServer, anthropic_reply, anthropic_text, anthropic_tools
+from test_abort import HOW, recorded, results, started, stop
+from test_cli import PPI
 from test_extensions import ran
 from test_tools import text
 
@@ -15,6 +22,7 @@ from ppi import (
     ExtensionAPI,
     ExtensionContext,
     ToolContext,
+    ToolExecutionEnd,
     ToolResultEvent,
     ToolResultPatch,
     create_agent_session,
@@ -308,3 +316,219 @@ async def test_given_up_tool_does_not_reach_the_handlers(server: FakeServer) -> 
         await asyncio.sleep(0.01)
         assert [text(result) for result in results(session)] == ["Operation aborted"]
     assert not seen
+
+
+class SlowDisk:
+    """Holds the built-in changes to files at their last step."""
+
+    def __init__(self, monkeypatch: pytest.MonkeyPatch) -> None:
+        self.begun, self.goes_on = threading.Event(), threading.Event()
+        sync = os.fsync
+
+        def slow(descriptor: int) -> None:
+            self.begun.set()
+            self.goes_on.wait(20)
+            sync(descriptor)
+
+        monkeypatch.setattr(os, "fsync", slow)
+
+
+@pytest.mark.parametrize("hangs", [False, True])
+async def test_result_of_a_change_that_ends_late_reaches_extensions_once(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch, hangs: bool
+) -> None:
+    disk = SlowDisk(monkeypatch)
+    seen: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        async def handler(event: ToolResultEvent, ctx: ExtensionContext) -> Any:
+            seen.append(event["toolCallId"])
+            await asyncio.sleep(100 if hangs else 0)
+            return {"content": [{"type": "text", "text": "Checked"}]}
+
+        @pi.on("tool_execution_end")
+        def end(event: ToolExecutionEnd, ctx: ExtensionContext) -> None:
+            seen.append(event["type"] + event["toolCallId"])
+
+    write = {"content": "new"}
+    server.reply(
+        *anthropic_tools(
+            ("write", write | {"path": "first"}), ("write", write | {"path": "second"})
+        )
+    )
+    events: list[AgentEvent] = []
+    async with await create_agent_session(extensions=[extension]) as session:
+        session.subscribe(events.append)
+        prompt = asyncio.create_task(session.prompt("Go"))
+        try:
+            assert await asyncio.to_thread(disk.begun.wait, 5)
+            for _ in range(3):
+                prompt.cancel()
+                await asyncio.wait([prompt], timeout=0.15)
+            assert not prompt.done()
+        finally:
+            disk.goes_on.set()
+        with pytest.raises(asyncio.CancelledError):
+            await asyncio.wait_for(asyncio.shield(prompt), 2)
+        assert recorded(session)[-1]["stopReason"] == "aborted"
+        changed, waiting = results(session)
+    said = "Successfully wrote to first" if hangs else "Checked"
+    assert (text(changed), changed["isError"]) == (said, False)
+    assert (text(waiting), waiting["isError"]) == ("Operation aborted", True)
+    assert os.listdir() == ["first"]
+    assert seen.count("toolu_0") == 1
+    for call in ("toolu_0", "toolu_1"):
+        kinds = [event["type"] for event in events if event.get("toolCallId") == call]
+        assert kinds == ["tool_execution_start", "tool_execution_end"]
+        assert seen.count(f"tool_execution_end{call}") == 1
+    assert events[-1]["type"] == "agent_settled"
+
+
+async def test_tool_that_replaces_edit_can_be_given_up(server: FakeServer) -> None:
+    waiting, free = asyncio.Event(), asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        async def edit() -> None:
+            """Ignore every cancellation."""
+            waiting.set()
+            while not free.is_set():
+                with suppress(asyncio.CancelledError):
+                    await free.wait()
+
+    server.reply(*anthropic_tools(("edit", {})))
+    async with await create_agent_session(extensions=[extension]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await waiting.wait()
+        try:
+            await asyncio.wait_for(interrupt_twice(prompt), 1.5)
+        finally:
+            free.set()
+        assert [text(result) for result in results(session)] == ["Operation aborted"]
+
+
+async def test_cancelling_all_the_time_does_not_extend_the_wait_for_a_handler(
+    server: FakeServer,
+) -> None:
+    waiting = asyncio.Event()
+
+    def extension(pi: ExtensionAPI) -> None:
+        async def handler(event: object, ctx: ExtensionContext) -> None:
+            waiting.set()
+            await asyncio.sleep(100)
+
+        pi.on("tool_call")(handler)
+        pi.on("tool_execution_start")(handler)
+        pi.on("tool_execution_end")(handler)
+
+        @pi.register_tool(sequential=True)
+        async def slow() -> None:
+            """Never runs."""
+
+    server.reply(*anthropic_tools(*[("slow", {})] * 20))
+    async with await create_agent_session(extensions=[extension]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await waiting.wait()
+        loop = asyncio.get_running_loop()
+        began = loop.time()
+        while not prompt.done() and loop.time() - began < 5:
+            prompt.cancel()
+            await asyncio.wait([prompt], timeout=0.02)
+        assert loop.time() - began < 1
+        with pytest.raises(asyncio.CancelledError):
+            await prompt
+        assert len(results(session)) == 20
+
+
+def test_end_of_the_event_loop_leaves_an_extension_the_whole_time(
+    server: FakeServer,
+) -> None:
+    sessions: list[AgentSession] = []
+
+    async def ask(waiting: asyncio.Event) -> None:
+        def extension(pi: ExtensionAPI) -> None:
+            @pi.register_tool
+            async def slow() -> str:
+                """Need longer than after a second interrupt."""
+                waiting.set()
+                try:
+                    await asyncio.sleep(100)
+                except asyncio.CancelledError:
+                    await asyncio.sleep(0.4)
+                return "Saved"
+
+        async with await create_agent_session(extensions=[extension]) as session:
+            sessions.append(session)
+            await session.prompt("Go")
+
+    async def main() -> asyncio.Task[None]:
+        waiting = asyncio.Event()
+        prompt = asyncio.create_task(ask(waiting))
+        await waiting.wait()
+        return prompt
+
+    server.reply(*anthropic_tools(("slow", {})))
+    assert asyncio.run(main()).cancelled()
+    assert [text(result) for result in results(sessions[0])] == ["Saved"]
+
+
+@pytest.mark.parametrize("steps", range(8))
+async def test_no_tool_starts_a_moment_after_the_signal(
+    server: FakeServer, steps: int
+) -> None:
+    checked = asyncio.Event()
+    late: list[str] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def gate(event: object, ctx: ExtensionContext) -> None:
+            checked.set()
+
+        @pi.register_tool
+        async def loop(ctx: ToolContext) -> None:
+            """Run on the event loop."""
+            if ctx.signal.cancelled:
+                late.append("loop")
+
+    server.reply(*anthropic_tools(("loop", {}), ("bash", {"command": "sleep 5"})))
+    async with await create_agent_session(extensions=[extension]) as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        await checked.wait()
+        for _ in range(steps):
+            await asyncio.sleep(0)
+        await session.abort()
+        await prompt
+    assert not late
+
+
+STUCK_GATE = """
+import sys, time
+def extension(pi):
+    @pi.on("tool_call")
+    def gate(event, ctx):
+        print("stuck", file=sys.stderr, flush=True)
+        while True:
+            time.sleep(1)
+"""
+
+
+def test_forced_exit_keeps_the_answer_already_printed(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    (tmp_path / "gate.py").write_text(STUCK_GATE, encoding="utf-8")
+    start, *call = anthropic_tools(("bash", {"command": "touch ran"}))
+    server.reply(
+        start,
+        *anthropic_text(1, "Let me look"),
+        *call,
+    )
+    with started(PPI, "-e", tmp_path / "gate.py", "-p", "Go") as process:
+        assert process.stderr
+        assert process.stderr.readline() == b"stuck\n"
+        process.send_signal(signal.SIGINT)
+        time.sleep(0.05)
+        process.send_signal(signal.SIGINT)
+        output, _ = process.communicate(timeout=5)
+    assert (process.returncode, output) == (-signal.SIGINT, b"Let me look\n")
+    assert not ran()

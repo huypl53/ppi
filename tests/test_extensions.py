@@ -492,10 +492,16 @@ async def test_tool_registered_later_is_there_for_the_next_request(
     assert go.texts == ["Learned", "I see", "I see"]
     first, second, third = [request.body for request in server.requests]
     assert go.tool("read")["description"].startswith("Read the contents")
-    assert {tool["name"] for tool in first["tools"]} == {"read", "bash", "learn"}
+    assert {tool["name"] for tool in first["tools"]} == {
+        "read",
+        "bash",
+        "edit",
+        "write",
+        "learn",
+    }
     assert go.tool("read", 1)["description"] == "Read minds."
     assert {tool["name"] for tool in second["tools"]} == {
-        *("read", "bash", "learn", "wink")
+        *("read", "bash", "edit", "write", "learn", "wink")
     }
     assert "- wink: Wink" in second["system"]
     assert "- read: " not in second["system"]
@@ -802,7 +808,7 @@ async def test_extension_that_fails_to_load_is_named_and_left_out(
     assert expected in str(error)
     assert go.texts == ["fine"]
     names = [tool["name"] for tool in server.requests[0].body["tools"]]
-    assert names == ["read", "bash", "good"]
+    assert names == ["read", "bash", "edit", "write", "good"]
 
 
 def test_command_goes_on_if_an_extension_fails_later(server: FakeServer) -> None:

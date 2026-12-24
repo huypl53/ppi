@@ -108,7 +108,7 @@ async def test_shell_output_and_failure_reach_the_model(
 @pytest.mark.parametrize(
     ("name", "arguments", "expected"),
     [
-        ("grep", {}, "Tool grep not found. Available tools: read, bash"),
+        ("grep", {}, "Tool grep not found. Available tools: read, bash, edit, write"),
         ("read", {}, "'path' is a required property"),
         ("read", {"path": 5}, "path: 5 is not of type 'string'"),
         ("read", {"path": "a", "offset": True}, "offset: True is not of type 'number'"),
