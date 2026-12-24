@@ -71,6 +71,8 @@ class AssistantMessage(TypedDict):
     api: str
     provider: str
     model: str
+    responseModel: NotRequired[str]
+    """The model that answered, if the provider names another one than was asked for."""
     responseId: NotRequired[str]
     usage: Usage
     stopReason: Literal["pending", "stop", "length", "toolUse", "error"]
@@ -189,3 +191,11 @@ class SessionFileError(PpiError):
 
 class SessionClosedError(PpiError):
     """The session was used after it was closed, or closed during a prompt."""
+
+
+class SettingsError(PpiError):
+    """A setting, or ANTHROPIC_BASE_URL, that cannot be read or used."""
+
+
+class ModelNotFoundError(PpiError):
+    """A model name that fits no provider, or more than one."""
