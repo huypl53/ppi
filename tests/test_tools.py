@@ -9,7 +9,14 @@ import threading
 from pathlib import Path
 
 import pytest
-from fake_server import FakeServer, anthropic_reply, anthropic_tools
+from fake_server import (
+    MESSAGE_START,
+    FakeServer,
+    anthropic_block,
+    anthropic_reply,
+    anthropic_stop,
+    anthropic_tools,
+)
 from test_cli import PPI
 
 from ppi import (
@@ -124,6 +131,26 @@ async def test_failures_go_back_to_the_model(
     assert result["isError"]
     (block,) = server.requests[1].body["messages"][-1]["content"]
     assert (block["content"], block["is_error"]) == (text(result), True)
+
+
+async def test_arguments_that_are_not_text_are_an_error_result(
+    server: FakeServer,
+) -> None:
+    server.reply(
+        MESSAGE_START,
+        *anthropic_block(
+            0,
+            {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}},
+            {"type": "input_json_delta", "partial_json": None},
+        ),
+        *anthropic_stop("tool_use"),
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        (result,) = [m for m in session.messages if m["role"] == "toolResult"]
+    assert result["isError"]
+    assert "Invalid arguments" in text(result)
 
 
 async def test_optional_argument_may_be_null(server: FakeServer, project: Path) -> None:
