@@ -1,5 +1,6 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
+import asyncio
 import json
 import math
 import os
@@ -51,7 +52,10 @@ def api_key() -> str:
 async def stream(
     client: httpx.AsyncClient, key: str, model: str, messages: list[Message]
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
-    """Stream one reply. As in pi, a failure ends it with an "error" message."""
+    """Stream one reply. As in pi, a failure ends it with an "error" message.
+
+    Cancelling it ends it with an "aborted" message, which holds the reply so far.
+    """
     message: AssistantMessage = {
         "role": "assistant",
         "content": [],
@@ -64,6 +68,7 @@ async def stream(
     }
     started = False
     failure = None
+    aborted = False
     tool_input: list[str] = []
     try:
         usage: dict[str, int | None] = {}
@@ -142,10 +147,16 @@ async def stream(
             f"Anthropic sent an unexpected response: {error!r}. "
             "Check that ANTHROPIC_BASE_URL is an Anthropic-compatible API."
         )
+    except asyncio.CancelledError:
+        failure, aborted = "This operation was aborted", True
     if tool_input:
         message = _with_input(message, "".join(tool_input))
     if failure:
-        message = {**message, "stopReason": "error", "errorMessage": failure}
+        message = {
+            **message,
+            "stopReason": "aborted" if aborted else "error",
+            "errorMessage": failure,
+        }
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
@@ -297,8 +308,6 @@ def _to_anthropic(messages: list[Message]) -> list[dict[str, object]]:
     tool_results: list[dict[str, object]] = []
     for message in messages:
         if message["role"] == "system":
-            continue
-        if message["role"] == "assistant" and message["stopReason"] == "error":
             continue
         if message["role"] == "toolResult":
             # The results of one reply belong in one message.

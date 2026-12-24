@@ -4,6 +4,7 @@ import io
 import os
 import signal
 import sys
+import threading
 from importlib.metadata import version
 
 from ppi import AgentEvent, PpiError, create_agent_session
@@ -43,25 +44,44 @@ def main() -> int:
 
 
 async def _print_answer(prompt: str, *, persist: bool) -> int:
-    # Dying at once would leave the shell commands of the agent running.
+    # Dying at once would leave the shell commands of the agent running, and the end of
+    # the conversation unsaved.
     received: list[int] = []
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
+    assert task
 
-    def stop(number: int) -> None:
+    def stop(number: int, _: object) -> None:
         received.append(number)
-        if task:
-            task.cancel()
+        if len(received) == 2:
+            # Usually too late to matter, because the second cancel ends the prompt. But
+            # the event loop may be stuck, for example if nobody reads our output.
+            timer = threading.Timer(0.5, os._exit, [128 + number])
+            timer.daemon = True
+            timer.start()
+        loop.call_soon_threadsafe(task.cancel)
 
-    for number in (signal.SIGTERM, signal.SIGHUP):
-        # Under nohup the signal is ignored, and has to stay so.
-        if signal.getsignal(number) != signal.SIG_IGN:
-            loop.add_signal_handler(number, stop, number)
+    # Under nohup a signal is ignored, and has to stay so.
+    numbers = [
+        number
+        for number in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP)
+        if signal.getsignal(number) != signal.SIG_IGN
+    ]
+    # Not loop.add_signal_handler(), which does nothing while the event loop is stuck.
+    for number in numbers:
+        signal.signal(number, stop)
     try:
         return await _run_prompt(prompt, persist=persist)
     except asyncio.CancelledError:
-        if received:
-            return 128 + received[0]
-        raise
+        if not received:
+            raise
+    finally:
+        for number in numbers:
+            signal.signal(number, signal.SIG_DFL)
+    # Returning would first wait for the threads of tools that hang.
+    if received[0] == signal.SIGINT:
+        # As in pi. A shell script that runs us stops only if the signal ended us.
+        os.kill(os.getpid(), signal.SIGINT)
+    os._exit(128 + received[0])
 
 
 async def _run_prompt(prompt: str, *, persist: bool) -> int:
@@ -70,7 +90,7 @@ async def _run_prompt(prompt: str, *, persist: bool) -> int:
         await session.prompt(prompt)
         answer = session.messages[-1]
     if answer["role"] == "assistant":
-        if answer["stopReason"] == "error":
+        if answer["stopReason"] in ("error", "aborted"):
             print(answer.get("errorMessage"), file=sys.stderr)
             return 1
         if answer["stopReason"] == "length":

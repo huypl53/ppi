@@ -632,16 +632,21 @@ async def test_ending_a_prompt_early_ends_its_commands(
 
 
 async def test_call_without_a_result_does_not_block_the_next_prompt(
-    server: FakeServer, alive: Alive
+    server: FakeServer, project: Path
 ) -> None:
-    server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
+    server.reply(*anthropic_tools(("bash", {"command": "touch ran"})))
     server.reply(*anthropic_reply("Fine"))
     async with await create_agent_session() as session:
-        prompt = asyncio.create_task(session.prompt("Go"))
-        await asyncio.to_thread(alive.wait_until_up)
-        prompt.cancel()
-        with pytest.raises(asyncio.CancelledError):
-            await prompt
+
+        def listener(event: AgentEvent) -> None:
+            if event["type"] == "tool_execution_start":
+                raise ZeroDivisionError
+
+        unsubscribe = session.subscribe(listener)
+        with pytest.raises(ZeroDivisionError):
+            await session.prompt("Go")
+        unsubscribe()
+        assert not (project / "ran").exists()
         await session.prompt("Go on")
         assert session.last_assistant_text == "Fine"
     # The API refuses a conversation in which a call has no result.
@@ -662,10 +667,10 @@ async def test_call_without_a_result_does_not_block_the_next_prompt(
 
 @pytest.mark.parametrize(
     ("number", "status"),
-    [(signal.SIGINT, None), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
+    [(signal.SIGINT, -signal.SIGINT), (signal.SIGTERM, 143), (signal.SIGHUP, 129)],
 )
 def test_signal_to_the_command_ends_its_shell_commands(
-    server: FakeServer, alive: Alive, number: signal.Signals, status: int | None
+    server: FakeServer, alive: Alive, number: signal.Signals, status: int
 ) -> None:
     server.reply(*anthropic_tools(("bash", {"command": LINGER + "wait"})))
     # Tests started in the background ignore SIGINT, and ppi would inherit that.
@@ -681,6 +686,5 @@ def test_signal_to_the_command_ends_its_shell_commands(
             _, errors = process.communicate(timeout=10)
         finally:
             process.kill()
-    if status:
-        assert (process.returncode, errors) == (status, b"")
+    assert (process.returncode, errors) == (status, b"")
     alive.wait_until_gone()

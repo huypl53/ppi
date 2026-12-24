@@ -16,6 +16,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import BinaryIO
 
+from ppi._signal import CancelSignal
 from ppi._types import Message, Tool, ToolCall
 
 MAX_LINES = 2000
@@ -78,10 +79,12 @@ def check_arguments(call: ToolCall) -> dict[str, object]:
     return arguments
 
 
-async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
+async def run_tool(
+    name: str, arguments: dict[str, object], cwd: str, signal: CancelSignal
+) -> str:
     """Raises ToolError with what to tell the model if the tool fails."""
     try:
-        return await TOOLS[name].run(cwd, **arguments)
+        return await TOOLS[name].run(cwd, signal, **arguments)
     except ToolError:
         raise
     # Whatever goes wrong in a tool is for the model to read and work around.
@@ -90,9 +93,10 @@ async def run_tool(name: str, arguments: dict[str, object], cwd: str) -> str:
 
 
 def with_missing_results(messages: list[Message]) -> list[Message]:
-    """The conversation with a result for every call, which providers insist on.
+    """The conversation as providers accept it, with a result for every call.
 
-    A call has none if its prompt ended early, for example because it was cancelled.
+    A call has none if its prompt ended before the tools did, as in a crash. As in pi,
+    a failed or aborted answer is left out, and so are its calls, which never ran.
     """
     complete: list[Message] = []
     waiting: dict[str, ToolCall] = {}
@@ -116,18 +120,23 @@ def with_missing_results(messages: list[Message]) -> list[Message]:
             waiting.pop(message["toolCallId"], None)
         else:
             fill()
-        complete.append(message)
-        # A failed answer is not sent again, and neither are its calls.
-        if message["role"] == "assistant" and message["stopReason"] != "error":
+        if message["role"] == "assistant":
+            if message["stopReason"] in ("error", "aborted"):
+                continue
             for block in message["content"]:
                 if block["type"] == "toolCall":
                     waiting[block["id"]] = block
+        complete.append(message)
     fill()
     return complete
 
 
 async def _read(
-    cwd: str, path: str, offset: float | None = None, limit: float | None = None
+    cwd: str,
+    signal: CancelSignal,
+    path: str,
+    offset: float | None = None,
+    limit: float | None = None,
 ) -> str:
     if limit is not None and limit < 0:
         raise ToolError("Invalid limit: must not be negative")
@@ -142,6 +151,8 @@ async def _read(
     with await asyncio.to_thread(_open, cwd, path) as stream:
         # shortcut: holds each line whole, read it in pieces if gigabyte lines matter.
         while lines := await asyncio.to_thread(stream.readlines, 1 << 20):
+            if signal.cancelled:
+                raise ToolError("Operation aborted")
             ends_with_newline = lines[-1].endswith(b"\n")
             for line in lines:
                 if start <= count and (end is None or count < end) and not cut:
@@ -196,6 +207,7 @@ def _open(cwd: str, name: str) -> BinaryIO:
 
 async def _bash(
     cwd: str,
+    signal: CancelSignal,
     command: str,
     timeout: float | None = None,  # noqa: ASYNC109, the model sets it
 ) -> str:
@@ -217,24 +229,36 @@ async def _bash(
             loop.remove_reader(read_end)
             ended.set()
 
+    async def finish(process: Process) -> None:
+        await process.wait()
+        size = -1
+        while not ended.is_set() and size != output.size:
+            size = output.size
+            await _wait(ended)
+
     loop.add_reader(read_end, receive)
     starting = asyncio.create_task(_start_shell(command, cwd, write_end))
-    timed_out = ""
+    aborting = asyncio.create_task(signal.wait())
+    tasks: list[asyncio.Task[None]] = [aborting]
     finished = False
+    aborted = False
     try:
         try:
             # Shielded, so that a shell that has just started cannot be lost.
             process = await asyncio.shield(starting)
-            async with asyncio.timeout(timeout):
-                await process.wait()
-                size = -1
-                while not ended.is_set() and size != output.size:
-                    size = output.size
-                    await _wait(ended)
-            finished = True
-        except TimeoutError:
-            timed_out = f"Command timed out after {timeout} seconds"
+            finishing = asyncio.create_task(finish(process))
+            tasks.append(finishing)
+            await asyncio.wait(
+                tasks, timeout=timeout, return_when=asyncio.FIRST_COMPLETED
+            )
+            finished = finishing.done()
+            aborted = not finished and signal.cancelled
+        except asyncio.CancelledError:
+            # The event loop is shutting down, which ends every task at once.
+            aborted = True
         finally:
+            for task in tasks:
+                task.cancel()
             process = await starting
             status = process.returncode
             # As in pi, a command that ends by itself leaves its background processes
@@ -250,13 +274,21 @@ async def _bash(
                 alive = _kill_group(process.pid)
             if not finished:
                 await _wait(ended)
+    except asyncio.CancelledError:
+        # Given up while cleaning up, so nobody will read the result that names the file.
+        output.close()
+        output.delete()
+        raise
     finally:
         loop.remove_reader(read_end)
         os.close(read_end)
         output.close()
 
     text = output.text()
-    if timed_out:
+    if aborted:
+        raise ToolError(f"{text}\n\nCommand aborted" if text else "Command aborted")
+    if not finished:
+        timed_out = f"Command timed out after {timeout} seconds"
         if status is not None:
             timed_out += (
                 f". The shell itself exited with code {status}, but processes it left "
@@ -385,12 +417,16 @@ class _Output:
                 rest = rest[self._file.write(rest) :]
         except OSError as error:
             # Half a copy would pass for the full output.
-            path = self._saved.removeprefix("Full output: ")
+            self.delete()
+            self._fail(error)
+
+    def delete(self) -> None:
+        """Delete the full copy, if there is one."""
+        if self._file:
             self._file.close()
             self._file = None
             with suppress(OSError):
-                os.unlink(path)
-            self._fail(error)
+                os.unlink(self._saved.removeprefix("Full output: "))
 
     def _fail(self, error: OSError) -> None:
         self._saved = f"Could not save the full output: {error.strerror or error}"

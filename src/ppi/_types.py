@@ -73,7 +73,7 @@ class AssistantMessage(TypedDict):
     model: str
     responseId: NotRequired[str]
     usage: Usage
-    stopReason: Literal["pending", "stop", "length", "toolUse", "error"]
+    stopReason: Literal["pending", "stop", "length", "toolUse", "error", "aborted"]
     errorMessage: NotRequired[str]
     timestamp: int
 
@@ -155,6 +155,7 @@ class AgentEnd(TypedDict):
 
 class AgentSettled(TypedDict):
     type: Literal["agent_settled"]
+    aborted: bool
 
 
 type AgentEvent = (

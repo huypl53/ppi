@@ -1,8 +1,8 @@
 import asyncio
 import os
 import time
-from collections.abc import Callable
-from contextlib import aclosing
+from collections.abc import Callable, Generator
+from contextlib import aclosing, contextmanager
 from pathlib import Path
 from typing import Self
 
@@ -10,6 +10,7 @@ import httpx
 
 from ppi import _anthropic, _tools
 from ppi._session_file import SessionFile
+from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     AssistantMessage,
@@ -24,6 +25,12 @@ from ppi._types import (
 )
 
 type Listener = Callable[[AgentEvent], None]
+
+GRACE_SECONDS = 2.0
+"""How long tools may take to clean up and return once the run is cancelled."""
+
+HURRY_SECONDS = 0.1
+"""How long they get when the prompt is cancelled a second time."""
 
 
 async def create_agent_session(
@@ -59,6 +66,7 @@ class AgentSession:
         self._messages: list[Message] = []
         self._listeners: list[Listener] = []
         self._run: asyncio.Task[None] | None = None
+        self._signal = CancelSignal()
         self._closed = False
         # A model may think for minutes without sending anything.
         self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
@@ -112,37 +120,61 @@ class AgentSession:
         As in pi, a provider failure is not raised: the last message then has the
         stopReason "error" and an errorMessage. A message that cannot be saved raises
         SessionFileError, and is then not part of the conversation.
+
+        Cancelling the task that awaits this stops the run like `abort()`, and only then
+        raises CancelledError. Cancelling it again cuts the time for tools short.
         """
         if self._closed:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
-        if self._run:
+        if self._run and not self._run.done():
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
         key = _anthropic.api_key()
-        # Its own task, so that close() can stop the run without cancelling the caller.
-        self._run = asyncio.create_task(self._answer(text, key))
-        try:
-            await self._run
-        except asyncio.CancelledError:
-            caller = asyncio.current_task()
-            if self._closed and not (caller and caller.cancelling()):
-                raise SessionClosedError(
-                    "The session was closed during the prompt."
-                ) from None
-            raise
-        finally:
-            self._run = None
+        signal = self._signal = CancelSignal()
+        # Its own task, so that the run can record how it ended before the caller goes on.
+        run = self._run = asyncio.create_task(self._answer(text, key, signal))
+        cancelled = None
+        while not run.done():
+            try:
+                await asyncio.wait([run])
+            except asyncio.CancelledError as error:
+                if cancelled:
+                    run.cancel()
+                cancelled = error
+                self._stop()
+        failure = None if run.cancelled() else run.exception()
+        if cancelled:
+            raise cancelled from failure
+        if failure:
+            raise failure
+        if self._closed and signal.cancelled:
+            raise SessionClosedError("The session was closed during the prompt.")
+
+    async def abort(self) -> None:
+        """Stop a running prompt, and return once the agent has settled.
+
+        Tools get two seconds to clean up and return. As in pi, the prompt then returns
+        normally, and the last message has the stopReason "aborted".
+        """
+        self._stop()
+        if self._run:
+            await asyncio.wait([self._run])
 
     async def close(self) -> None:
         """Stop a running prompt and release the connections. Safe to repeat."""
         self._closed = True
-        if self._run:
-            self._run.cancel()
-            await asyncio.wait([self._run])
+        await self.abort()
         await self._client.aclose()
+
+    def _stop(self) -> None:
+        if self._run and not self._run.done() and not self._signal.cancelled:
+            self._signal.set()
+            # Not at once, because a run that has not started yet would never record
+            # the user's message.
+            asyncio.get_running_loop().call_soon(self._run.cancel)
 
     def _emit(self, event: AgentEvent) -> None:
         for listener in list(self._listeners):
@@ -157,7 +189,7 @@ class AgentSession:
         self._messages.append(message)
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str, key: str) -> None:
+    async def _answer(self, text: str, key: str, signal: CancelSignal) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -173,6 +205,10 @@ class AgentSession:
         self._emit({"type": "message_start", "message": user})
         self._record(user)
         while True:
+            if signal.cancelled and (run := asyncio.current_task()):
+                # As in pi, a run that ends during its tools ends with an empty answer.
+                # The provider gives up at its first wait, before it sends anything.
+                run.cancel()
             messages = _tools.with_missing_results(self._messages)
             stream = _anthropic.stream(self._client, key, self._model, messages)
             async with aclosing(stream):
@@ -183,24 +219,34 @@ class AgentSession:
                         self._emit(event)
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
-            if answer["role"] == "assistant" and answer["stopReason"] != "error":
-                results = await self._run_tools(answer)
+            assert answer["role"] == "assistant"
+            if answer["stopReason"] not in ("error", "aborted"):
+                results = await self._run_tools(answer, signal)
             self._emit({"type": "turn_end", "message": answer, "toolResults": results})
             if not results:
                 break
             self._emit({"type": "turn_start"})
         self._emit({"type": "agent_end", "messages": self._messages[start:]})
-        self._emit({"type": "agent_settled"})
+        aborted = answer["stopReason"] == "aborted"
+        self._emit({"type": "agent_settled", "aborted": aborted})
 
-    async def _run_tools(self, answer: AssistantMessage) -> list[ToolResultMessage]:
-        """Check the calls in order, run them together, record results in that order."""
+    async def _run_tools(
+        self, answer: AssistantMessage, signal: CancelSignal
+    ) -> list[ToolResultMessage]:
+        """Check the calls in order, run them together, record results in that order.
+
+        Once tools run, every call gets a result, also if the run is cancelled or a
+        subscriber fails.
+        """
         calls = [block for block in answer["content"] if block["type"] == "toolCall"]
         results: dict[int, ToolResultMessage] = {}
+        started: dict[int, float] = {}
         ready: list[tuple[int, str, dict[str, object]]] = []
 
-        def finish(
-            index: int, text: str, *, is_error: bool, duration: int | None = None
-        ) -> None:
+        def finish(index: int, text: str, *, is_error: bool) -> None:
+            if index in results:
+                # The tool returned after it was given up.
+                return
             call = calls[index]
             end: ToolExecutionEnd = {
                 "type": "tool_execution_end",
@@ -209,9 +255,6 @@ class AgentSession:
                 "result": {"content": [{"type": "text", "text": text}]},
                 "isError": is_error,
             }
-            if duration is not None:
-                end["durationMs"] = duration
-            self._emit(end)
             result: ToolResultMessage = {
                 "role": "toolResult",
                 "toolCallId": call["id"],
@@ -220,19 +263,22 @@ class AgentSession:
                 "isError": is_error,
                 "timestamp": time.time_ns() // 1_000_000,
             }
-            if duration is not None:
-                result["durationMs"] = duration
+            if index in started:
+                duration = round((time.perf_counter() - started[index]) * 1000)
+                end["durationMs"] = result["durationMs"] = duration
             results[index] = result
+            self._emit(end)
 
         async def run(index: int, name: str, arguments: dict[str, object]) -> None:
-            started = time.perf_counter()
+            if signal.cancelled:
+                return
+            started[index] = time.perf_counter()
             is_error = False
             try:
-                text = await _tools.run_tool(name, arguments, self._cwd)
+                text = await _tools.run_tool(name, arguments, self._cwd, signal)
             except _tools.ToolError as error:
                 text, is_error = str(error), True
-            duration = round((time.perf_counter() - started) * 1000)
-            finish(index, text, is_error=is_error, duration=duration)
+            finish(index, text, is_error=is_error)
 
         for index, call in enumerate(calls):
             self._emit(
@@ -255,17 +301,51 @@ class AgentSession:
                 finish(index, str(error), is_error=True)
             else:
                 ready.append((index, call["name"], arguments))
-        try:
-            async with asyncio.TaskGroup() as group:
-                for item in ready:
-                    group.create_task(run(*item))
-        except BaseExceptionGroup as failed:
-            # Only a subscriber can fail here, and its own exception is what we promise.
-            raise failed.exceptions[0] from None
+        # Only subscribers can fail here, and saving. The first failure is raised once the
+        # other results are recorded.
+        failures: list[BaseException] = []
+
+        @contextmanager
+        def keep_going() -> Generator[None]:
+            try:
+                yield
+            except Exception as error:  # noqa: BLE001
+                failures.append(error)
+
+        now = asyncio.get_running_loop().time
+        deadline: float | None = None
+        running = {asyncio.create_task(run(*item)) for item in ready}
+        while running and (deadline is None or now() < deadline):
+            try:
+                done, running = await asyncio.wait(
+                    running,
+                    timeout=None if deadline is None else deadline - now(),
+                    return_when=asyncio.FIRST_EXCEPTION,
+                )
+            except asyncio.CancelledError:
+                signal.set()
+                wait = GRACE_SECONDS if deadline is None else HURRY_SECONDS
+                deadline = now() + wait
+                continue
+            for task in done:
+                if not task.cancelled() and (error := task.exception()):
+                    failures.append(error)
+                    signal.set()
+                    deadline = deadline or now() + GRACE_SECONDS
+        for task in running:
+            task.cancel()
+        for index in range(len(calls)):
+            if index not in results:
+                with keep_going():
+                    finish(index, "Operation aborted", is_error=True)
         ordered = [results[index] for index in range(len(calls))]
         for result in ordered:
-            self._emit({"type": "message_start", "message": result})
-            self._record(result)
+            with keep_going():
+                self._emit({"type": "message_start", "message": result})
+            with keep_going():
+                self._record(result)
+        if failures:
+            raise failures[0]
         return ordered
 
 
