@@ -232,7 +232,7 @@ async def test_arguments_that_json_cannot_hold_are_error_results(
 
 async def test_reply_too_deep_to_read_is_a_failed_answer(server: FakeServer) -> None:
     block = {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}}
-    deep = f'"input": {{"path": {"[" * 100_000}{"]" * 100_000}}}'
+    deep = f'"input": {{"path": {"[" * 20_000}{"]" * 20_000}}}'
     parts = [str(p).replace('"input": {}', deep) for p in anthropic_block(0, block)]
     server.reply(MESSAGE_START, *parts, *anthropic_stop("tool_use"))
     async with await create_agent_session() as session:

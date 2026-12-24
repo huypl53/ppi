@@ -89,8 +89,8 @@ async def stream(
                     open_index = event["index"] if block else None
                     if block:
                         message = {**message, "content": [*message["content"], block]}
-                    if given := event["content_block"].get("input"):
-                        message = _with_input(message, json.dumps(given))
+                        if given := event["content_block"].get("input"):
+                            message = _with_input(message, json.dumps(given))
                 elif kind == "content_block_delta" and event["index"] == open_index:
                     # Replace, never mutate: subscribers may keep earlier messages.
                     *done, block = message["content"]
