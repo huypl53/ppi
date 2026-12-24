@@ -538,6 +538,65 @@ async def test_messages_while_nothing_runs(server: FakeServer) -> None:
         pi.append_entry("state")
 
 
+@pytest.mark.parametrize("when", ["idle", "session_start", "agent_settled"])
+@pytest.mark.parametrize("trigger", [False, True])
+async def test_second_message_waits_for_the_first_answer(
+    server: FakeServer, when: str, trigger: bool
+) -> None:
+    apis: list[ExtensionAPI] = []
+
+    def send() -> None:
+        (pi,) = apis
+        if trigger:
+            pi.send_message(message("one"), trigger_turn=True)
+            pi.send_message(message("two"), trigger_turn=True, deliver_as="followUp")
+        else:
+            pi.send_user_message("one", deliver_as="followUp")
+            pi.send_user_message("two", deliver_as="followUp")
+
+    def extension(pi: ExtensionAPI) -> None:
+        apis.append(pi)
+        if when != "idle":
+
+            @pi.on(cast(Any, when))
+            def handler(event: Any, ctx: ExtensionContext) -> None:
+                if len(server.requests) == (when == "agent_settled"):
+                    send()
+
+    before = ["Go", "Zero"] if when == "agent_settled" else []
+    for text in [*before[1:], "One", "Two"]:
+        server.reply(*anthropic_reply(text))
+    async with talk(extension) as it:
+        if before:
+            await it.session.prompt("Go")
+        elif when == "idle":
+            send()
+        await it.session.wait_for_idle()
+    assert [text for _, text in it.said] == [*before, "one", "One", "two", "Two"]
+    assert not it.errors
+
+
+async def test_second_message_steers_or_must_say_when(server: FakeServer) -> None:
+    apis: list[ExtensionAPI] = []
+    for text in ("One", "Two"):
+        server.reply(*anthropic_reply(text))
+    async with talk(apis.append) as it:
+        (pi,) = apis
+        pi.send_user_message("one")
+        pi.send_user_message("steer", deliver_as="steer")
+        pi.send_message(message("note"))
+        with pytest.raises(SessionBusyError, match="deliver_as"):
+            pi.send_user_message("lost")
+        await it.session.wait_for_idle()
+        # An `input` handler that takes the message leaves the agent idle.
+        pi.on("input")(lambda event, ctx: {"action": "handled"})
+        pi.send_user_message("handled")
+        await it.session.wait_for_idle()
+        pi.send_user_message("handled too")
+        await it.session.wait_for_idle()
+    assert [text for _, text in it.said] == ["one", "steer", "One", "note", "Two"]
+
+
 async def test_messages_of_session_start_and_agent_settled(server: FakeServer) -> None:
     server.reply(*anthropic_reply("One"))
     server.reply(*anthropic_reply("Two"))

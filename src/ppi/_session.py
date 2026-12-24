@@ -829,6 +829,7 @@ class AgentSession:
         try:
             run = self._begin(lambda: self._work(first))
         except PpiError as error:
+            self._is_active = False
             report(error)
         else:
             run.add_done_callback(
@@ -1046,7 +1047,6 @@ class AgentSession:
             raise TypeError(f"The message must be a string, not {text!r}")
         queued = _Queued(_user_message(text), deliver_as, extension)
         if not self._is_active:
-            queued.behavior = None
             self._start_with(queued)
         elif deliver_as:
             self._enqueue(queued)
@@ -1057,8 +1057,15 @@ class AgentSession:
             )
 
     def _start_with(self, queued: _Queued) -> None:
-        if self._closed or self._is_starting or self._is_running:
-            # The run that ends, or the session that starts, goes on with it.
+        if self._closed or self._is_running:
+            # The run that ends goes on with it. As in pi, each gets its own answer.
+            queued.behavior = "followUp"
+            self._enqueue(queued)
+            return
+        queued.behavior = None
+        # As in pi, what is sent from now on is steering or a follow-up.
+        self._is_active = True
+        if self._is_starting:
             self._enqueue(queued)
         else:
             self._begin_alone(queued)
@@ -1144,7 +1151,10 @@ class AgentSession:
     async def _work(self, first: _Queued) -> None:
         """All that a prompt leads to, until nothing is left to do."""
         try:
-            message = await self._input(first)
+            try:
+                message = await self._input(first)
+            finally:
+                self._is_active = False
             while True:
                 aborted = message is not None and await self._answer(message)
                 if aborted or self._signal.cancelled:
