@@ -238,6 +238,13 @@ class Models:
 
     def renewed(self, model: Model) -> Model:
         """The model as its provider has it now."""
+        if model.provider not in self._providers:
+            # A reload can take it away.
+            raise ModelNotFoundError(
+                f"The provider {model.provider!r} is gone since the last reload, so its "
+                f"model {model.id} cannot be used. Bring back the extension or setting "
+                "that adds it and reload, or choose another model."
+            )
         return self._model(model.provider, model.id)
 
     def _add_models(self, provider: str, settings: dict[str, object]) -> None:
@@ -312,15 +319,42 @@ def load_settings() -> dict[str, object]:
     """Read the user's settings, `~/.ppi/settings.json`. Without a file they are empty."""
     path = Path.home() / ".ppi" / "settings.json"
     try:
-        settings = json.loads(path.read_text(encoding="utf-8"))
-        Models(settings)
+        return _read_settings(path, {})
     except (FileNotFoundError, NotADirectoryError):
         return {}
+
+
+def project_settings(settings: dict[str, object], path: Path) -> dict[str, object]:
+    """The settings of the user, with those in the file of a project on top."""
+    try:
+        return _read_settings(path, settings)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        raise SettingsError(f"Could not use {path}: {error}") from error
+
+
+def _read_settings(path: Path, base: dict[str, object]) -> dict[str, object]:
+    try:
+        given = _object(json.loads(path.read_text(encoding="utf-8")), "The settings")
+        settings = _merged(base, given)
+        Models(settings)
+    except (FileNotFoundError, NotADirectoryError):
+        raise
     except RecursionError:
         raise SettingsError(f"Could not use {path}: it is nested too deeply.") from None
     except (OSError, ValueError, SettingsError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
     return settings
+
+
+def _merged(base: dict[str, object], given: dict[str, object]) -> dict[str, object]:
+    """As in pi, objects are merged, and all else is replaced, also lists."""
+    result = dict(base)
+    for name, value in given.items():
+        old = result.get(name)
+        if isinstance(old, dict) and isinstance(value, dict):
+            value = _merged(old, value)
+        result[name] = value
+    return result
 
 
 def _provider(

@@ -64,6 +64,10 @@ _Avoid_: Open, convert
 The user's approval for the agent to load **Extensions**, settings, skills and prompt templates supplied by a project directory.
 _Avoid_: Permission, sandbox
 
+**Reload**:
+Loading the settings and **Extensions** again in a running **Session**, to pick up edits. The conversation goes on with new instances of the **Extensions**.
+_Avoid_: Restart, refresh
+
 **Thinking Level**:
 How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
 _Avoid_: Effort, reasoning level, budget

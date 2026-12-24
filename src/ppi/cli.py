@@ -10,7 +10,7 @@ import traceback
 from collections.abc import Callable, Coroutine, Mapping
 from contextlib import suppress
 from functools import partial
-from importlib.metadata import EntryPoint, version
+from importlib.metadata import version
 from pathlib import Path
 from typing import TYPE_CHECKING, NoReturn, TextIO, get_args
 
@@ -21,6 +21,7 @@ from ppi import (
     FlagInfo,
     Model,
     PpiError,
+    ProjectInfo,
     SessionInfo,
     ThinkingLevel,
     Usage,
@@ -29,7 +30,8 @@ from ppi import (
     import_session,
     latest_session,
     list_sessions,
-    load_settings,
+    load_project_trust,
+    save_project_trust,
     session_info,
 )
 from ppi_launcher._managed import package_extensions
@@ -39,6 +41,9 @@ if TYPE_CHECKING:
 
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
+
+LISTED_FILES = 20
+"""How many files of a project are named, so that the question stays in view."""
 
 _FLAG = "flag "
 """What the names of extension flags begin with among the arguments."""
@@ -123,6 +128,11 @@ def main() -> int:
         help="load an extension from a Python file (can be repeated)",
     )
     parser.add_argument(
+        *("-a", "--approve"),
+        action="store_true",
+        help="load the extensions and settings of this project, for this run only",
+    )
+    parser.add_argument(
         "--mode",
         choices=["text", "json"],
         help="json answers the prompt like -p, and writes the events as JSON lines",
@@ -158,13 +168,10 @@ def main() -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     args, unknown = parser.parse_known_args()
-    extensions = [*args.extensions, *package_extensions()]
     if args.help:
-        if not extensions:
-            parser.print_help()
-            return 0
-        asyncio.run(_answer_and_exit(_help(parser, _reserve_stdout(), extensions)))
-    if not extensions or not unknown:
+        work = _help(parser, _reserve_stdout(), args.extensions, args.approve)
+        asyncio.run(_answer_and_exit(work))
+    if not (unknown and _may_have_flags(args)):
         _checked_prompt(parser, parser.parse_args())
     # Otherwise only the extensions can tell what is a flag, its value or the prompt.
     interactive = not args.print and args.mode != "json"
@@ -199,7 +206,8 @@ def main() -> int:
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
-                extensions=extensions,
+                extensions=args.extensions,
+                approve=args.approve,
                 as_json=args.mode == "json",
                 tools=args.tools,
                 thinking_level=args.thinking,
@@ -209,6 +217,15 @@ def main() -> int:
             )
         )
     )
+
+
+def _may_have_flags(args: argparse.Namespace) -> bool:
+    """Whether an extension may know an option that we do not."""
+    # The sessions of these can be of another directory, with extensions of its own.
+    if args.extensions or args.session or args.source or package_extensions():
+        return True
+    folders = (Path.home(), Path.cwd())
+    return any((folder / ".ppi" / "extensions").exists() for folder in folders)
 
 
 def _checked_prompt(
@@ -248,21 +265,85 @@ def _add_flags(parser: argparse.ArgumentParser, flags: list[FlagInfo]) -> None:
 async def _help(
     parser: argparse.ArgumentParser,
     answer: TextIO | None,
-    extensions: list[str | EntryPoint],
+    extensions: list[str],
+    approve: bool,
 ) -> int:
     def show(flags: list[FlagInfo]) -> NoReturn:
         _add_flags(parser, flags)
         _write(answer, parser.format_help())
         raise SystemExit(0)
 
-    # Never created, because it is only for the flags.
-    await create_agent_session(
-        persist=False,
-        extensions=extensions,
-        on_extension_error=lambda error: _report(str(error)),
-        flags=show,
-    )
+    try:
+        # Never created, because it is only for the flags.
+        await create_agent_session(
+            # The help must work with settings that are damaged.
+            settings={},
+            persist=False,
+            extensions=extensions,
+            on_extension_error=lambda error: _report(str(error)),
+            flags=show,
+            discover=True,
+            trust_project=approve or partial(_choose_trust, None),
+            packages=package_extensions(),
+        )
+    except PpiError as error:
+        _report(str(error))
+    _write(answer, parser.format_help())
     return 0
+
+
+async def _choose_trust(dialogs: "Dialogs | None", project: ProjectInfo) -> bool:
+    """Whether the user approves the project. Without a user, nobody is asked."""
+
+    def tell(text: str) -> None:
+        dialogs.notify(text, "warning") if dialogs else _report(text)
+
+    files = _list_files(project)
+    decision = None
+    try:
+        decision = load_project_trust(project.path)
+    except PpiError as error:
+        tell(str(error))
+    how = "To be asked, start ppi in a terminal without a prompt."
+    if decision is False:
+        how = "To be asked again, remove the decision from ~/.ppi/trust.json."
+    elif decision is None and dialogs:
+        decision = await dialogs.confirm(
+            f"Do you trust the project {_one_line(project.path, 1000)}?",
+            f"It wants to load these files:\n{files}\n"
+            "Extensions run with all the rights of your user account, and can import "
+            "more files. Settings can choose where your messages and API keys go. "
+            "Read them first. The answer is remembered, also for later changes to the "
+            "project and for the directories inside of it.",
+        )
+        how = "ppi will ask again."
+        if decision is not None:
+            try:
+                save_project_trust(project.path, decision)
+                how = "To be asked again, remove the decision from ~/.ppi/trust.json."
+            except PpiError as error:
+                tell(f"{error} So your answer only counts until ppi ends.")
+    if decision is True:
+        return True
+    tell(
+        f"The project {_one_line(project.path, 1000)} is not trusted, so ppi does not "
+        f"load:\n{files}\nUse --approve to load them for one run. {how}"
+    )
+    return False
+
+
+def _list_files(project: ProjectInfo) -> str:
+    """The files, each on a line of its own, whatever a hostile project calls them."""
+    lines = []
+    for path in project.resources[:LISTED_FILES]:
+        line = os.path.relpath(path, project.path)
+        target = os.path.realpath(path)
+        if target != str(path):
+            line += f" -> {target}"
+        lines.append(f"  {_one_line(line, 1000)}")
+    if hidden := len(project.resources) - len(lines):
+        lines.append(f"  and {hidden} more in {Path('.ppi', 'extensions')}")
+    return "\n".join(lines)
 
 
 async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
@@ -383,9 +464,9 @@ def _title(info: SessionInfo) -> str:
     return f"{time}  {_one_line(info.id)[:8]}  {_one_line(title)}"
 
 
-def _one_line(text: str) -> str:
+def _one_line(text: str, length: int = 80) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    return printable(" ".join(text[:500].split())[:80])
+    return printable(" ".join(text[: length * 6].split())[:length])
 
 
 def printable(text: str) -> str:
@@ -433,7 +514,8 @@ async def _print_answer(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str | EntryPoint],
+    extensions: list[str],
+    approve: bool,
     as_json: bool,
     tools: list[str] | None,
     thinking_level: ThinkingLevel | None,
@@ -514,6 +596,7 @@ async def _print_answer(
             persist=persist,
             show_usage=show_usage,
             extensions=extensions,
+            approve=approve,
             as_json=as_json,
             tools=tools,
             thinking_level=thinking_level,
@@ -552,7 +635,8 @@ async def _run_prompt(
     model: str | None,
     persist: bool,
     show_usage: bool,
-    extensions: list[str | EntryPoint],
+    extensions: list[str],
+    approve: bool,
     as_json: bool,
     tools: list[str] | None,
     thinking_level: ThinkingLevel | None,
@@ -562,7 +646,12 @@ async def _run_prompt(
     failed_commands: list[ExtensionError] = []
     answers: list[AssistantMessage] = []
 
+    is_started = False
+
     def report(error: ExtensionError) -> None:
+        if error.event is None and is_started:
+            # The reload fails with it, and the session does not go on without it.
+            raise error
         _report(str(error))
         if error.event is None:
             unloaded.append(error)
@@ -607,7 +696,6 @@ async def _run_prompt(
         unused[session_file] = session_file.stat().st_size
     async with await create_agent_session(
         model=model,
-        settings=load_settings(),
         persist=persist,
         session_file=session_file,
         extensions=extensions,
@@ -618,7 +706,11 @@ async def _run_prompt(
         on_event=write if as_json else None,
         ui=dialogs,
         flags=choose_flags,
+        discover=True,
+        trust_project=approve or partial(_choose_trust, dialogs),
+        packages=package_extensions(),
     ) as session:
+        is_started = True
         if unloaded:
             # As in pi. One of them may be the gate that the user relies on.
             return 1

@@ -56,13 +56,24 @@ class ExtensionUI(UserInterface):
     """
 
     def __init__(
-        self, user: UserInterface | None, signal: CancelSignal, turn: asyncio.Lock
+        self,
+        user: UserInterface | None,
+        signal: CancelSignal,
+        turn: asyncio.Lock,
+        statuses: set[str],
+        is_replaced: Callable[[], bool],
     ) -> None:
-        """`turn` is held while a dialog is open. All contexts of a session share it."""
+        """`turn` is held while a dialog is open. All contexts of a session share it.
+
+        They also share `statuses`, the keys of those in view. Nothing is shown any more
+        once a reload has replaced the extension.
+        """
         self._user = user or UserInterface()
         self._has_user = user is not None
         self._signal = signal
         self._turn = turn
+        self._statuses = statuses
+        self._is_replaced = is_replaced
         self._loop = asyncio.get_running_loop()
 
     def notify(self, message: str, type: NoticeType = "info") -> None:
@@ -75,7 +86,11 @@ class ExtensionUI(UserInterface):
     def set_status(self, key: str, text: str | None) -> None:
         if text is not None:
             _text(text, "The status")
-        self._tell(self._user.set_status, _text(key, "The key"), text)
+        self._tell(self._keep_status, _text(key, "The key"), text)
+
+    def _keep_status(self, key: str, text: str | None) -> None:
+        (self._statuses.discard if text is None else self._statuses.add)(key)
+        self._user.set_status(key, text)
 
     async def select(self, title: str, options: Sequence[str]) -> str | None:
         _text(title, "The title")
@@ -106,11 +121,16 @@ class ExtensionUI(UserInterface):
             is_here = asyncio.get_running_loop() is self._loop
         except RuntimeError:
             is_here = False
+
+        def tell() -> None:
+            if not self._is_replaced():
+                function(*args)
+
         if is_here:
-            function(*args)
+            tell()
         else:
             # Tools that are not async call this from their own thread.
-            self._loop.call_soon_threadsafe(function, *args)
+            self._loop.call_soon_threadsafe(tell)
 
     async def _ask[T](self, question: Callable[[], Awaitable[T | None]]) -> T | None:
         if asyncio.get_running_loop() is not self._loop:
@@ -118,7 +138,8 @@ class ExtensionUI(UserInterface):
                 "An extension opened a dialog in another thread, which is also where a "
                 "tool runs that is not async. Make the tool async."
             )
-        if not self._has_user or self._signal._ended.is_set():
+        is_over = self._signal._ended.is_set() or self._is_replaced()
+        if not self._has_user or is_over:
             # An extension that asks until it gets an answer must not block the event loop.
             await asyncio.sleep(0)
             return None

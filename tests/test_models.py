@@ -535,9 +535,10 @@ def test_command_uses_the_model_from_the_settings_or_the_option(
     server.reply(*openai_reply("Hello"))
     server.reply(*anthropic_reply("Hi"))
     result = run("-p", "Hi")
-    assert (result.returncode, result.stdout, result.stderr) == (0, "Hello\n", "")
+    assert (result.returncode, result.stdout) == (0, "Hello\n")
+    assert "is not trusted" in result.stderr
     result = run("--model", "anthropic/claude-sonnet-5-6", "-p", "Hi")
-    assert (result.returncode, result.stdout, result.stderr) == (0, "Hi\n", "")
+    assert (result.returncode, result.stdout) == (0, "Hi\n")
     assert [request.body["model"] for request in server.requests] == [
         *("local-1", "claude-sonnet-5-6")
     ]

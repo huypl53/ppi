@@ -1,0 +1,19 @@
+# Project Trust is bound to the directory, and libraries win over a project's modules
+
+A project can bring extensions and settings in its own `.ppi` directory. Both can take over the user's account or keys, so a cloned repository must not get them loaded by being opened. Until the user approves the project, ppi only lists these files, and reads or imports none.
+
+As in pi, the decision belongs to the path of the directory, without symbolic links, and also counts for the directories inside of it, where a closer decision wins. `~/.ppi/trust.json` holds the decisions, which only the user can write. A store that is damaged or cannot be read never means yes, and ppi does not overwrite it. Print and JSON mode never ask, and `--approve` holds for one run.
+
+The modules next to an extension become submodules of a module that belongs to this one load of it. So two extensions can each have a `helper`, a reload gets edited helpers, and nothing is added to `sys.path`. A plain `import json` in an extension gets the library, also with a `json.py` next to it, which only `from . import json` reaches. Python does the opposite for scripts, but an extension given with `-e` can lie in a directory that nobody has approved.
+
+After a failed reload, the command keeps the conversation but sends nothing to the model until a reload succeeds, because the extension that is missing may be the permission gate. This follows from the rule that ppi does not start with an extension that does not load.
+
+## Considered Options
+
+- **Binding the decision to the contents**, by a hash of the files: safer against a later `git pull`, but rejected because every edit would ask again, users would learn to say yes, and the files that an extension imports are not known before it runs. The question says that later changes are included.
+- **`sys.path` for helper modules**: rejected because a project could then replace any library that is imported later, for all of ppi, and two helpers with one name would collide.
+- **Keeping the old extensions when a new one does not load**: rejected because they have been told to end by then, and pi loads after that too. Settings are read before, so a mistake there changes nothing.
+
+## Consequences
+
+Trust is no sandbox, and does not cover what the model reads or runs in the project. Later kinds of project resources, such as instructions and skills, must be listed for the same question before they are read.
