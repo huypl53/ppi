@@ -26,6 +26,7 @@ from ppi_launcher._contents import (
     PROMPTS,
     SKILLS,
     contents,
+    declared,
     folder_of,
     wrong_value,
 )
@@ -81,9 +82,14 @@ def _check(
 
     Otherwise return what is wrong. The extensions are not started.
     """
+    distributed = list(distributions())
+    # First, because since Python 3.15 pydantic cannot be imported next to a wrong one.
+    for package in distributed:
+        if problem := _wrong_entry(package):
+            return problem
+
     import ppi.cli  # noqa: F401
 
-    distributed = list(distributions())
     packages: list[Installed] = []
     for source in sources:
         # A package that hangs is the last one that the user sees.
@@ -118,6 +124,19 @@ def _check(
     return None
 
 
+def _wrong_entry(package: Distribution) -> str | None:
+    problem = next(filter(None, map(wrong_value, declared(package))), None)
+    if not problem:
+        try:
+            _ = package.entry_points
+        except ValueError as error:
+            problem = f"This version of Python refuses an entry point: {error}."
+    return problem and (
+        f"The package {package.name} cannot be installed. {problem} It is declared in the "
+        "pyproject.toml of that package."
+    )
+
+
 def _problem(package: Distribution, wanted: Package) -> str | None:
     is_path = wanted.kind == "path"
     file = f"{wanted.source}/pyproject.toml" if is_path else "its pyproject.toml"
@@ -130,8 +149,6 @@ def _problem(package: Distribution, wanted: Package) -> str | None:
             'my-extension = "my_module:extension"'
         )
     for entry in found:
-        if problem := wrong_value(entry):
-            return f"{wanted.source} cannot be installed. {problem} Check {file}."
         if entry.group != EXTENSIONS:
             if problem := _missing(entry):
                 return (

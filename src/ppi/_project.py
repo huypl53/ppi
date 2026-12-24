@@ -42,6 +42,7 @@ from ppi_launcher._contents import (
     PROMPTS,
     SKILLS,
     contents,
+    declared,
     folder_of,
     wrong_value,
 )
@@ -219,12 +220,13 @@ class Resources:
 
 def _contents(package: str) -> list[EntryPoint]:
     try:
-        found = contents(distribution(package))
+        installed = distribution(package)
     except (PackageNotFoundError, ValueError) as error:
         raise PpiError(
             f"There is no package {package!r} in the environment of this program. Install "
             "it there, or use one that `find_packages` names."
         ) from error
+    found = declared(installed)
     if not found:
         raise PpiError(
             f"The package {package!r} provides nothing for ppi: it has no entry points for "
@@ -232,7 +234,7 @@ def _contents(package: str) -> list[EntryPoint]:
         )
     if problem := next(filter(None, map(wrong_value, found)), None):
         raise PpiError(f"The package {package!r} cannot be used. {problem}")
-    return found
+    return contents(installed)
 
 
 def _of_kind(resources: tuple[Resource, ...], kind: str) -> list[Path]:
