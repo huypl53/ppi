@@ -247,6 +247,41 @@ def test_a_command_a_flag_and_a_question(server: FakeServer) -> None:
     assert git("-C", "remote.git", "branch").split() == ["dev", "other"]
 
 
+def test_a_command_that_fails_and_a_question_without_a_user(server: FakeServer) -> None:
+    put("push.py", examples("docs/extensions.md", "python")[1])
+    done = run("-e", "push.py", "-p", "/push dev")
+    assert done.returncode == 1
+    assert "not a git repository" in done.stderr
+    server.reply(*anthropic_tools(("bash", {"command": "echo git push > ran"})))
+    server.reply(*anthropic_reply("Done"))
+    assert run("-e", "push.py", "-p", "Go").returncode == 0
+    (blocked,) = server.requests[-1].body["messages"][-1]["content"]
+    assert blocked["content"] == "The user has not approved this."
+    assert not Path("ran").exists()
+
+
+def test_the_inputs_of_the_built_in_tools(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("Hello"))
+    run("-p", "Hi")
+    declared = {}
+    for tool in server.requests[0].body["tools"]:
+        schema = tool["input_schema"]
+        names = {*schema["properties"]}
+        for value in schema["properties"].values():
+            names |= {*value.get("items", {}).get("properties", {})}
+        declared[tool["name"]] = (
+            names,
+            names - {*schema["properties"]} | {*schema["required"]},
+        )
+    text = (ROOT / "docs/reference/extensions.md").read_text("utf-8")
+    documented = {}
+    for name, inputs in re.findall(r"(?m)^\| `(\w+)` \| (.+) \|$", text):
+        required, _, optional = inputs.partition("optionally")
+        needed = {*re.findall(r"`(\w+)`", required)}
+        documented[name] = needed | {*re.findall(r"`(\w+)`", optional)}, needed
+    assert documented == declared
+
+
 async def test_an_extension_that_acts_on_its_own(server: FakeServer) -> None:
     repository("origin")
     put("own.py", examples("docs/reference/extensions.md", "python")[0])

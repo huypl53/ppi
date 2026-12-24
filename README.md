@@ -7,12 +7,13 @@ A small coding agent for the terminal, written in Python. You talk to a model th
 You need macOS or Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and an API key of Anthropic. For another service or a model on your own computer, see [how to choose a model](docs/first-use.md#choose-a-model).
 
 ```sh
-uv tool install ppi-agent
+git clone https://github.com/huypl53/ppi
+uv tool install ./ppi
 export ANTHROPIC_API_KEY=your-key
 ppi -p "Which files are in this directory?"
 ```
 
-The package is called `ppi-agent`, because `ppi` on PyPI is another project.
+`ppi` is not published yet, so you need access to this repository. Do not install `ppi` from PyPI: that is another project. This one is called `ppi-agent`.
 
 **Nothing asks before a command runs or a file changes**: the model can do whatever your user account can. [Sessions can contain secrets](docs/first-use.md#go-on-later), and [packages run with full access to your system](docs/packages.md).
 

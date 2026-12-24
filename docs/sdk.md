@@ -1,6 +1,6 @@
 # Use ppi in your program
 
-The command `ppi` is built on a Python library, which your program can use as well. Add it with `uv add ppi-agent`, and import `ppi`. The program needs the API key in the environment, as the command does.
+The command `ppi` is built on a Python library, which your program can use as well. Add it with `uv add ../ppi`, the path to your [clone](../README.md#start), and import `ppi`. The program needs the API key in the environment, as the command does.
 
 ## Ask, and show the answer
 
@@ -32,7 +32,7 @@ asyncio.run(main())
 
 - The agent works in the current directory with the same four tools as the command, and nothing asks before it uses them. `tools=["read"]` allows only some, and `tools=[]` none.
 - `prompt` returns once the agent is done. While it works, `steer` and `follow_up` queue a message, `abort` stops it, and a second `prompt` raises a `SessionBusyError`.
-- The session is saved like those of the command, and [can contain secrets](first-use.md#go-on-later). `persist=False` saves nothing. `session_file=` continues a file: `list_sessions` finds them, and `fork_session` and `import_session` make new ones.
+- The session is saved like those of the command, and [can contain secrets](first-use.md#go-on-later). `persist=False` saves nothing. `session_file=next(list_sessions()).path` continues the latest one of the current directory: `list_sessions()` is an iterator of `SessionInfo`, latest first. `fork_session` and `import_session` make new ones.
 - All errors that `ppi` raises on purpose are a `PpiError`.
 
 The docstrings of `create_agent_session` and `AgentSession` have the rest.

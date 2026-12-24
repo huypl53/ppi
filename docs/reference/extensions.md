@@ -148,29 +148,53 @@ def extension(pi: ExtensionAPI) -> None:
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
 
+## Inputs of the built-in tools
+
+What a `tool_call` handler finds in `event["input"]`:
+
+| Tool | Input |
+| --- | --- |
+| `read` | `path`, optionally `offset` with the first line, counted from 1, and `limit` with the number of lines |
+| `bash` | `command`, optionally `timeout` in seconds |
+| `edit` | `path`, and `edits` with a list of objects that have `oldText` and `newText` |
+| `write` | `path`, `content` |
+
+A `path` is as the model wrote it: absolute, starting with `~/`, or relative to `ctx.cwd`, also with `..` in it.
+
 ## Commands, flags and dialogs
 
 - `notify` and `set_status` do not wait for the user, and show nothing if there is none, as with `ppi -p`. A status stays in view until you set it to `None`.
 - `ctx.has_ui` tells whether a user is present, for example to give another reason.
 - Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting.
 - A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
-- `ppi -p "/push dev"` runs a command as well, and then waits for the agent if the command started it. The exit status is 1 if the command failed.
+- `ppi -p "/push dev"` runs a command as well, and then waits for the agent if the command started it. A command fails by raising an exception, and the exit status is then 1.
 - Flags are read once all extensions have loaded, so their values are there from `session_start` on. `ppi --help`, together with your `-e` options, lists them. A flag that no extension has is an error. Write a value that begins with a dash as `--remote=-x`: in `--remote -e.py`, `ppi` takes `-e.py` for its own option and runs that file, because it does not know the flag before the extensions have loaded. A session does not remember them.
 
-## What to know
+## Requests and changes
 
-When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
+- When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
+- What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
+- A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
 
-What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
+## When an extension fails
 
-`ppi` stops before it asks the model if an extension does not load. [An application decides that itself](../sdk.md#give-the-model-your-own-functions). An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt.
+- `ppi` stops before it asks the model if an extension does not load. [An application decides that itself](../sdk.md#give-the-model-your-own-functions).
+- An extension that fails later is reported, and the agent goes on.
+- A `tool_call` handler that fails blocks the call.
+- A tool reports a failure by raising an exception, whose text the model then gets, or by returning a `ToolResult` with `"isError": True`, which keeps its `details` and `usage`.
+- A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
 
-An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A tool reports a failure by raising an exception, whose text the model then gets, or by returning a `ToolResult` with `"isError": True`, which keeps its `details` and `usage`. A `tool_result` handler that fails or is interrupted lets the original result through, so do not count on one to keep secrets from the model.
+## Stopping
 
-A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
+- On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second.
+- When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal.
+- Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
+- A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.
 
-On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second. When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal. Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
+## Contexts, actions and output
 
-Only ppi creates `ExtensionContext`, `CommandContext` and `ToolContext`, and later versions may add fields to them. The actions of an extension work only on the event loop, and only until the session has closed. Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool. What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
-
-A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.
+- Only ppi creates `ExtensionContext`, `CommandContext` and `ToolContext`, and later versions may add fields to them.
+- The actions of an extension work only on the event loop, and only until the session has closed.
+- Handlers and tools run in tasks of their own, so a context variable that a gate sets does not reach the tool.
+- What an extension or a program that it starts prints goes to stderr, so that stdout holds only the answer. In a conversation it is shown above the prompt, and reading from stdin gives them nothing. If it comes faster than the terminal can show it, `ppi` drops the oldest lines and says how many.
+- An extension can start the agent in `session_start`. `ppi` lets it finish before it sends your prompt.

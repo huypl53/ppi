@@ -37,10 +37,10 @@ ppi -e my_extension.py -p "How many words does README.md have?"
 
 - The model is told the name of the function, its docstring and its type hints. Arguments that do not fit the types never reach your code.
 - To report a failure, raise an exception. The model gets its text.
-- There are 21 events, such as `session_start`, `input`, `tool_call`, `tool_result` and `agent_end`. The docstrings of `register_tool` and `on` tell what each one is for and may change:
+- There are 21 events, such as `session_start`, `input`, `tool_call`, `tool_result` and `agent_end`. The docstrings of `register_tool` and `on` tell what each one is for and may change. This shows them, in the directory where you [cloned `ppi`](../README.md#start):
 
 ```sh
-uvx --from ppi-agent python -m pydoc ppi.ExtensionAPI
+uvx --from ./ppi python -m pydoc ppi.ExtensionAPI
 ```
 
 ## Keep it
@@ -64,7 +64,9 @@ def extension(pi: ExtensionAPI) -> None:
         """Push a branch, or else the current one."""
         command = ["push", str(pi.get_flag("remote")), args or "HEAD"]
         result = await pi.exec("git", command, signal=ctx.signal)
-        ctx.ui.notify(result.stderr, "info" if result.code == 0 else "error")
+        if result.code != 0:
+            raise RuntimeError(result.stderr)
+        ctx.ui.notify(result.stderr)
 
     @pi.on("tool_call")
     async def gate(
@@ -84,7 +86,7 @@ def extension(pi: ExtensionAPI) -> None:
 ppi -e push.py --remote backup
 ```
 
-Now `/push` pushes to `backup`, and the agent has to ask you before it does. The question is a **dialog**, and `ctx.ui` also has `select`, `input`, `notify` and `set_status`.
+Now `/push` pushes to `backup`, and the agent has to ask you before it does. The question is a **dialog**, and `ctx.ui` also has `select`, `input`, `notify` and `set_status`. For their arguments, run the `pydoc` command from above with `ppi.UserInterface`.
 
 **No answer is `None`, and is not a "no".** You get it at once if there is no user, as with `ppi -p`, and also when the user closes the dialog with Ctrl-C or Escape, or the run ends. A permission gate must therefore allow a call only if `confirm` `is True`, or if `select` returned the very option that allows it.
 
@@ -95,4 +97,4 @@ Now `/push` pushes to `backup`, and the agent has to ask you before it does. The
 - A handler that is not `async` stops everything else while it runs, so it must be quick.
 - A gate that looks for a text such as `rm -rf` prevents accidents. It does not stop a model that writes the command in another way.
 
-[The reference](reference/extensions.md) has the rest: messages of your own, data in the session, other models and providers, reloads and what happens on Ctrl-C. An extension can also start [child sessions](reference/child-sessions.md).
+[The reference](reference/extensions.md) has the rest: the [inputs of the built-in tools](reference/extensions.md#inputs-of-the-built-in-tools), messages of your own, data in the session, other models and providers, reloads and what happens on Ctrl-C. An extension can also start [child sessions](reference/child-sessions.md).

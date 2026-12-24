@@ -39,14 +39,14 @@ The providers `anthropic` and `openai` are built in, and read their keys from `A
 
 ## Go on later
 
-Every conversation is saved as a session, a file in `~/.ppi/sessions/`:
+Every conversation is saved as a session:
 
 ```sh
 ppi -n "Fix the parser" -p "Which tests fail?"
 ppi -c -p "Fix the first one"
 ```
 
-`-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one. [More about sessions](reference/running.md#sessions).
+`-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one. The files are in `~/.ppi/sessions/`, in a subdirectory for each project, and `ls -t ~/.ppi/sessions/*/*.jsonl | head -1` names the newest. [More about sessions](reference/running.md#sessions).
 
 **A session can contain secrets**: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. Only your user account can read the files. Use `--no-session` to save nothing.
 

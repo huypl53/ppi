@@ -2,7 +2,7 @@
 
 What the model asked for and what really happened can differ, because extensions can change almost everything. So the session file also holds entries that tell what extensions did and what you approved. They have the type `custom` and the `customType` `ppi.audit`. The model never gets them, and pi keeps them and ignores them.
 
-The entries are in the order in which things happened. A change counts once the handler has returned, so it comes after what the handler asked you. With [jq](https://jqlang.org), you can read them from the file of a session, here `session.jsonl`:
+The entries are in the order in which things happened. A change counts once the handler has returned, so it comes after what the handler asked you. With [jq](https://jqlang.org), you can read them from [the file of a session](../first-use.md#go-on-later), here `session.jsonl`:
 
 ```sh
 # Everything, in order: when, what, which extension and which tool call
@@ -58,7 +58,19 @@ A [child session](child-sessions.md) has a record of its own, in its own file. W
 
 **A session can still contain secrets.** Dialogs of commands and all others are recorded with their title, message, options and answer, also what you type, so an extension must not ask for a password with `input`. A tool input that an extension changed is recorded with the secrets that it put in.
 
-The `sha256` tells whether the code was the same. For a file it is that of the file, as `shasum -a 256` prints it. For a function or another object that an application passes, it is that of the file that defines the function or the type of the object. Other modules that they import do not count, also not the helper modules next to a single file, so put an extension with helpers in a directory. For an extension that is a directory with an `__init__.py`, it covers all `.py` files in it and in its subdirectories, as for a package. For a package it covers all `.py` files of the outermost Python package with the extension, but not its other files or its dependencies: it is the hash of the list that `sha256sum` prints for them, sorted by path. For a built-in extension it covers its own file or directory, and the version is that of `ppi`. What links to other directories lead to is covered only if the extension had imported it from there. It is `null` if there is no file to read. For an extension from a file or a directory, it is that of the code that runs, also in a child session after the file was edited. Other files are read right after loading, and those of a package only the first time, because `ppi` runs the same code of it until it ends. An extension that could not be loaded is reported, but is not in the list. Nor does the session tell whether you trust the project: the list has the extensions in its `.ppi`, or not.
+The `sha256` tells whether the code was the same. What it covers depends on the extension:
+
+- A file: the file, as `shasum -a 256` prints it. Other modules that it imports do not count, also not helper modules next to it, so put an extension with helpers in a directory.
+- A directory with an `__init__.py`: all `.py` files in it and in its subdirectories. It is the hash of the list that `sha256sum` prints for them, sorted by path.
+- A package: the same for the outermost Python package with the extension, but not its other files or its dependencies.
+- A built-in extension: its own file or directory. The version is that of `ppi`.
+- A function or another object that an application passes: the file that defines the function or the type of the object.
+
+It is `null` if there is no file to read. What links to other directories lead to is covered only if the extension had imported it from there.
+
+For an extension from a file or a directory, it is the hash of the code that runs, also in a child session after the file was edited. Other files are read right after loading, and those of a package only the first time, because `ppi` runs the same code of it until it ends.
+
+An extension that could not be loaded is reported, but is not in the list. Nor does the session tell whether you trust the project: the list has the extensions in its `.ppi`, or not.
 
 **The record explains what happened, but it does not prove it.** Extensions run with the same rights as `ppi`, and can change the file or keep silent about what they do. The same is true for anybody who can write to your files.
 

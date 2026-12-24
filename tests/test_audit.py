@@ -22,6 +22,7 @@ from real_pi import run_pi
 from test_cli import PPI, run
 from test_compaction import TOO_LONG, history
 from test_extensions import ran
+from test_resume import conversation
 from test_sessions import read_all
 
 from ppi import (
@@ -973,13 +974,15 @@ def test_pi_goes_on_with_an_audited_session(
 ) -> None:
     copy = tmp_path / "copy.jsonl"
     shutil.copy(tell_a_story(server), copy)
+    ours = conversation(server)
     before = copy.read_bytes()
     server.reply(*anthropic_reply("Welcome"))
     args = (*pi, tmp_path / "project", server, "--session", str(copy), "-p", "Pi here")
     assert run_pi(*args) == "Welcome\n"
     assert copy.read_bytes().startswith(before)
-    body = json.dumps(server.requests[-1].body)
-    assert "Pi here" in body and "ppi.audit" not in body and "tool_blocked" not in body
+    # All that ppi sent, and nothing of the audit.
+    theirs = [turn for turn in conversation(server) if turn[0] != "system"]
+    assert theirs == [*ours, ("assistant", "Done"), ("user", "Pi here")]
 
 
 # What an extension must not be able to do to the record

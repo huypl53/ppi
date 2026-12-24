@@ -17,7 +17,8 @@ from test_guides import ROOT, examples, git, shell
 from test_interactive import opened
 from test_manage_packages import commit, done, environments, index, publish
 from test_packages import UV, cache, make_package, offline, ppi_home, settings, wheels
-from wheels import agent_wheel, put_package, wheel_again
+from test_resume import conversation
+from wheels import put_package, wheel_again
 
 __all__ = ["cache", "index", "offline", "ppi_home", "wheels"]
 
@@ -26,13 +27,29 @@ pytestmark = pytest.mark.timeout(180)
 SAMPLE = ROOT / "examples" / "ppi-dependency-check"
 PYPROJECT = '[project]\nname = "mine"\nversion = "1"\ndependencies = ["httpx>=2"]\n'
 MISFIT = "These dependencies do not fit:\nhttpx>=2: 1.0 is installed"
+UNCHECKED = "Nothing was checked: pyproject.toml has no static project.dependencies."
+
+
+def environment_with_httpx(about: str = "version_info = 3.12.12") -> Path:
+    """`about` is a line of pyvenv.cfg, by default as uv writes it."""
+    put(".venv/pyvenv.cfg", f"home = /usr/bin\n{about}\nprompt = mine\n")
+    return put_package(Path(".venv/lib/python3.12/site-packages"), "httpx", {}, "")
 
 
 def test_from_installation_to_the_first_answer(
     server: FakeServer, tmp_path: Path, index: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     """As a user without Python, a checkout or anything of ours."""
-    agent_wheel(index, "0.1.0")
+    checkout = tmp_path / "checkout"
+    shutil.copytree(
+        ROOT / "src", checkout / "src", ignore=shutil.ignore_patterns("__pycache__")
+    )
+    for name in ("pyproject.toml", "README.md"):
+        shutil.copy(ROOT / name, checkout)
+    commit(checkout)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{checkout}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/huypl53/ppi")
     monkeypatch.setenv("UV_PYTHON", sys.executable)
     for name in [name for name in os.environ if name.startswith("XDG_")]:
         monkeypatch.delenv(name)
@@ -40,6 +57,9 @@ def test_from_installation_to_the_first_answer(
     tools.mkdir()
     for name in ("uv", "uvx"):
         (tools / name).symlink_to(UV.with_name(name))
+    git_found = shutil.which("git")
+    assert git_found
+    (tools / "git").symlink_to(git_found)
     path = f"{tmp_path / 'home' / '.local' / 'bin'}:{tools}:/usr/bin:/bin"
 
     server.reply(*anthropic_reply("None"))
@@ -79,22 +99,15 @@ def test_the_sample_package(
     tmp_path: Path,
     index: Path,
     ppi_home: Path,
-    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wheel_again(index, distribution("packaging"))
-    # What the guide clones is this checkout.
-    copy = tmp_path / "copy"
     shutil.copytree(
         SAMPLE,
-        copy / "examples" / SAMPLE.name,
+        Path("ppi", "examples", SAMPLE.name),
         ignore=shutil.ignore_patterns("__pycache__"),
     )
-    commit(copy)
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{copy}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/huypl53/ppi")
     put("pyproject.toml", PYPROJECT)
-    put_package(Path(".venv/lib/python3.12/site-packages"), "httpx", {}, "")
+    environment_with_httpx()
 
     server.reply(*anthropic_reply("Hello"))
     assert run("--no-session", "-p", "Hi").returncode == 0
@@ -159,7 +172,9 @@ def test_the_sample_package(
             "All dependencies fit (1).",
         ),
         ('dependencies = ["missing-one>1"]', "missing-one>1: not installed"),
-        ("", "All dependencies fit (0)."),
+        ("dependencies = []", "All dependencies fit (0)."),
+        ("[tool.poetry.dependencies]\nhttpx = '>=2'", UNCHECKED),
+        ("dynamic = ['dependencies']", UNCHECKED),
         ('dependencies = ["=1"]', "Expected"),
         ("dependencies = [", "Invalid value"),
     ],
@@ -167,7 +182,7 @@ def test_the_sample_package(
 async def test_what_the_sample_package_says(
     server: FakeServer, pyproject: str, result: str
 ) -> None:
-    put_package(Path(".venv/lib/python3.12/site-packages"), "httpx", {}, "")
+    environment_with_httpx()
     text = f"[project]\nname = 'mine'\n{pyproject}\n"
     server.reply(
         *anthropic_tools(("write", {"path": "pyproject.toml", "content": text}))
@@ -178,6 +193,48 @@ async def test_what_the_sample_package_says(
     (written,) = server.requests[1].body["messages"][-1]["content"]
     assert not written["is_error"]
     assert result in json.dumps(written["content"])
+
+
+@pytest.mark.parametrize("about", ["version_info = 3.12.12", "version = 3.12.12"])
+def test_the_sample_package_uses_the_python_of_the_project(
+    server: FakeServer, about: str
+) -> None:
+    """As `uv venv` and as `python -m venv` tell it."""
+    site = environment_with_httpx(about)
+    # As an interrupted installation leaves it.
+    (site / "broken-1.0.dist-info").mkdir()
+    needs = [
+        "a; python_full_version < '3.12.13'",
+        "b; python_full_version < '3.12.12'",
+        "c; python_version == '3.12'",
+        "broken",
+    ]
+    put("pyproject.toml", f"[project]\ndependencies = {needs}\n")
+    assert checked(server) == (
+        "These dependencies do not fit:\n"
+        'a; python_full_version < "3.12.13": not installed\n'
+        'c; python_version == "3.12": not installed\n'
+        "broken: not installed"
+    )
+
+
+def test_the_sample_package_without_anything_to_check(server: FakeServer) -> None:
+    assert checked(server) == f"There is no pyproject.toml in {Path.cwd()}."
+    put("pyproject.toml", PYPROJECT)
+    missing = f"There is no virtual environment in {Path.cwd()}/.venv."
+    assert checked(server) == missing
+    environment_with_httpx("version = unknown")
+    assert "does not tell the version of Python" in checked(server)
+
+
+def checked(server: FakeServer) -> str:
+    """What the model gets from the tool."""
+    server.reply(*anthropic_tools(("check_dependencies", {})))
+    server.reply(*anthropic_reply("Done"))
+    extension = SAMPLE / "src" / "ppi_dependency_check" / "__init__.py"
+    assert run("-e", str(extension), "-p", "Go").returncode == 0
+    (result,) = server.requests[-1].body["messages"][-1]["content"]
+    return result["content"]
 
 
 def test_the_other_commands_of_the_guide(
@@ -229,7 +286,7 @@ def test_pi_goes_on_with_sessions_of_extensions(
     wheel_again(index, distribution("packaging"))
     done("install", shutil.copytree(SAMPLE, tmp_path / "sample"))
     put("pyproject.toml", PYPROJECT)
-    put_package(Path(".venv/lib/python3.12/site-packages"), "httpx", {}, "")
+    environment_with_httpx()
     task = ("subagent", {"agent": "general", "task": "Find main"})
     check = ("check_dependencies", {})
     replies = [
@@ -247,11 +304,14 @@ def test_pi_goes_on_with_sessions_of_extensions(
     sessions = Path.home() / ".ppi" / "sessions"
     (parent,) = sessions.glob("*/*.jsonl")
     (child,) = sessions.glob("*/*/*.jsonl")
-    expected = {
-        parent: ["Look around", "In main.py", MISFIT.splitlines()[1], "You stopped"],
-        child: ["Find main", "In main.py"],
+    # All that ppi sent, with the last answer, and nothing of the audit.
+    assert "You stopped" in str(conversation(server)) and len(server.requests) == 5
+    ours = {
+        parent: [*conversation(server), ("assistant", "Finished")],
+        child: [*conversation(server, 1), ("assistant", "In main.py")],
     }
-    for path, texts in expected.items():
+    assert ours[child][0] == ("user", "Find main")
+    for path, turns in ours.items():
         copy = tmp_path / path.name
         shutil.copy(path, copy)
         before = path.read_bytes()
@@ -261,6 +321,5 @@ def test_pi_goes_on_with_sessions_of_extensions(
         assert copy.read_bytes().startswith(before)
         assert path.read_bytes() == before
         assert entries(copy)[-1]["message"]["content"][0]["text"] == "Welcome"
-        body = json.dumps(server.requests[-1].body["messages"])
-        assert all(text in body for text in [*texts, "Pi here"])
-        assert "ppi.audit" not in body
+        theirs = [turn for turn in conversation(server) if turn[0] != "system"]
+        assert theirs == [*turns, ("user", "Pi here")]

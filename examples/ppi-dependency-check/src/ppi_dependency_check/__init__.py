@@ -1,5 +1,6 @@
 """Tells whether the virtual environment of a project fits its pyproject.toml."""
 
+import re
 import tomllib
 from importlib.metadata import distributions
 from pathlib import Path
@@ -17,18 +18,32 @@ from ppi import (
 
 
 def check(project: Path) -> str:
-    """Compare `dependencies` in pyproject.toml with what is installed in .venv."""
-    with (project / "pyproject.toml").open("rb") as file:
-        declared = tomllib.load(file).get("project", {}).get("dependencies", [])
+    """Compare `project.dependencies` with what is installed in .venv."""
+    config = project / "pyproject.toml"
+    if not config.is_file():
+        raise FileNotFoundError(f"There is no pyproject.toml in {project}.")
+    with config.open("rb") as file:
+        declared = tomllib.load(file).get("project", {}).get("dependencies")
+    if declared is None:
+        # Poetry can have them elsewhere, and a build backend can compute them.
+        return "Nothing was checked: pyproject.toml has no static project.dependencies."
     folder = next(project.glob(".venv/lib/python*/site-packages"), None)
     if not folder:
         raise FileNotFoundError(f"There is no virtual environment in {project}/.venv.")
+    # The Python of the project, because ppi can run with another one.
+    about = project / ".venv" / "pyvenv.cfg"
+    # uv writes version_info, and venv version.
+    line = r"(?m)^version(?:_info)? *= *((\d+\.\d+)\.\d+\w*)"
+    found = re.search(line, about.read_text("utf-8"))
+    if not found:
+        raise ValueError(f"{about} does not tell the version of Python.")
+    python = {"python_full_version": found[1], "python_version": found[2]}
     installed = {
-        canonicalize_name(found.name): found.version
-        for found in distributions(path=[str(folder)])
+        canonicalize_name(one.name): one.version
+        for one in distributions(path=[str(folder)])
+        # An interrupted installation can leave an empty directory.
+        if one.read_text("METADATA")
     }
-    # That of the project, because ppi can run with another one.
-    python = {"python_version": folder.parent.name.removeprefix("python")}
     wanted = [Requirement(text) for text in declared]
     wanted = [one for one in wanted if not one.marker or one.marker.evaluate(python)]
     problems = []
@@ -46,12 +61,12 @@ def check(project: Path) -> str:
 def extension(pi: ExtensionAPI) -> None:
     @pi.register_tool
     def check_dependencies(ctx: ToolContext) -> str:
-        """Check whether .venv has the dependencies that pyproject.toml declares."""
+        """Check whether .venv fits project.dependencies, without extras and groups."""
         return check(Path(ctx.cwd))
 
     @pi.register_command("deps")
     def deps(args: str, ctx: ExtensionContext) -> None:
-        """Check whether .venv has the dependencies that pyproject.toml declares."""
+        """Check whether .venv fits project.dependencies, without extras and groups."""
         ctx.ui.notify(check(Path(ctx.cwd)))
 
     @pi.on("tool_result")

@@ -7,6 +7,7 @@ What the guide on [first use](../first-use.md) leaves out.
 The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choose-a-model):
 
 - `openai` uses OpenAI's Responses API, and every other provider chat completions. `"api": "openai-responses"` or `"api": "openai-completions"` in a provider chooses the other one. OpenAI is asked to store nothing.
+- `ANTHROPIC_BASE_URL` in the environment sends the requests and the key for `anthropic` to another address, such as a proxy. It wins over the settings, but not over an address that an extension gives.
 - `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
 - An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero.
 
