@@ -130,9 +130,7 @@ async def test_next_prompt_sends_the_conversation_with_its_thinking(
             {"type": "signature_delta", "signature": "signed"},
         ),
         *anthropic_block(1, {"type": "redacted_thinking", "data": "secret"}),
-        *anthropic_block(
-            2, {"type": "future_block", "input": {"a": 1}}, {"type": "future_delta"}
-        ),
+        *anthropic_block(2, {"type": "future_block"}, {"type": "future_delta"}),
         sse({"type": "ping"}),
         *anthropic_text(3, "Hello"),
         *anthropic_stop(),

@@ -230,6 +230,24 @@ async def test_arguments_that_json_cannot_hold_are_error_results(
         json.loads(line, parse_constant=refuse)
 
 
+async def test_input_of_an_unknown_block_does_not_touch_the_call_before_it(
+    server: FakeServer, project: Path
+) -> None:
+    (project / "notes.txt").write_text("Buy milk\n", encoding="utf-8")
+    call_ = {"type": "tool_use", "id": "toolu_0", "name": "read"}
+    server.reply(
+        MESSAGE_START,
+        *anthropic_block(0, {**call_, "input": {"path": "notes.txt"}}),
+        *anthropic_block(1, {"type": "future_block", "input": {"path": "gone.txt"}}),
+        *anthropic_stop("tool_use"),
+    )
+    server.reply(*anthropic_reply("Done"))
+    async with await create_agent_session(persist=False) as session:
+        await session.prompt("Go")
+        (result,) = [m for m in session.messages if m["role"] == "toolResult"]
+    assert text(result) == "Buy milk\n"
+
+
 async def test_reply_too_deep_to_read_is_a_failed_answer(server: FakeServer) -> None:
     block = {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}}
     deep = f'"input": {{"path": {"[" * 20_000}{"]" * 20_000}}}'
