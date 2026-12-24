@@ -165,9 +165,10 @@ class SessionFile:
     From then on it is locked until `close()`.
     """
 
-    def __init__(self, path: Path, cwd: str) -> None:
+    def __init__(self, path: Path, cwd: str, header: Entry) -> None:
         self.path = path
         self.cwd = cwd
+        self.header = header
         self.lost_lines = 0
         self._descriptor: int | None = None
         self._size = 0
@@ -178,7 +179,7 @@ class SessionFile:
     @classmethod
     def new(cls, cwd: str) -> "SessionFile":
         path, header = _new_session(cwd)
-        file = cls(path, cwd)
+        file = cls(path, cwd, json.loads(header))
         file._unsaved = header
         return file
 
@@ -214,7 +215,7 @@ class SessionFile:
                     f"{path} has version {stored.version} of the format, and ppi never "
                     "rewrites a session. Import it, and continue the copy."
                 )
-            file = cls(path, _directory(stored))
+            file = cls(path, _directory(stored), stored.header)
             file._ids = set(stored.by_id())
             file._leaf = stored.leaf()
             branch = [entry for _, entry in stored.branch(file._leaf)]

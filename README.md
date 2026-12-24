@@ -36,6 +36,8 @@ The default model is Claude Opus 5.6. Choose another one with `--model provider/
 - `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
 - An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero.
 
+`--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
+
 `--usage` shows the tokens and cost after the answer. Project settings are not read yet.
 
 As in pi, nothing asks before a command runs or a file changes: the model can do whatever your user account can. A process that a command leaves in the background, such as a server, keeps running when the command ends, and also when `ppi` does: stop it yourself, or ask the model to. A command that times out or is interrupted is killed with everything it started. Output that is too long for the model is saved in full to a `ppi-bash-*.log` file in the temporary directory, which only you can read.
@@ -49,6 +51,19 @@ Every conversation is saved as a session in `~/.ppi/sessions/`, in pi's own file
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
 Ctrl-C stops the agent. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. As in pi, a process that a command started in a session of its own, for example with `setsid`, is not stopped.
+
+## Use from other programs
+
+```sh
+ppi --mode json --tools read,bash --append-system-prompt "Only report, change nothing." "Find the bug"
+```
+
+`--mode json` answers one prompt, like `-p`. The first line of stdout is the header of the session, with its `id`, and every other line one event, in pi's format: `message_end` has a whole message, and `message_update` the next piece of the text. An event can come on a line of many megabytes. Warnings and errors go to stderr. As with `-p`, the exit status is 1 if there is no complete answer.
+
+- `--tools` allows only the tools that it names, those of extensions as well, and `--no-tools` none. Extensions cannot turn on others. It is no sandbox: `bash` can also write files, and an extension can do anything.
+- `--append-system-prompt` adds text to the system prompt, and can be repeated. It does not read files, so use `"$(cat rules.md)"` for one.
+
+The session does not remember these two: give them again when you continue it. `create_agent_session` has the same options, and `on_event` for all that happens from the start.
 
 It is published as `ppi-agent`, because an unrelated project owns the name `ppi` on PyPI. Contributors and coding agents should start with [AGENTS.md](AGENTS.md).
 

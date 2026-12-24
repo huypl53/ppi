@@ -344,4 +344,10 @@ async def test_nothing_is_discovered_or_installed(
         "max_tokens": 128000,
         "stream": True,
         "messages": [{"role": "user", "content": [{"type": "text", "text": "Hi"}]}],
+        "thinking": {
+            "type": "adaptive",
+            "display": "summarized",
+            "block_binding": {"prefix_mismatch_behavior": "drop_block"},
+        },
+        "output_config": {"effort": "medium"},
     }

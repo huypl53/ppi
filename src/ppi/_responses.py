@@ -28,6 +28,7 @@ from ppi._types import (
     MessageUpdate,
     TextContent,
     ThinkingContent,
+    ThinkingLevel,
     ToolCall,
     Usage,
 )
@@ -44,6 +45,7 @@ async def stream(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
@@ -67,7 +69,9 @@ async def stream(
     arguments: dict[int, str] = {}
     """The JSON text of each tool call, by its position in the content."""
     try:
-        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
+        async with aclosing(
+            _events(client, key, model, level, messages, prepare)
+        ) as replies:
             # Read past the last event to the end, so that the connection is reused.
             async for event in replies:
                 kind = event.get("type")
@@ -182,6 +186,7 @@ def _events(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
@@ -207,9 +212,11 @@ def _events(
         limit = output_limit(model.max_tokens, model.context_window, messages)
         # The API refuses less.
         request["max_output_tokens"] = max(16, limit)
-    if model.has_reasoning_summary:
-        request["reasoning"] = {"summary": "auto"}
+    if level != "off":
+        request["reasoning"] = {"effort": level, "summary": "auto"}
         request["include"] = ["reasoning.encrypted_content"]
+    elif model.is_known:
+        request["reasoning"] = {"effort": "none"}
     return events(
         client,
         model.provider,
@@ -380,7 +387,7 @@ def _reasoning(signature: str | None, model: Model) -> dict[str, Any] | None:
         and isinstance(summary, list)
         and all(isinstance(part, dict) for part in summary)
         # OpenAI does not store the item. Compatible servers may not encrypt it.
-        and (item.get("encrypted_content") or not model.has_reasoning_summary)
+        and (item.get("encrypted_content") or not model.is_known)
     )
     return item if is_valid else None
 

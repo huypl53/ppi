@@ -26,12 +26,12 @@ from ppi._types import (
     MessageEnd,
     MessageStart,
     MessageUpdate,
+    ThinkingContent,
+    ThinkingLevel,
     ToolCall,
     Usage,
 )
 
-# shortcut: OpenRouter's reasoning_details and other opaque reasoning are not kept, add
-# them when a provider needs them back, which matters most between tool calls.
 REASONING_FIELDS = ("reasoning_content", "reasoning", "reasoning_text")
 """Where servers put the reasoning, which the API itself does not define."""
 
@@ -64,6 +64,7 @@ async def stream(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
@@ -84,8 +85,11 @@ async def stream(
     started = False
     finish_reason = None
     calls: list[_Call] = []
+    details: list[dict[str, Any]] = []
     try:
-        async with aclosing(_chunks(client, key, model, messages, prepare)) as chunks:
+        async with aclosing(
+            _chunks(client, key, model, level, messages, prepare)
+        ) as chunks:
             # Read past the finish reason to the end: the usage comes after it.
             async for chunk in chunks:
                 if error := chunk.get("error"):
@@ -111,6 +115,11 @@ async def stream(
                         if text and isinstance(text, str):
                             message = _append_thinking(message, text, name)
                             break
+                    for part in delta.get("reasoning_details") or []:
+                        if isinstance(part, dict):
+                            if not _thinking(message):
+                                message = _append_thinking(message, "", "")
+                            _add_detail(details, part)
                     if text := delta.get("content"):
                         if not isinstance(text, str):
                             raise ProviderError(
@@ -149,7 +158,7 @@ async def stream(
         message = {**message, "stopReason": "error", "errorMessage": failure}
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
-    message = _with_calls(message, calls)
+    message = _with_details(_with_calls(message, calls), details)
     if not started:
         yield {"type": "message_start", "message": message}
     yield {"type": "message_end", "message": message}
@@ -159,6 +168,7 @@ def _chunks(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
@@ -181,6 +191,12 @@ def _chunks(
         )
         name = "max_tokens" if old_name else "max_completion_tokens"
         request[name] = output_limit(model.max_tokens, model.context_window, messages)
+    # shortcut: services with a parameter of their own, such as z.ai and Together, ignore
+    # or refuse this one, add theirs when somebody needs a level there.
+    if level != "off":
+        request["reasoning_effort"] = level
+    elif model.is_known:
+        request["reasoning_effort"] = "none"
     return events(
         client,
         model.provider,
@@ -214,6 +230,53 @@ def _append_thinking(
             {"type": "thinking", "thinking": text, "thinkingSignature": name}
         )
     return {**message, "content": content}
+
+
+def _thinking(message: AssistantMessage) -> list[ThinkingContent]:
+    return [block for block in message["content"] if block["type"] == "thinking"]
+
+
+def _add_detail(details: list[dict[str, Any]], part: dict[str, Any]) -> None:
+    """Add what OpenRouter sends of the reasoning, by pi's rule.
+
+    It wants whole details back, but streams text in parts, and the signature after it.
+    """
+    names = {"reasoning.text": "text", "reasoning.summary": "summary"}
+    if name := names.get(str(part.get("type"))):
+        text = part.get(name)
+        part = {**part, name: text if isinstance(text, str) else ""}
+        last = details[-1] if details else {}
+        indexes = {last.get("index"), part.get("index")} - {None}
+        if last.get("type") == part["type"] and len(indexes) < 2:
+            known = {
+                key: value for key, value in last.items() if value not in (None, "")
+            }
+            details[-1] = {**part, **known, name: last[name] + part[name]}
+            return
+    details.append(part)
+
+
+def _with_details(
+    message: AssistantMessage, details: list[dict[str, Any]]
+) -> AssistantMessage:
+    """As in pi, they take the place of the signature."""
+    if not details:
+        return message
+    content = list(message["content"])
+    place = content.index(first := _thinking(message)[0])
+    signature = json.dumps(details, ensure_ascii=False, separators=(",", ":"))
+    content[place] = {**first, "thinkingSignature": signature}
+    return {**message, "content": content}
+
+
+def _details(thinking: ThinkingContent) -> list[dict[str, Any]]:
+    """Those in the signature. None if it is something else, as a session file may hold."""
+    try:
+        details = json.loads(thinking.get("thinkingSignature") or "[]")
+    except (ValueError, RecursionError):
+        return []
+    is_valid = isinstance(details, list) and all(isinstance(d, dict) for d in details)
+    return details if is_valid else []
 
 
 def _add_call_part(
@@ -354,10 +417,11 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
                 reply["tool_calls"] = calls
             if is_deepseek:
                 reply["reasoning_content"] = ""
-            thinking = [b for b in message["content"] if b["type"] == "thinking"]
-            if thinking:
+            if thinking := _thinking(message):
                 signature = thinking[0].get("thinkingSignature")
-                if signature in REASONING_FIELDS:
+                if details := _details(thinking[0]):
+                    reply["reasoning_details"] = details
+                elif signature in REASONING_FIELDS:
                     reply[signature] = "\n".join(b["thinking"] for b in thinking)
             result.append(reply)
     return result

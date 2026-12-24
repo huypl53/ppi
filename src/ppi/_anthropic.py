@@ -29,6 +29,7 @@ from ppi._types import (
     MessageUpdate,
     TextContent,
     ThinkingContent,
+    ThinkingLevel,
     ToolCall,
     Usage,
 )
@@ -42,6 +43,7 @@ async def stream(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | MessageEnd]:
@@ -64,7 +66,9 @@ async def stream(
     try:
         usage: dict[str, int | None] = {}
         open_index = None
-        async with aclosing(_events(client, key, model, messages, prepare)) as replies:
+        async with aclosing(
+            _events(client, key, model, level, messages, prepare)
+        ) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
                 kind = event["type"]
@@ -139,6 +143,7 @@ def _events(
     client: httpx.AsyncClient,
     key: str,
     model: Model,
+    level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
@@ -166,12 +171,26 @@ def _events(
             }
             for tool in tools
         ]
+    headers = {"x-api-key": key, "anthropic-version": "2026-10-21"}
+    if level != "off":
+        # shortcut: models before Claude 4.6 refuse this, add their token budgets when
+        # somebody still needs a level for one of them.
+        thinking: dict[str, object] = {"type": "adaptive", "display": "summarized"}
+        request["output_config"] = {"effort": level}
+        if model.is_known:
+            # A signature is only valid for the prompt, tools and messages that came
+            # before it. All of them can change, and the API would refuse the request.
+            thinking["block_binding"] = {"prefix_mismatch_behavior": "drop_block"}
+            headers["anthropic-beta"] = "thinking-binding-controls-2026-08-01"
+        request["thinking"] = thinking
+    elif model.is_known:
+        request["thinking"] = {"type": "disabled"}
     return events(
         client,
         "Anthropic",
         key,
         f"{address(model)[0].rstrip('/')}/v1/messages",
-        {"x-api-key": key, "anthropic-version": "2026-10-21"},
+        headers,
         request,
         prepare,
     )

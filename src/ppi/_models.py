@@ -19,6 +19,7 @@ from ppi._types import (
     ModelNotFoundError,
     SettingsError,
     TextContent,
+    ThinkingLevel,
     Usage,
 )
 
@@ -58,9 +59,9 @@ class Model:
     """Or "openai-responses" or "anthropic-messages"."""
 
     @property
-    def has_reasoning_summary(self) -> bool:
-        """Whether it can be asked for one, which other models may answer with an error."""
-        return self.provider == "openai" and self.id in _TABLE["openai"]
+    def is_known(self) -> bool:
+        """Whether it is in the built-in table, so that its way of thinking is known."""
+        return self.id in _TABLE.get(self.provider, {})
 
     @property
     def address_setting(self) -> str:
@@ -122,6 +123,9 @@ _TABLE: dict[str, dict[str, _Limits]] = {
         "gpt-6-luna": _gpt(0.1, 0.5, 0.01, 0.125),
     },
 }
+
+# Copied from there as well. The others always think. All take the levels from "low" on.
+_CAN_ANSWER_WITHOUT_THINKING = ("claude-haiku-5-5", "gpt-6.1-terra", "gpt-6-luna")
 
 # Each is also what a model of that provider is when nothing else is known about it.
 _PROVIDERS = {
@@ -323,6 +327,9 @@ def cost(
     model: Model, input_: int, output: int, cache_read: int, cache_write: int
 ) -> Cost:
     """What a request cost in USD, or zero if the prices are not known."""
+    if not math.isfinite(input_ + output + cache_read + cache_write):
+        # Python reads NaN and Infinity, but neither a session nor JSON mode can hold them.
+        raise ValueError("it reports a usage that is not a number")
     if model.cost is None:
         return {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
     rates: Rates = model.cost
@@ -344,6 +351,25 @@ def cost(
         "cacheWrite": parts["cacheWrite"],
         "total": sum(parts.values()),
     }
+
+
+def usable_level(
+    model: Model, level: ThinkingLevel, *, is_chosen: bool
+) -> ThinkingLevel:
+    """The level to ask the model for, if this one is wanted.
+
+    As in pi, it is the next higher one if the model does not have this one, and "off" for
+    an unknown model unless the user chose a level: many servers refuse to be asked.
+    """
+    if not model.is_known:
+        if not is_chosen:
+            return "off"
+        has_level = level != "minimal" or model.api != "anthropic-messages"
+    else:
+        has_level = level not in ("off", "minimal") or (
+            level == "off" and model.id in _CAN_ANSWER_WITHOUT_THINKING
+        )
+    return level if has_level else "low"
 
 
 def total_usage(usages: Iterable[Usage]) -> Usage:

@@ -5,6 +5,9 @@ from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
 from pydantic import ConfigDict, Field, with_config
 
+ThinkingLevel = Literal["off", "minimal", "low", "medium", "high", "xhigh", "max"]
+"""How much a model is asked to think before it answers, from little to much."""
+
 
 class TextContent(TypedDict):
     type: Literal["text"]
@@ -17,6 +20,7 @@ class ThinkingContent(TypedDict):
     type: Literal["thinking"]
     thinking: str
     thinkingSignature: NotRequired[str]
+    """What the provider needs back with it, in a form of its own."""
     redacted: NotRequired[bool]
 
 

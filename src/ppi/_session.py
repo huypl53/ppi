@@ -9,7 +9,7 @@ from collections.abc import Callable, Coroutine, Generator, Mapping, Sequence
 from contextlib import aclosing, contextmanager, suppress
 from dataclasses import dataclass
 from pathlib import Path
-from typing import Any, Literal, Self, cast
+from typing import Any, Literal, Self, cast, get_args
 
 import httpx
 
@@ -31,7 +31,14 @@ from ppi._contract import (
 )
 from ppi._extensions import AgentStartChanges, Extension, ExtensionHost, Notice
 from ppi._http import api_key
-from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
+from ppi._models import (
+    Model,
+    Models,
+    for_model,
+    total_usage,
+    usable_level,
+    with_unique_ids,
+)
 from ppi._session_file import SessionFile, current_directory
 from ppi._signal import CancelSignal
 from ppi._types import (
@@ -51,6 +58,7 @@ from ppi._types import (
     SessionBusyError,
     SessionClosedError,
     SystemMessage,
+    ThinkingLevel,
     ToolCall,
     ToolExecutionEnd,
     ToolExecutionStart,
@@ -93,6 +101,10 @@ async def create_agent_session(
     session_file: str | os.PathLike[str] | None = None,
     extensions: Sequence[Extension | str | os.PathLike[str]] = (),
     on_extension_error: Callable[[ExtensionError], None] = _log_error,
+    tools: Sequence[str] | None = None,
+    thinking_level: ThinkingLevel | None = None,
+    append_system_prompt: str = "",
+    on_event: Listener | None = None,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -109,7 +121,27 @@ async def create_agent_session(
     left out, and the session works without it. `on_extension_error` is told about that,
     and about every later failure. If it raises, creating the session or the prompt fails
     with that exception. By default the error is logged.
+
+    With `tools`, the model can only ever use the tools with these names, whatever
+    extensions turn on. Each must exist once the extensions have started. An empty list
+    allows none. Like `append_system_prompt`, this is not remembered when the session is
+    continued later.
+
+    `thinking_level` is "medium" by default, or what the continued session used last. The
+    `thinking_level` of the session tells which one the model really gets: the next higher
+    one if it does not have this one. A model that ppi does not know is asked to think only
+    if you choose a level.
+
+    `on_event` subscribes before the extensions start. See `AgentSession.subscribe`.
     """
+    if thinking_level not in (None, *get_args(ThinkingLevel)):
+        raise ValueError(
+            f"thinking_level must be one of {', '.join(get_args(ThinkingLevel))}, not "
+            f"{thinking_level!r}"
+        )
+    if isinstance(tools, str):
+        raise TypeError("tools must be a list of names, not one string")
+    options = _Options(tools, thinking_level, append_system_prompt, on_event)
     models = Models(settings or {})
     chosen = None if model is None else models.find(model)
     if session_file is None:
@@ -117,7 +149,7 @@ async def create_agent_session(
         cwd = current_directory()
         host = await _load(extensions, on_extension_error, cwd)
         file = SessionFile.new(cwd) if persist else None
-        return await _started(AgentSession(chosen, models, cwd, file, host))
+        return await _started(AgentSession(chosen, models, cwd, file, host, options))
     if not persist:
         raise PpiError("A session that continues a file is saved: use persist=True.")
     file, entries, branch = SessionFile.open(session_file)
@@ -133,7 +165,7 @@ async def create_agent_session(
                 ) from None
         chosen = chosen or models.default()
         host = await _load(extensions, on_extension_error, file.cwd)
-        session = AgentSession(chosen, models, file.cwd, file, host, restored)
+        session = AgentSession(chosen, models, file.cwd, file, host, options, restored)
         return await _started(session)
     except BaseException:
         file.close()
@@ -174,6 +206,16 @@ class _Queued:
     """The one that sent it, if it was not the user."""
 
 
+@dataclass
+class _Options:
+    """What `create_agent_session` passes on."""
+
+    tools: Sequence[str] | None
+    thinking_level: ThinkingLevel | None
+    append_system_prompt: str
+    on_event: Listener | None
+
+
 class AgentSession:
     """One conversation. Get one from `create_agent_session`, and close it after use."""
 
@@ -184,6 +226,7 @@ class AgentSession:
         cwd: str,
         file: SessionFile | None,
         extensions: ExtensionHost,
+        options: _Options,
         restored: Restored | None = None,
     ) -> None:
         restored = restored or Restored()
@@ -199,15 +242,26 @@ class AgentSession:
                 provider=model.provider,
                 modelId=model.id,
             )
-        if file and restored.thinking_level != "medium":
-            # shortcut: requests leave the level out, and "medium" is what the default
-            # model then uses, but not every other one. Record the level that is sent
-            # when it can be chosen (ticket 21).
-            file.append("thinking_level_change", save=False, thinkingLevel="medium")
+        level = options.thinking_level
+        if not level and restored.thinking_level in get_args(ThinkingLevel):
+            level = cast(ThinkingLevel, restored.thinking_level)
+            is_same = restored.model == f"{model.provider}/{model.id}"
+            self._is_level_chosen = is_same
+        else:
+            self._is_level_chosen = level is not None
+        self._wanted_level: ThinkingLevel = level or "medium"
+        self._level = usable_level(
+            model, self._wanted_level, is_chosen=self._is_level_chosen
+        )
+        if file and restored.thinking_level != self._level:
+            file.append("thinking_level_change", save=False, thinkingLevel=self._level)
+        self._header = (file or SessionFile.new(cwd)).header
+        self._append_system_prompt = options.append_system_prompt
         self._extensions = extensions
         extensions.session = self
         self._tools: dict[str, RegisteredTool] = {}
         """Those that the model was told about."""
+        self._allowed = None if options.tools is None else frozenset(options.tools)
         self._inactive: set[str] = set()
         self._messages = restored.messages
         self._usage = restored.usage
@@ -218,7 +272,7 @@ class AgentSession:
         self._after_turn: list[CustomMessage] = []
         self._forced_prompt: str | None = None
         """What extensions send instead of the system prompt, until the agent settles."""
-        self._listeners: list[Listener] = []
+        self._listeners = [options.on_event] if options.on_event else []
         self._run: asyncio.Task[None] | None = None
         self._is_starting = True
         self._is_active = False
@@ -245,6 +299,22 @@ class AgentSession:
         users about that, also after `set_model`.
         """
         return self._model
+
+    @property
+    def thinking_level(self) -> ThinkingLevel:
+        """How much the model is asked to think. It can change with `set_model`.
+
+        If ppi does not know the model, "off" leaves that to the server.
+        """
+        return self._level
+
+    @property
+    def header(self) -> dict[str, object]:
+        """What identifies the session, with its `id` and `cwd`: the first line of its file.
+
+        A session that is not saved has one as well.
+        """
+        return dict(self._header)
 
     @property
     def usage(self) -> Usage:
@@ -307,7 +377,8 @@ class AgentSession:
         """Call `listener` with every event, and return a function that stops it.
 
         An exception in a listener ends the prompt and is raised from it. What extensions
-        do in `session_start` happens before anyone can subscribe: see `messages`.
+        do in `session_start` happens before that: to hear of it too, pass `on_event` to
+        `create_agent_session`.
         """
         self._listeners.append(listener)
 
@@ -440,6 +511,12 @@ class AgentSession:
                 modelId=model.id,
             )
         self._model, self._key = model, key
+        level = usable_level(model, self._wanted_level, is_chosen=self._is_level_chosen)
+        if self._file and level != self._level:
+            self._file.append(
+                "thinking_level_change", save=self._file.exists, thinkingLevel=level
+            )
+        self._level = level
 
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
@@ -494,6 +571,13 @@ class AgentSession:
         if self._signal.cancelled:
             # The supervisor took note of it and went on.
             raise asyncio.CancelledError
+        # Only now, because extensions may register tools when they start.
+        available = {**_tools.TOOLS, **self._extensions.tools()}
+        if unknown := sorted((self._allowed or set()) - available.keys()):
+            raise PpiError(
+                f"There is no tool named {', '.join(map(repr, unknown))}. Choose from: "
+                f"{', '.join(available)}."
+            )
         self._is_starting = False
         if self._steering:
             self._begin_alone(self._steering.pop(0))
@@ -690,7 +774,11 @@ class AgentSession:
             )
 
     def _all_tools(self) -> dict[str, RegisteredTool]:
-        return {**_tools.TOOLS, **self._extensions.tools()}
+        return {
+            name: tool
+            for name, tool in {**_tools.TOOLS, **self._extensions.tools()}.items()
+            if self._allowed is None or name in self._allowed
+        }
 
     def _active_tools(self) -> dict[str, RegisteredTool]:
         return {
@@ -838,7 +926,7 @@ class AgentSession:
                 # The provider gives up at its first wait, before it sends anything.
                 run.cancel()
             # Read together, so that no other provider gets the key after a switch.
-            model, key = self._model, self._key
+            model, key, level = self._model, self._key, self._level
             provider = PROVIDERS[model.api]
             system = request_system_message(self._messages)
             if self._forced_prompt is not None:
@@ -846,7 +934,9 @@ class AgentSession:
             context = [system, *map(for_provider, others)]
             context = with_user_first(_tools.with_missing_results(context))
             context = for_model(context, model)
-            stream = provider.stream(self._client, key, model, context, self._prepare)
+            stream = provider.stream(
+                self._client, key, model, level, context, self._prepare
+            )
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
@@ -928,7 +1018,7 @@ class AgentSession:
         wanted: SystemMessage = {
             "role": "system",
             "content": "",
-            "sections": _prompt_sections(self._cwd, tools),
+            "sections": _prompt_sections(self._cwd, tools, self._append_system_prompt),
             "toolsAdded": [tool.declaration for tool in tools.values()],
             "timestamp": _now(),
         }
@@ -1321,7 +1411,7 @@ def _key(model: Model) -> str:
 
 
 def _prompt_sections(
-    cwd: str, tools: dict[str, RegisteredTool]
+    cwd: str, tools: dict[str, RegisteredTool], addendum: str
 ) -> dict[str, str | None]:
     snippets = [
         f"- {name}: {tool.snippet}" for name, tool in tools.items() if tool.snippet
@@ -1346,5 +1436,6 @@ def _prompt_sections(
         + "\n\nAdditional tools may be "
         "available.\n</tools>",
         "rules": f"<rules>\n{listed}\n</rules>",
+        **({"addendum": f"<addendum>\n{addendum}\n</addendum>"} if addendum else {}),
         "cwd": f"<cwd>\n{cwd}\n</cwd>",
     }

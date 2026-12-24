@@ -377,7 +377,10 @@ async def test_another_model_goes_on_and_is_recorded(server: FakeServer) -> None
     path = await talk("Hi")
     server.reply(*openai_reply("Two"))
     await talk("More", file=path, model="local/m", settings=settings)
-    assert [entry.get("modelId") for entry in read(path)[6:]] == ["m", None, None]
+    switch, level, *_ = read(path)[6:]
+    assert switch["modelId"] == "m"
+    # Nothing is known about how it thinks, so it is not asked to.
+    assert level["thinkingLevel"] == "off"
     # From here on it is the model of the session, which the settings must know.
     with pytest.raises(ModelNotFoundError, match="own model.*local/m.*--model"):
         await talk("Again", file=path)

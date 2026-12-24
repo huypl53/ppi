@@ -153,7 +153,7 @@ async def test_text_reasoning_and_calls_stream_and_go_back(
         "stream": True,
         "store": False,
         "max_output_tokens": 128000,
-        "reasoning": {"summary": "auto"},
+        "reasoning": {"effort": "medium", "summary": "auto"},
         "include": ["reasoning.encrypted_content"],
     }
 
