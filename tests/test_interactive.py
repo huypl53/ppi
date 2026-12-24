@@ -93,9 +93,10 @@ class Window:
         self.pid = int(self._reports.readline())
         self._restored = False
 
-    def resize(self, columns: int) -> None:
-        self._screen.resize(40, columns)
-        fcntl.ioctl(self.tty, termios.TIOCSWINSZ, struct.pack("4H", 40, columns, 0, 0))
+    def resize(self, columns: int, rows: int = 40) -> None:
+        self._screen.resize(rows, columns)
+        size = struct.pack("4H", rows, columns, 0, 0)
+        fcntl.ioctl(self.tty, termios.TIOCSWINSZ, size)
 
     def type(self, text: str) -> None:
         os.write(self._end, text.encode())
@@ -747,7 +748,7 @@ import sys
 from ppi import interactive
 
 def extension(pi):
-    interactive.PRINTED_PARTS = 3
+    interactive.PRINTED_SIZE = 200_000
     @pi.on("input")
     def flood(event, ctx):
         for number in range(50):

@@ -7,7 +7,7 @@ from pathlib import Path
 
 import pytest
 from fake_server import Barrier, FakeServer, anthropic_reply, anthropic_tools
-from test_cli import PPI
+from test_cli import PPI, run
 from test_compaction import history, prompt_of
 from test_interactive import (
     CTRL_C,
@@ -100,6 +100,7 @@ def test_command_asks_and_tells(server: FakeServer, asks: str) -> None:
         window.wait("No answer yet")
         window.send("Y")
         window.wait("Name (Ann)")
+        window.wait("Enter to answer")
         window.send("Bob  B")
         shown = window.wait("'green\\nblue' True 'Bob  B'")
         assert "> yes" in shown
@@ -392,3 +393,303 @@ def test_extension_asks_before_a_compaction(server: FakeServer, tmp_path: Path) 
         window.wait("> /shrink Keep!")
     assert prompt_of(server.requests[0].body).endswith("focus: Keep the names")
     assert [entry["type"] for entry in read(path)].count("compaction") == 1
+
+
+GATE = """
+import asyncio, time
+
+def extension(pi):
+    @pi.on("tool_call")
+    async def gate(event, ctx):
+        BEFORE
+        if await ctx.ui.confirm("Really?", event["input"]["command"]) is not True:
+            return {"block": True, "reason": "Not approved"}
+"""
+
+
+def gated(server: FakeServer, before: str = "pass") -> str:
+    Path("gate.py").write_text(GATE.replace("BEFORE", before), encoding="utf-8")
+    server.reply(*anthropic_tools(("bash", {"command": "touch ran"})))
+    server.reply(*anthropic_reply("Done"))
+    return "gate.py"
+
+
+def users(server: FakeServer) -> int:
+    """How many messages the last request has from the user, or with a tool result."""
+    messages = server.requests[-1].body["messages"]
+    return sum(message["role"] == "user" for message in messages)
+
+
+def test_what_was_typed_before_the_question_is_no_answer(server: FakeServer) -> None:
+    # The event loop reads the keys only after the question.
+    gate = gated(server, "ctx.ui.notify('blocking'); time.sleep(1)")
+    with opened("-e", gate) as window:
+        window.send("Go")
+        window.wait("blocking")
+        window.send("y")
+        window.wait("Enter to answer")
+        assert not Path("ran").exists()
+        window.type(CTRL_C)
+        window.wait("Done")
+        # It is in the draft, and was not sent.
+        assert "\n> y\n" in window.wait_until_idle()
+    assert not Path("ran").exists()
+    assert users(server) == 2
+
+
+def test_end_of_a_message_is_no_answer(server: FakeServer) -> None:
+    gate = gated(server, "await asyncio.sleep(0.3)")
+    with opened("-e", gate) as window:
+        window.send("Go")
+        window.type("should it be x or")
+        window.wait("Really?")
+        # Longer than the rest that is asked for, but without one.
+        for key in " y or not, y\r":
+            window.type(key)
+            time.sleep(0.1)
+        window.wait("not the answer yet")
+        assert not Path("ran").exists()
+        window.wait("Enter to answer")
+        window.send("y")
+        window.wait("Done")
+        assert "> should it be x or y or not, y\n" in window.wait_until_idle()
+    assert Path("ran").exists()
+    assert users(server) == 2
+
+
+def test_keys_before_the_start_are_no_answer(server: FakeServer) -> None:
+    Path("starts.py").write_text(
+        """
+import asyncio
+def extension(pi):
+    @pi.on("session_start")
+    async def start(event, ctx):
+        ctx.ui.notify(f"A={await ctx.ui.confirm('A?')}")
+        ctx.ui.notify(f"B={await ctx.ui.confirm('B?')}")
+""",
+        encoding="utf-8",
+    )
+    with started(PPI, "-e", "starts.py") as window:
+        window.send("y")
+        window.wait("A?")
+        window.wait("Enter to answer")
+        # The second line comes before the second question.
+        window.type("y\ry\r")
+        shown = window.wait("B?")
+        assert "A=True" in shown
+        window.wait("Enter to answer")
+        window.type(CTRL_C)
+        window.wait("B=None")
+        window.wait("anthropic")
+        window.wait_until_idle()
+    assert server.requests == []
+
+
+def test_dialog_that_times_out_before_the_conversation(server: FakeServer) -> None:
+    Path("starts.py").write_text(
+        """
+import asyncio
+def extension(pi):
+    @pi.on("session_start")
+    async def start(event, ctx):
+        async def later():
+            try:
+                async with asyncio.timeout(1):
+                    await ctx.ui.confirm("Later?")
+            except TimeoutError:
+                ctx.ui.notify("timed out")
+        start.task = asyncio.create_task(later())
+        await asyncio.sleep(0.2)
+""",
+        encoding="utf-8",
+    )
+    server.reply(*anthropic_reply("Fine"))
+    with started(PPI, "-e", "starts.py") as window:
+        window.wait("Later?")
+        window.type("Dra")
+        window.wait("timed out")
+        window.wait("anthropic")
+        # What was typed meanwhile is the start of a message.
+        window.send("ft")
+        window.wait("Fine")
+    assert asked(server) == ["Draft"]
+
+
+def test_second_ctrl_c_stops_a_run_that_keeps_asking(server: FakeServer) -> None:
+    Path("loops.py").write_text(
+        """
+def extension(pi):
+    @pi.on("tool_call")
+    async def gate(event, ctx):
+        while (answer := await ctx.ui.confirm("Really?")) is None:
+            pass
+        return None if answer else {"block": True}
+""",
+        encoding="utf-8",
+    )
+    server.reply(*anthropic_tools(("bash", {"command": "touch ran"})))
+    with opened("-e", "loops.py") as window:
+        window.send("Go")
+        window.wait("Enter to answer")
+        window.type(CTRL_C)
+        window.wait(lambda text: text.count("Really?") == 2)
+        time.sleep(STOP)
+        # Too late to belong to the first one.
+        window.wait("Enter to answer")
+        window.type(CTRL_C)
+        window.wait(lambda text: text.count("Really?") == 3)
+        assert "Stopping" not in window.text
+        window.type(CTRL_C)
+        window.wait("Interrupted.")
+        window.type(CTRL_C + CTRL_C)
+        window.send("/help")
+        window.wait("Show the commands and keys")
+    assert not Path("ran").exists()
+
+
+def test_second_ctrl_c_after_a_dialog_does_not_end_the_start(
+    server: FakeServer,
+) -> None:
+    Path("starts.py").write_text(
+        """
+import asyncio
+def extension(pi):
+    @pi.on("session_start")
+    async def start(event, ctx):
+        ctx.ui.notify(f"A={await ctx.ui.confirm('A?')}")
+        await asyncio.sleep(1)
+""",
+        encoding="utf-8",
+    )
+    with started(PPI, "-e", "starts.py") as window:
+        window.wait("Enter to answer")
+        # There is no status line until the conversation begins.
+        window._is_drawn = lambda: True
+        window.type(CTRL_C)
+        window.wait("A=None")
+        time.sleep(0.3)
+        window.type(CTRL_C)
+        window.wait("/help lists the commands")
+        window.wait("anthropic")
+
+
+def test_output_of_an_open_dialog_is_kept(server: FakeServer) -> None:
+    Path("noisy.py").write_text(
+        """
+import asyncio
+
+def extension(pi):
+    @pi.register_command("noisy")
+    async def noisy(args, ctx):
+        async def lines():
+            for number in range(300):
+                print("line", number, flush=True)
+                await asyncio.sleep(0.002)
+            ctx.ui.set_status("noisy", "all printed")
+        task = asyncio.create_task(lines())
+        await ctx.ui.confirm("Quiet?")
+        await task
+""",
+        encoding="utf-8",
+    )
+    with opened("-e", "noisy.py") as window:
+        window.send("/noisy")
+        window.wait("all printed")
+        window.wait("Enter to answer")
+        assert b"line 0" not in window.raw
+        window.send("y")
+        window.wait("line 299")
+        window.wait_until_idle()
+        assert all(f"line {number}\r".encode() in window.raw for number in range(300))
+        assert b"dropped" not in window.raw
+
+
+def test_question_that_cannot_be_seen_is_not_answered(server: FakeServer) -> None:
+    with opened("-e", gated(server)) as window:
+        window._is_drawn = lambda: True
+        window.send("Go")
+        window.wait("Enter to answer")
+        # Smaller while it is open.
+        window.resize(100, 2)
+        time.sleep(0.6)
+        window.send("y")
+        time.sleep(0.5)
+        assert not Path("ran").exists()
+        window.type(CTRL_C)
+        window.resize(100, 40)
+        window.wait("Done")
+        # Small from the start.
+        server.reply(*anthropic_tools(("bash", {"command": "touch ran"})))
+        server.reply(*anthropic_reply("Again"))
+        window.wait_until_idle()
+        window.resize(100, 2)
+        time.sleep(0.6)
+        window.send("Go")
+        time.sleep(1.2)
+        window.send("y")
+        time.sleep(0.5)
+        assert not Path("ran").exists()
+        window.resize(100, 40)
+        window.wait("Enter to answer")
+        window.send("y")
+        window.wait("Again")
+    assert Path("ran").exists()
+
+
+def test_line_break_after_a_command_makes_a_message(
+    server: FakeServer, asks: str
+) -> None:
+    commands = ["/help", "/compact", "/one"]
+    for _ in commands:
+        server.reply(*anthropic_reply("Fine"))
+    with opened("-e", asks) as window:
+        for command in commands:
+            window.type(f"{command}\x0afoo\r")
+            window.wait(f"> {command}\n  foo")
+            window.wait_until_idle()
+    assert asked(server) == [f"{command}\nfoo" for command in commands]
+
+
+NOTES = """
+def extension(pi):
+    @pi.register_command("note")
+    def note(args, ctx):
+        pi.append_entry("note", {"text": args})
+        ctx.ui.notify("noted")
+
+    @pi.register_command("message")
+    def message(args, ctx):
+        pi.send_message({"customType": "note", "content": args, "display": True})
+
+    @pi.register_command("nothing")
+    def nothing(args, ctx):
+        pass
+"""
+
+
+@pytest.mark.parametrize(
+    ("command", "last"),
+    [("/note x", "custom"), ("/message x", "custom_message"), ("/nothing", None)],
+)
+def test_copy_with_something_new_is_kept(
+    server: FakeServer, tmp_path: Path, command: str, last: str | None
+) -> None:
+    Path("notes.py").write_text(NOTES, encoding="utf-8")
+    path = history(tmp_path)
+    options = ("-e", "notes.py", "--import", str(path), "--name", "Copy")
+    known = set(tmp_path.rglob("*.jsonl"))
+
+    def check() -> None:
+        new = set(tmp_path.rglob("*.jsonl")) - known
+        known.update(new)
+        assert [read(copy)[-1]["type"] for copy in new] == ([last] if last else [])
+
+    assert run(*options, "-p", command).returncode == 0
+    check()
+    with opened(*options) as window:
+        window.send(command)
+        window.wait_until_idle()
+        window.send("/quit")
+        assert window.leave() == 0
+    check()
+    assert server.requests == []

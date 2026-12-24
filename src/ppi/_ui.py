@@ -22,6 +22,9 @@ class UserInterface:
 
         if await ctx.ui.confirm("Run it?", command) is not True:
             return {"block": True, "reason": "The user did not approve it."}
+
+    A dialog is cancelled when nobody needs its answer any more. It must end then: one
+    that goes on after `asyncio.CancelledError` keeps all later ones waiting.
     """
 
     def notify(self, message: str, type: NoticeType = "info") -> None:
@@ -116,6 +119,8 @@ class ExtensionUI(UserInterface):
                 "tool runs that is not async. Make the tool async."
             )
         if not self._has_user or self._signal._ended.is_set():
+            # An extension that asks until it gets an answer must not block the event loop.
+            await asyncio.sleep(0)
             return None
 
         async def ask() -> T | None:

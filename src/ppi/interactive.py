@@ -32,6 +32,7 @@ from prompt_toolkit.key_binding import (
     ConditionalKeyBindings,
     KeyBindings,
     KeyPress,
+    merge_key_bindings,
 )
 from prompt_toolkit.layout import (
     CompletionsMenu,
@@ -67,8 +68,11 @@ STOP_SECONDS = 1.0
 RESIZE_SECONDS = 0.3
 """How long the window must keep its size. Tmux says up to 0.25 s late what it is."""
 
-PRINTED_PARTS = 100
-"""How much output of extensions can wait to be shown, in parts of up to 64 KiB."""
+READING_SECONDS = 0.5
+"""How long the user must not have typed before keys count as the answer to a question."""
+
+PRINTED_SIZE = 1 << 20
+"""How many characters that extensions printed can wait to be shown."""
 
 OUTCOME_LINES = 5
 """How much of the output of a tool is shown. The model and the session get it all."""
@@ -215,6 +219,8 @@ class Terminal:
         self._printed: deque[str] = deque()
         # Each is written by one thread only, so that no lock can stop a signal handler.
         self._dropped = self._dropped_shown = 0
+        self._kept = self._taken = 0
+        """How many characters came into `_printed`, and were taken out to be shown."""
         self._read_end, write_end = os.pipe()
         self._stop_reading, self._stop = os.pipe()
         os.dup2(write_end, 1)
@@ -253,6 +259,12 @@ class Terminal:
         self._waiting += held
         self.show_waiting()
         self._show_printed()
+
+    @property
+    def is_behind(self) -> bool:
+        """Whether something could not be shown yet, or keys have not been read yet."""
+        keys, _, _ = select.select([self.input.fileno()], [], [], 0)
+        return bool(self._waiting or keys)
 
     def show_waiting(self) -> None:
         app = self.app if self.app and self.app.is_running else None
@@ -312,9 +324,12 @@ class Terminal:
             self._keep(rest)
 
     def _keep(self, text: str) -> None:
-        if len(self._printed) >= PRINTED_PARTS:
-            with suppress(IndexError):
-                self._dropped += self._printed.popleft().count("\n") + 1
+        with suppress(IndexError):
+            while self._kept - self._taken + len(text) > PRINTED_SIZE:
+                part = self._printed.popleft()
+                self._kept -= len(part)
+                self._dropped += part.count("\n") + 1
+        self._kept += len(text)
         self._printed.append(text)
         if loop := self.loop:
             # It may have ended just now. Then close() shows the rest.
@@ -331,8 +346,13 @@ class Terminal:
             if dropped := self._dropped - self._dropped_shown:
                 self._dropped_shown += dropped
                 self.show(f"({dropped} lines dropped)", "dim")
-            while self._printed:
-                self.show(self._printed.popleft(), "dim")
+            parts = []
+            with suppress(IndexError):
+                for _ in range(len(self._printed)):
+                    parts.append(self._printed.popleft())
+                    self._taken += len(parts[-1])
+            if parts:
+                self.show("\n".join(parts), "dim")
         except Exception as error:
             if not self.loop:
                 raise
@@ -345,8 +365,8 @@ class Dialogs(UserInterface):
     """Shows what extensions tell and ask, also before the conversation begins.
 
     The question moves up above the prompt, so that all of it can be read however long it
-    is. It is answered with a line of text, because a single key could be meant for the
-    message that the user was just typing.
+    is. It is answered with a line of text. What the user was just typing goes on in the
+    draft of the message, and only what comes after a short rest is the answer.
     """
 
     def __init__(self, terminal: Terminal) -> None:
@@ -354,8 +374,11 @@ class Dialogs(UserInterface):
         self.status: dict[str, str] = {}
         self._answer: asyncio.Future[str | None] | None = None
         """For the open dialog, what the user types, or None without an answer."""
-        self.dismissed = float("-inf")
+        self._dismissed = float("-inf")
         """When the user last closed one without an answer."""
+        self.is_ready = False
+        """Whether what the user types is the answer."""
+        self._timer: asyncio.TimerHandle | None = None
         self._parse: Callable[[str], str | None] = str
         """The answer that a text means, or None if it means none."""
         self._label = self._hint = ""
@@ -365,20 +388,27 @@ class Dialogs(UserInterface):
             accept_handler=self._accept,
             history=DummyHistory(),
         )
+        self.draft = TextArea(
+            prompt="> ",
+            height=lambda: Dimension(
+                min=1, max=max(1, terminal.output.get_size().rows // 2)
+            ),
+            dont_extend_height=True,
+        )
+        """The next message, which the user can already write before the conversation."""
+        is_ready = Condition(lambda: self.is_ready)
         keys = KeyBindings()
 
-        @keys.add("c-c")
-        @keys.add("escape", eager=True)
+        @keys.add("escape", eager=True, filter=is_ready)
         def _(_: object) -> None:
             self.dismiss()
 
+        hint = Window(FormattedTextControl(lambda: [("dim", self._hint)]), height=1)
         self.container = HSplit(
             [
-                self.field,
-                Window(
-                    FormattedTextControl(lambda: [("dim", self._hint)]),
-                    height=1,
-                ),
+                ConditionalContainer(self.draft, ~is_ready),
+                ConditionalContainer(self.field, is_ready),
+                ConditionalContainer(hint, Condition(lambda: self.is_open)),
             ],
             key_bindings=keys,
         )
@@ -386,6 +416,11 @@ class Dialogs(UserInterface):
     @property
     def is_open(self) -> bool:
         return self._answer is not None
+
+    @property
+    def is_just_dismissed(self) -> bool:
+        """Whether Ctrl-C can still be meant for the last one."""
+        return time.monotonic() - self._dismissed < STOP_SECONDS
 
     def notify(
         self, message: str, type: Literal["info", "warning", "error"] = "info"
@@ -424,7 +459,7 @@ class Dialogs(UserInterface):
         if not self._answer or self._answer.done():
             return False
         self._answer.set_result(None)
-        self.dismissed = time.monotonic()
+        self._dismissed = time.monotonic()
         return True
 
     async def wait_until_closed(self) -> None:
@@ -438,36 +473,51 @@ class Dialogs(UserInterface):
         self.terminal.show(f"\n{question}", "bold")
         self.terminal.pause()
         self._label, self._parse = label, parse
-        self._hint = "Enter to answer, Ctrl-C to give no answer"
+        self._hint = "What you type now is not the answer yet. Ctrl-C to give no answer"
         self.field.text = ""
         self._answer = asyncio.get_running_loop().create_future()
         answer = None
+        self._wait_for_rest()
         try:
             if app:
-                # The conversation shows us as long as we are open.
-                app.layout.focus(self.field)
                 app.invalidate()
                 answer = await self._answer
             else:
                 answer = await self._run_alone(self._answer)
             return answer
         finally:
+            # Somebody may wait for it.
+            self._answer.cancel()
             self._answer = None
+            self.is_ready = False
+            if self._timer:
+                self._timer.cancel()
             if app:
-                app.layout.focus_last()
+                app.layout.focus(self.draft)
             self.terminal.resume(
                 "(no answer)" if answer is None else f"> {_flat(answer)}"
             )
 
     async def _run_alone(self, answer: asyncio.Future[str | None]) -> str | None:
         """Be the whole interface, because the conversation has not begun."""
+        keys = KeyBindings()
+
+        @keys.add("c-c")
+        def _(_: object) -> None:
+            self.dismiss()
+
+        @keys.add("enter", filter=Condition(lambda: not self.is_ready))
+        def _(_: object) -> None:
+            """Nothing can be sent yet."""
+
         app: Application[None] = Application(
-            Layout(self.container),
+            Layout(self.container, focused_element=self.draft),
+            key_bindings=keys,
             input=self.terminal.input,
             output=self.terminal.output,
             erase_when_done=True,
         )
-        self.terminal.use(app)
+        self.use(app)
         answer.add_done_callback(lambda _: _leave(app))
         try:
             await app.run_async(handle_sigint=False, set_exception_handler=False)
@@ -478,7 +528,43 @@ class Dialogs(UserInterface):
             self.terminal.app = None
         return answer.result() if answer.done() else None
 
+    def use(self, app: Application[None]) -> None:
+        """Ask in this app from now on. It has to contain our `container`."""
+
+        def note_key(_: object) -> None:
+            if self.is_open and not self.is_ready:
+                self._wait_for_rest()
+
+        app.key_processor.before_key_press += note_key
+        self.terminal.use(app)
+
+    def _wait_for_rest(self) -> None:
+        if self._timer:
+            self._timer.cancel()
+        loop = asyncio.get_running_loop()
+        self._timer = loop.call_later(READING_SECONDS, self._get_ready)
+
+    def _get_ready(self) -> None:
+        app = self.terminal.app
+        if self._is_hidden():
+            self._hint = "Make the window larger to answer. Ctrl-C to give no answer"
+        elif app and app.is_running and not self.terminal.is_behind:
+            self.is_ready = True
+            self._hint = "Enter to answer, Ctrl-C to give no answer"
+            app.layout.focus(self.field)
+        if not self.is_ready:
+            self._wait_for_rest()
+        if app:
+            app.invalidate()
+
+    def _is_hidden(self) -> bool:
+        """Whether the window has no room for a line of the question above what we draw."""
+        return self.terminal.output.get_size().rows <= 4 + bool(self.status)
+
     def _accept(self, buffer: Buffer) -> bool:
+        if self._is_hidden():
+            self._hint = "Make the window larger to answer. Ctrl-C to give no answer"
+            return True
         text = " ".join(buffer.text.splitlines()).strip()
         answer = self._parse(text)
         if answer is None:
@@ -537,20 +623,16 @@ class Conversation:
         self._is_compacting = False
         self._cost = ""
 
-        self._editor = TextArea(
-            prompt="> ",
-            height=lambda: Dimension(min=1, max=max(1, self._size().rows // 2)),
-            dont_extend_height=True,
-            completer=ConditionalCompleter(
-                DynamicCompleter(
-                    lambda: WordCompleter(
-                        list(commands := self._descriptions()),
-                        meta_dict=commands,
-                        sentence=True,
-                    )
-                ),
-                Condition(lambda: self._editor.text.startswith("/")),
+        self._editor = dialogs.draft
+        self._editor.completer = ConditionalCompleter(
+            DynamicCompleter(
+                lambda: WordCompleter(
+                    list(commands := self._descriptions()),
+                    meta_dict=commands,
+                    sentence=True,
+                )
             ),
+            Condition(lambda: self._editor.text.startswith("/")),
         )
         activity = Window(
             FormattedTextControl(self._activity),
@@ -559,6 +641,12 @@ class Conversation:
         )
         statuses = Window(FormattedTextControl(self._statuses), height=1)
         is_asked = Condition(lambda: dialogs.is_open)
+        interrupt = KeyBindings()
+
+        @interrupt.add("c-c")
+        def _(_: object) -> None:
+            self._interrupt()
+
         self._app: Application[None] = Application(
             Layout(
                 HSplit(
@@ -568,8 +656,7 @@ class Conversation:
                             ~is_asked & Condition(lambda: bool(self._activity())),
                         ),
                         Window(height=1),
-                        ConditionalContainer(self._editor, ~is_asked),
-                        ConditionalContainer(dialogs.container, is_asked),
+                        dialogs.container,
                         CompletionsMenu(max_height=8),
                         ConditionalContainer(
                             statuses, Condition(lambda: bool(dialogs.status))
@@ -580,7 +667,14 @@ class Conversation:
                 ),
                 focused_element=self._editor,
             ),
-            key_bindings=ConditionalKeyBindings(self._keys(), ~is_asked),
+            key_bindings=merge_key_bindings(
+                [
+                    interrupt,
+                    ConditionalKeyBindings(
+                        self._keys(), Condition(lambda: not dialogs.is_ready)
+                    ),
+                ]
+            ),
             input=terminal.input,
             output=terminal.output,
             erase_when_done=True,
@@ -604,7 +698,7 @@ class Conversation:
                     "ansiyellow",
                 )
         self._show_earlier_messages()
-        self._terminal.use(self._app)
+        self._dialogs.use(self._app)
         if not self._session.is_idle:
             self._wait_for_extension()
         try:
@@ -652,11 +746,10 @@ class Conversation:
         def _(_: object) -> None:
             buffer.insert_text("\n")
 
-        @keys.add("c-c")
-        def _(_: object) -> None:
-            self._interrupt()
-
-        @keys.add("c-d", filter=Condition(lambda: not buffer.text))
+        @keys.add(
+            "c-d",
+            filter=Condition(lambda: not (buffer.text or self._dialogs.is_open)),
+        )
         def _(_: object) -> None:
             self._quit()
 
@@ -668,7 +761,7 @@ class Conversation:
         Not if more follows, because that can also be a message about a path.
         """
         names = self._descriptions()
-        first = text.split(maxsplit=1)[0]
+        first = text.partition(" ")[0]
         if first in names:
             return first
         return next((name for name in names if name.startswith(text)), None)
@@ -682,7 +775,8 @@ class Conversation:
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
         buffer = self._editor.buffer
         text = buffer.text.strip()
-        if not text:
+        if not text or self._dialogs.is_open:
+            # What was meant to be sent when a question came up stays in the draft.
             return
         buffer.append_to_history()
         buffer.reset()
@@ -771,7 +865,8 @@ class Conversation:
 
     def _interrupt(self) -> None:
         now = time.monotonic()
-        if self._dialogs.dismiss():
+        is_again = self._dialogs.is_just_dismissed
+        if self._dialogs.dismiss() and not is_again:
             return
         for command in self._running_commands:
             _cancel(command)
@@ -786,7 +881,7 @@ class Conversation:
             self._app.invalidate()
         elif self._running_commands:
             self._app.invalidate()
-        elif now - max(self._stopped, self._dialogs.dismissed) < STOP_SECONDS:
+        elif self._dialogs.is_just_dismissed or now - self._stopped < STOP_SECONDS:
             # One press too many must not leave.
             self._stopped = now
         elif now - self._cleared < DOUBLE_PRESS_SECONDS:

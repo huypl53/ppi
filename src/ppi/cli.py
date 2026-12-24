@@ -35,7 +35,7 @@ from ppi import (
 from ppi_launcher._managed import package_extensions
 
 if TYPE_CHECKING:
-    from ppi.interactive import Terminal
+    from ppi.interactive import Dialogs, Terminal
 
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
@@ -442,12 +442,20 @@ async def _print_answer(
     # Dying at once would leave the shell commands of the agent running, and the end of
     # the conversation unsaved.
     received: list[int] = []
-    unused: list[Path] = []
-    """The copy that was made for this prompt, until the prompt is part of it."""
+    unused: dict[Path, int] = {}
+    """The copy that was made for this prompt, and its size before anybody used it."""
+    dialogs = None
+    if terminal:
+        from ppi.interactive import Dialogs
+
+        dialogs = Dialogs(terminal)
     loop, task = asyncio.get_running_loop(), asyncio.current_task()
     assert task
 
     def receive(number: int, _: object) -> None:
+        if number == signal.SIGINT and dialogs and dialogs.is_just_dismissed:
+            # One press too many must not end us.
+            return
         received.append(number)
         # The event loop may be stuck, for example if nobody reads our output. A second
         # signal ends us then, unless the loop calls stop() in time.
@@ -456,9 +464,10 @@ async def _print_answer(
 
     def discard() -> None:
         # It would be the latest session, and hold nothing that its source lacks.
-        for copy in unused:
+        for copy, size in unused.items():
             with suppress(OSError):
-                os.unlink(copy)
+                if copy.stat().st_size == size:
+                    os.unlink(copy)
 
     def force(*_: object) -> None:
         discard()
@@ -473,6 +482,8 @@ async def _print_answer(
             _die(received[0])
 
     def stop() -> None:
+        if not received:
+            return
         signal.setitimer(signal.ITIMER_REAL, 0)
         if task.cancelling():
             # Not at once, because two cancels at the same time count as one.
@@ -495,7 +506,7 @@ async def _print_answer(
         return await _run_prompt(
             parser,
             answer,
-            terminal,
+            dialogs,
             source=source,
             unused=unused,
             name=name,
@@ -533,10 +544,10 @@ def _die(number: int) -> NoReturn:
 async def _run_prompt(
     parser: argparse.ArgumentParser,
     answer: TextIO | None,
-    terminal: "Terminal | None",
+    dialogs: "Dialogs | None",
     *,
     source: Path | Callable[[], Path] | None,
-    unused: list[Path],
+    unused: dict[Path, int],
     name: str | None,
     model: str | None,
     persist: bool,
@@ -576,8 +587,6 @@ async def _run_prompt(
 
     def note(event: AgentEvent) -> None:
         if event["type"] == "message_end":
-            if event["message"]["role"] in ("user", "assistant"):
-                unused.clear()
             if event["message"]["role"] == "assistant":
                 answers.append(event["message"])
 
@@ -595,12 +604,7 @@ async def _run_prompt(
     else:
         # Only now, because from here on a signal cannot leave the copy behind.
         session_file = source()
-        unused.append(session_file)
-    dialogs = None
-    if terminal:
-        from ppi.interactive import Dialogs
-
-        dialogs = Dialogs(terminal)
+        unused[session_file] = session_file.stat().st_size
     async with await create_agent_session(
         model=model,
         settings=load_settings(),
@@ -619,7 +623,10 @@ async def _run_prompt(
             # As in pi. One of them may be the gate that the user relies on.
             return 1
         if name is not None:
+            before = {copy: copy.stat().st_size for copy in unused}
             session.set_name(name)
+            for copy, size in before.items():
+                unused[copy] += copy.stat().st_size - size
         warned: set[str] = set()
         _warn_about_prices(session.model, warned)
         if session.lost_lines:
@@ -638,7 +645,7 @@ async def _run_prompt(
             waiting, early = early, None
             for event in waiting or []:
                 write(event)
-        elif not terminal:
+        elif not dialogs:
             session.subscribe(partial(_print_event, answer))
         session.subscribe(note)
 
@@ -662,7 +669,7 @@ async def _run_prompt(
             await session.wait_for_idle()
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
-        if terminal:
+        if dialogs:
             return status
     if failed_commands:
         return 1

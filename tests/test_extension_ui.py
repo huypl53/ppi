@@ -625,3 +625,37 @@ async def test_wrong_use_of_the_interface_is_explained(server: FakeServer) -> No
         "The title must be a string, not 5",
         "The answer 'z' is none of the options",
     ]
+
+
+async def test_dialog_that_outlives_its_command_is_closed(server: FakeServer) -> None:
+    answers: list[Any] = []
+    tasks: list[asyncio.Task[None]] = []
+    user = User()
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("later")
+        async def later(args: str, ctx: ExtensionContext) -> None:
+            async def ask() -> None:
+                answers.append(await ctx.ui.confirm("Later?"))
+
+            tasks.append(asyncio.create_task(ask()))
+            await user.asked.wait()
+
+    async with await create_agent_session(extensions=[extension], ui=user) as session:
+        await session.prompt("/later")
+        async with asyncio.timeout(2):
+            await tasks[0]
+        assert answers == [None]
+
+
+async def test_asking_without_a_user_does_not_block(server: FakeServer) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("loop")
+        async def loop(args: str, ctx: ExtensionContext) -> None:
+            while await ctx.ui.confirm("Really?") is None:
+                pass
+
+    async with await create_agent_session(extensions=[extension]) as session:
+        with pytest.raises(TimeoutError):
+            async with asyncio.timeout(0.2):
+                await session.prompt("/loop")
