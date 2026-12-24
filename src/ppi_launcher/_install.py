@@ -15,9 +15,10 @@ import tempfile
 import threading
 from collections.abc import Callable, Generator, Iterable
 from contextlib import contextmanager, nullcontext, suppress
-from importlib.metadata import PackageNotFoundError, files, version
+from importlib.metadata import PackageNotFoundError, distributions, files, version
 from pathlib import Path
 from types import FrameType
+from typing import IO
 from zipfile import ZipFile
 
 from ppi_launcher import (
@@ -29,8 +30,8 @@ from ppi_launcher import (
     check_directories,
     clean,
     current_environment,
-    fits,
     is_same,
+    normal_name,
     package_entries,
     package_of,
     packages_folder,
@@ -42,6 +43,7 @@ from ppi_launcher import (
     settings_file,
     wanted,
 )
+from ppi_launcher._files import hidden_code, site_of
 
 CHECK_SECONDS = 300.0
 """How long all packages together may take to be imported. Some libraries are slow."""
@@ -141,11 +143,6 @@ def renew_environment() -> Path | None:
         # Another process may have done it while we waited.
         if not packages or (environment := current_environment(packages)):
             return environment if packages else None
-        # We may have been killed after a switch, or the list is again as it was.
-        for environment in packages_folder().glob("env-*"):
-            if fits(environment, packages):
-                _point_to(environment.name)
-                return environment
         old = _current_record()
         _say("Preparing the environment for your packages.")
         try:
@@ -245,11 +242,16 @@ def _remove(package: Package) -> str:
 
 
 def _can_start(packages: list[Package]) -> bool:
+    environment = current_environment(packages)
+    if not environment:
+        return False
     try:
         check_directories(packages)
+        with _on_signals(_interrupt), tempfile.TemporaryDirectory() as folder:
+            _check(environment, packages, Path(folder))
     except PackageError:
         return False
-    return current_environment(packages) is not None
+    return True
 
 
 def _installed(entries: list[str], package: Package | None) -> list[Package]:
@@ -300,10 +302,14 @@ def _change(
 
 
 def _check_writable() -> None:
-    if settings_file().exists() and not os.access(settings_file(), os.W_OK):
-        raise PackageError(
-            f"{settings_file()} is read-only, so its list of packages cannot be changed."
-        )
+    # Through a link. The new file is made next to the old one.
+    path = settings_file().resolve()
+    for place in (path, path.parent):
+        if place.exists() and not os.access(place, os.W_OK):
+            raise PackageError(
+                f"{place} is read-only, so the list of packages in {settings_file()} "
+                "cannot be changed. Make it writable for you."
+            )
 
 
 def _current_record() -> Record | None:
@@ -375,31 +381,120 @@ def _new_environment(
     python = str(environment / "bin" / "python")
     try:
         with _on_signals(_interrupt), tempfile.TemporaryDirectory() as folder:
-            _uv("venv", "--quiet", "--python", sys.executable, str(environment))
-            resolved = environment / "requirements.txt"
-            options = ["--python", python]
-            # A package under development may name another place to get it from.
-            options += ["--no-sources-package", "ppi-agent"]
-            _resolve(packages, renewed, is_update, Path(folder), resolved, options)
-            _uv("pip", "sync", *options, str(resolved))
+            if not renewed and not is_update and _has_all(packages):
+                _copy_current(environment, packages)
+            else:
+                venv = ["venv", "--quiet", "--relocatable", "--python", sys.executable]
+                _uv(*venv, str(environment))
+                resolved = environment / "requirements.txt"
+                options = ["--python", python]
+                # A package under development may name another place to get it from.
+                options += ["--no-sources-package", "ppi-agent"]
+                _check_target(options, Path(folder))
+                _resolve(packages, renewed, is_update, Path(folder), resolved, options)
+                _uv("pip", "sync", *options, str(resolved))
+            # Before any code in there runs, because it may not be ours any more.
+            if problem := hidden_code(environment):
+                raise PackageError(problem)
             # A package could bring a file of this name.
             (environment / "ppi.json").unlink(missing_ok=True)
-            _run(
-                [
-                    *(python, "-I", "-m", "ppi_launcher._managed"),
-                    json.dumps(wanted(packages)),
-                ],
-                CHECK_SECONDS,
-            )
-            # The code of a package can end the check early.
-            if not read_record(environment):
-                raise PackageError("A package ended the process when it was imported.")
+            _check(environment, packages, environment)
         # The rest takes no time, so it is too late to stop.
         with _on_signals(signal.SIG_IGN):
             yield environment
     except BaseException:
         shutil.rmtree(environment, ignore_errors=True)
         raise
+
+
+def _check(environment: Path, packages: list[Package], folder: Path) -> None:
+    """Import all packages in the environment, and write the record to `folder`."""
+    python = str(environment / "bin" / "python")
+    module = [python, "-I", "-m", "ppi_launcher._managed"]
+    _run([*module, str(folder), json.dumps(wanted(packages))], CHECK_SECONDS)
+    # The code of a package can end the check early.
+    if not read_record(folder):
+        raise PackageError("A package ended the process when it was imported.")
+
+
+def _has_all(packages: list[Package]) -> bool:
+    """Whether the current environment has them all, and this agent."""
+    record = _current_record()
+    agent, sources = wanted(packages)
+    return (
+        bool(record)
+        and record["agent"] == agent
+        and set(sources) <= set(record["sources"])
+        and (packages_folder() / "current" / "bin" / "python").exists()
+    )
+
+
+def _copy_current(environment: Path, packages: list[Package]) -> None:
+    """Copy the current environment without what these packages do not need.
+
+    So a package can be removed when an index or a repository cannot be reached, and the
+    others stay as they are.
+    """
+    old = (packages_folder() / "current").resolve()
+    record = read_record(old)
+    assert record
+
+    # A lock on the record is one for all its links.
+    def skip_record(folder: str, _: list[str]) -> list[str]:
+        return ["ppi.json"] if folder == str(old) else []
+
+    # Installed files are replaced and not written to, so both can share them.
+    shutil.copytree(
+        *(old, environment),
+        symlinks=True,
+        ignore=skip_record,
+        copy_function=os.link,
+        dirs_exist_ok=True,
+    )
+    _, sources = wanted(packages)
+    listed = zip(record["sources"], record["packages"], strict=True)
+    left = ["ppi-agent", *(one["name"] for source, one in listed if source in sources)]
+    installed = {
+        normal_name(package.name): package
+        for package in distributions(path=[str(site_of(old))])
+    }
+    needed: set[str] = set()
+    while left:
+        name = normal_name(left.pop())
+        if name in needed or name not in installed:
+            continue
+        needed.add(name)
+        # Also what is only needed on other systems or for extras: it does no harm.
+        for text in installed[name].requires or ():
+            if match := re.match(r"[\w.-]+", text):
+                left.append(match[0])
+    if unneeded := sorted(installed.keys() - needed):
+        # The configuration could name another place, and nothing is downloaded.
+        python = str(environment / "bin" / "python")
+        _uv("pip", "uninstall", "--quiet", "--no-config", "--python", python, *unneeded)
+    # Two packages can have the same file, such as an empty one.
+    for name in needed:
+        for file in installed[name].files or ():
+            path = Path(os.path.normpath(str(file.locate())))
+            if path.is_relative_to(old) and path.is_file():
+                copy = environment / path.relative_to(old)
+                if not copy.exists():
+                    copy.parent.mkdir(parents=True, exist_ok=True)
+                    os.link(path, copy)
+
+
+def _check_target(options: list[str], folder: Path) -> None:
+    """uv must not install to where its configuration says, instead of our environment."""
+    shown = folder / "uv-settings"
+    with shown.open("wb") as file:
+        _uv("pip", "sync", *options, "--show-settings", os.devnull, output=file)
+    text = shown.read_text("utf-8", errors="replace")
+    if match := re.search(r"^\s*(target|prefix): Some", text, re.MULTILINE):
+        raise PackageError(
+            f'Your configuration of uv sets "{match[1]}" for `uv pip`, so uv would install '
+            "the packages there and not in the environment of ppi. Remove it, or let the "
+            "variable UV_CONFIG_FILE name a configuration for ppi without it."
+        )
 
 
 def _resolve(
@@ -441,7 +536,7 @@ def _resolve(
     try:
         compile_(packages)
     except PackageError as error:
-        if _CONFLICT not in str(error):
+        if not _is_conflict(error):
             raise
         raise _explained(error, packages, compile_) from None
 
@@ -459,7 +554,10 @@ def _requirement(package: Package, commit: str | None) -> str:
     return f"git+{text}"
 
 
-_CONFLICT = "No solution found"
+def _is_conflict(error: PackageError) -> bool:
+    # The second is about addresses, also those of what the packages need.
+    texts = ("No solution found", "contain conflicting URLs")
+    return any(text in str(error) for text in texts)
 
 
 def _explained(
@@ -474,7 +572,7 @@ def _explained(
         try:
             resolve(others)
         except PackageError as smaller:
-            if _CONFLICT in str(smaller):
+            if _is_conflict(smaller):
                 left, error = others, smaller
     text = str(error)
     names = [package.source for package in left]
@@ -510,10 +608,15 @@ def _on_signals(
         yield
     finally:
         for number, old in before.items():
-            signal.signal(number, old)
+            # After an interrupt they are ignored until the process ends.
+            if signal.getsignal(number) == handler:
+                signal.signal(number, old)
 
 
 def _interrupt(number: int, _: FrameType | None) -> None:
+    # Another one would interrupt the cleanup, which always ends: what runs is killed.
+    for other in (signal.SIGINT, signal.SIGTERM, signal.SIGHUP):
+        signal.signal(other, signal.SIG_IGN)
     raise KeyboardInterrupt(number)
 
 
@@ -538,7 +641,7 @@ def _agent_wheel(folder: Path) -> Path:
     return path
 
 
-def _uv(*arguments: str) -> None:
+def _uv(*arguments: str, output: IO[bytes] | int = subprocess.DEVNULL) -> None:
     # The one that ppi depends on. The PATH may have none, or an older one.
     try:
         found = [file for file in files("uv") or () if file.name == "uv"]
@@ -546,10 +649,14 @@ def _uv(*arguments: str) -> None:
         found = []
     if not found:
         raise PackageError("uv is missing. Install ppi-agent again with uv or pip.")
-    _run([str(found[0].locate()), "--color", "never", *arguments])
+    _run([str(found[0].locate()), "--color", "never", *arguments], output=output)
 
 
-def _run(command: list[str], seconds: float | None = None) -> None:
+def _run(
+    command: list[str],
+    seconds: float | None = None,
+    output: IO[bytes] | int = subprocess.DEVNULL,
+) -> None:
     """Show what the command reports, and raise with its error."""
     # Neither the current directory nor a project that these name may choose where
     # packages come from, with a uv.toml or pyproject.toml.
@@ -562,7 +669,7 @@ def _run(command: list[str], seconds: float | None = None) -> None:
         cwd=packages_folder(),
         env=environment,
         stdin=subprocess.DEVNULL,
-        stdout=subprocess.DEVNULL,
+        stdout=output,
         stderr=subprocess.PIPE,
         encoding="utf-8",
         errors="replace",

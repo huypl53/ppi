@@ -5,7 +5,7 @@ import json
 import os
 import sys
 import traceback
-from importlib.metadata import Distribution, distributions
+from importlib.metadata import Distribution, EntryPoint, distributions
 from pathlib import Path
 from typing import TypedDict
 from urllib.parse import urlsplit
@@ -21,7 +21,14 @@ from ppi_launcher import (
     parse_package,
     read_record,
 )
-from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder_of
+from ppi_launcher._contents import (
+    EXTENSIONS,
+    PROMPTS,
+    SKILLS,
+    contents,
+    folder_of,
+    wrong_value,
+)
 
 _WHAT = {SKILLS: "skills", PROMPTS: "prompt templates"}
 
@@ -67,8 +74,10 @@ def _is_from(package: Distribution, wanted: Package) -> bool:
         return False
 
 
-def _check(agent: list[list[str | None]], sources: list[str]) -> str | None:
-    """Write the record if the agent and all extensions can be imported.
+def _check(
+    folder: str, agent: list[list[str | None]], sources: list[str]
+) -> str | None:
+    """Write the record to `folder` if the agent and all extensions can be imported.
 
     Otherwise return what is wrong. The extensions are not started.
     """
@@ -105,7 +114,7 @@ def _check(agent: list[list[str | None]], sources: list[str]) -> str | None:
             }
         )
     record: Record = {"agent": agent, "sources": sources, "packages": packages}
-    Path(sys.prefix, "ppi.json").write_text(json.dumps(record), encoding="utf-8")
+    Path(folder, "ppi.json").write_text(json.dumps(record), encoding="utf-8")
     return None
 
 
@@ -121,13 +130,14 @@ def _problem(package: Distribution, wanted: Package) -> str | None:
             'my-extension = "my_module:extension"'
         )
     for entry in found:
+        if problem := wrong_value(entry):
+            return f"{wanted.source} cannot be installed. {problem} Check {file}."
         if entry.group != EXTENSIONS:
-            folder = folder_of(entry)
-            if not folder or not next(folder.rglob("*.md"), None):
+            if problem := _missing(entry):
                 return (
-                    f"The {_WHAT[entry.group]} of {wanted.source} are missing: there is "
-                    f'no directory "{entry.value}" with Markdown files. Check the entry '
-                    f"point in {file}, and that the build includes the files."
+                    f"The {_WHAT[entry.group]} of {wanted.source} are missing: {problem} "
+                    f"Check the entry point in {file}, and that the build includes the "
+                    "files."
                 )
             continue
         what = f'The extension "{entry.name}" of {wanted.source}'
@@ -146,6 +156,26 @@ def _problem(package: Distribution, wanted: Package) -> str | None:
     return None
 
 
+def _missing(entry: EntryPoint) -> str | None:
+    """Load the skills or prompt templates as a session does."""
+    from ppi._guidance import Guidance, find_skills, find_templates
+
+    guidance = Guidance()
+    where = "directly in it"
+    folder = folder_of(entry)
+    if entry.group == SKILLS:
+        where = "that are skills"
+        if folder:
+            guidance.load_skills(find_skills(folder, guidance.warnings))
+    elif folder:
+        guidance.load_templates(find_templates(folder, guidance.warnings))
+    # A skill can have no command, and one with a command can be hidden from the model.
+    if guidance.commands() or guidance.sections({"read"}):
+        return None
+    text = f'there is no directory "{entry.value}" with Markdown files {where}.'
+    return " ".join([text, *guidance.warnings])
+
+
 def _place(error: BaseException, file: str) -> str:
     """Where to look for the cause."""
     ours = (__file__, os.path.dirname(importlib.__file__), "<frozen importlib")
@@ -159,5 +189,5 @@ def _place(error: BaseException, file: str) -> str:
 
 
 if __name__ == "__main__":
-    problem = _check(*json.loads(sys.argv[1]))
+    problem = _check(sys.argv[1], *json.loads(sys.argv[2]))
     sys.exit(problem and f"error: {problem}")

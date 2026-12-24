@@ -569,12 +569,13 @@ ppi remove pypi:my-package
 **A package runs with all the rights of your user account**: code of it, and of what it needs to be built, can run already while it is installed, then `ppi install` imports its extensions to check them, and they run whenever `ppi` starts. Its skills tell the model what to do. The same is true for all its dependencies. So read it before you install it, and look twice at the name.
 
 - **Restart `ppi` after a change.** A running session goes on with the packages that it started with, also with their skills, and `/reload` does not change that.
-- All packages share one environment, together with the libraries of `ppi`, so all their versions are chosen together. If two packages need different versions of a library, the second is not installed, and `ppi` names both. The environment is in `~/.ppi/packages/`, and the virtual environment of your project is not touched.
+- All packages share one environment, together with the libraries of `ppi`, so all their versions are chosen together. If two packages need different versions of a library, or both have a module or file of the same name, the second is not installed, and `ppi` names both. The environment is in `~/.ppi/packages/`, and the virtual environment of your project is not touched.
+- `ppi remove` works without network. If the other packages do not load either, it removes the package all the same, and you can go on with the next one.
 - A change that fails or is interrupted changes nothing. Each one builds a new environment, and only uses it once all extensions in it can be imported. Old ones are deleted when no `ppi` runs in them any more.
 - `ppi install` leaves the versions of the other packages as they are, if that is possible. `ppi update` gets the newest versions of all, or of one. A package with a version or a tag stays at that: install it again with another one to change it.
 - If an extension of a package does not load, `ppi` stops, because it may be your permission gate. If an update of `ppi` does not fit a package any more, `ppi` says so, and `ppi update` or `ppi remove` still works.
-- `packages` in `~/.ppi/settings.json` is the list, with the packages as you gave them. A relative path starts at `~/.ppi`. When you edit it, or `ppi` itself has changed, the next start prepares the environment again, which can need the network.
-- What a package needs, and what it needs to be built, comes from PyPI, or from the index that you have configured for uv.
+- `packages` in `~/.ppi/settings.json` is the list, with the packages as you gave them. A relative path starts at `~/.ppi`. When you edit it, or `ppi` itself has changed, the next start prepares the environment again, which can need the network. If you only take out packages, the others stay as they are, also in their versions.
+- What a package needs, and what it needs to be built, comes from PyPI, or from the index that you have configured for uv. A `target` or `prefix` for `uv pip` in that configuration is refused, because uv would install there.
 - For a private repository, use `git:ssh://git@github.com/me/my-package` with a key in your SSH agent, or a credential helper of git. Nothing asks you for a password, and one in the address is refused, because it would be saved in the settings.
 
 ### Write a package
@@ -611,6 +612,10 @@ my-package/
     └── prompts/
         └── review.md
 ```
+
+**The distribution of `ppi` is called `ppi-agent`, but you import `ppi`.** If your package needs a certain version, write `dependencies = ["ppi-agent>=0.1"]`. The distribution `ppi` on PyPI is another project with files of the same names, so a package that depends on it is not installed.
+
+All packages share one directory for their modules. So give yours a name that no other has, and not one like `extension.py`: two packages with that cannot be installed together.
 
 Each part is optional. An extension names its function, and there can be several. Skills and prompt templates name a directory inside of your Python package, with a dot instead of the slash. It holds [the same files](#instructions-skills-and-prompt-templates) as `~/.ppi/skills/` and `~/.ppi/prompts/`, and needs no `__init__.py`. The names on the left do not matter there. `ppi` finds these files without importing your code. If names are equal, those of the project and of the user win, and then the package that comes first in the list.
 

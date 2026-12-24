@@ -1,5 +1,7 @@
 """Wheels for tests that install without network, made from what is installed already."""
 
+import base64
+import hashlib
 import re
 from collections.abc import Iterator, Mapping
 from importlib.metadata import Distribution, PackageNotFoundError, distribution
@@ -15,9 +17,16 @@ def write_wheel(folder: Path, name: str, tag: str, files: Mapping[str, bytes]) -
     with ZipFile(path, "w") as wheel:
         for file, data in files.items():
             wheel.writestr(file, data)
-        record = "".join(f"{file},,\n" for file in files)
+        record = "".join(
+            f"{file},sha256={_hash(data)},{len(data)}\n" for file, data in files.items()
+        )
         wheel.writestr(f"{name}.dist-info/RECORD", record)
     return path
+
+
+def _hash(data: bytes) -> str:
+    digest = hashlib.sha256(data).digest()
+    return base64.urlsafe_b64encode(digest).decode().rstrip("=")
 
 
 def simple_wheel(

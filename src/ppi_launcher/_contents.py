@@ -1,5 +1,6 @@
 """What an installed distribution provides as a package. None of its code is imported."""
 
+import re
 from importlib.metadata import Distribution, EntryPoint, distributions
 from importlib.util import find_spec
 from pathlib import Path
@@ -13,6 +14,25 @@ _GROUPS = (EXTENSIONS, SKILLS, PROMPTS)
 def contents(package: Distribution) -> list[EntryPoint]:
     """The entry points for ppi. Those of skills and prompt templates name a directory."""
     return [entry for entry in package.entry_points if entry.group in _GROUPS]
+
+
+def wrong_value(entry: EntryPoint) -> str | None:
+    """What is wrong with the value, which the build tools do not check."""
+    if entry.group == EXTENSIONS:
+        if entry.pattern.match(entry.value):
+            return None
+        needs = 'a function, as in "my_package:extension"'
+    else:
+        if re.fullmatch(r"[^\W\d]\w*(\.\w+)*", entry.value):
+            return None
+        needs = (
+            "a directory inside of a Python package, with dots and without a path, as in "
+            f'"my_package.{entry.group.removeprefix("ppi.")}"'
+        )
+    return (
+        f'The entry point "{entry.name}" in the group "{entry.group}" has the value '
+        f'"{entry.value}". It has to name {needs}.'
+    )
 
 
 def find_packages() -> list[str]:

@@ -36,7 +36,15 @@ from ppi._local import (
 )
 from ppi._models import Models, load_settings, project_settings
 from ppi._types import PpiError, SettingsError
-from ppi_launcher._contents import EXTENSIONS, PROMPTS, SKILLS, contents, folder_of
+from ppi_launcher import normal_name
+from ppi_launcher._contents import (
+    EXTENSIONS,
+    PROMPTS,
+    SKILLS,
+    contents,
+    folder_of,
+    wrong_value,
+)
 
 if TYPE_CHECKING:
     from ppi._extensions import Extension
@@ -89,7 +97,11 @@ class Resources:
                 self._given.append(ExtensionFile(os.fspath(item), path))
             else:
                 self._given.append(item)
-        self._packages = [entry for name in packages for entry in _contents(name)]
+        self._packages = [
+            entry
+            for name in {normal_name(name): name for name in packages}.values()
+            for entry in _contents(name)
+        ]
         self._discover = discover
         self._trust = trust
         self.is_trusted = trust is True
@@ -218,6 +230,8 @@ def _contents(package: str) -> list[EntryPoint]:
             f"The package {package!r} provides nothing for ppi: it has no entry points for "
             "extensions, skills or prompt templates."
         )
+    if problem := next(filter(None, map(wrong_value, found)), None):
+        raise PpiError(f"The package {package!r} cannot be used. {problem}")
     return found
 
 

@@ -56,9 +56,15 @@ def main() -> int:
 
 
 def clean(text: str) -> str:
-    """Without what could control the terminal, and without the credentials of URLs."""
+    """Without what could control the terminal, and without the credentials of URLs.
+
+    The user name for SSH is not secret, and the address does not work without it.
+    """
     text = "".join(c if c.isprintable() or c in "\n\t" else "?" for c in text)
-    return re.sub(r"(?<=://)(?!git@)[^/\s]*@", "***@", text)
+    text = re.sub(
+        r"(ssh://[^/\s:@]+@)|(?<=://)[^/\s]*@", lambda match: match[1] or "***@", text
+    )
+    return re.sub(r"(https?://[^\s?`]*\?)[^\s`]+", r"\1***", text)
 
 
 def settings_file() -> Path:
