@@ -1233,7 +1233,7 @@ class ExtensionHost:
         extension = info.extension or ""
         with _audit.acting({"extension": extension, "command": name}):
             try:
-                await _call(handler, arguments, ctx)
+                await _call(handler, arguments, owned(ctx, extension))
             except Exception as error:  # noqa: BLE001
                 self.report(extension, f"command /{name}", error, is_handler=True)
 
@@ -1258,7 +1258,7 @@ class ExtensionHost:
         ask(who)
         with _audit.acting(who):
             try:
-                result = await _call(handler, event, ctx)
+                result = await _call(handler, event, owned(ctx, api._name))
             except Exception:
                 ask(None)
                 raise
@@ -1537,6 +1537,21 @@ def _checked[T](adapter: TypeAdapter[T], value: object) -> T:
             f"it did not return what it should: {'; '.join(problems(error)[:3])}"
         ) from None
     return _fitting(cast(T, value), "What it returns")
+
+
+def owned[C: ExtensionContext](ctx: C, extension: str) -> C:
+    """The context for one extension, so that it is known also in a thread of its own."""
+
+    def compact(
+        custom_instructions: str | None = None,
+        *,
+        on_complete: Callable[[CompactionResult], object] | None = None,
+        on_error: Callable[[PpiError], object] | None = None,
+    ) -> None:
+        with _audit.acting(_audit.acting_for(extension)):
+            ctx.compact(custom_instructions, on_complete=on_complete, on_error=on_error)
+
+    return replace(ctx, compact=compact)
 
 
 async def _call[**P, T](

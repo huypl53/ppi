@@ -550,6 +550,25 @@ def test_command_forks_from_a_chosen_message(server: FakeServer) -> None:
     assert source.path.read_bytes() == before
 
 
+def test_message_of_an_extension_is_listed_as_its_own(server: FakeServer) -> None:
+    Path("asks.py").write_text(
+        "def extension(pi):\n"
+        "    @pi.register_command('ask')\n"
+        "    def ask(args, ctx):\n"
+        "        pi.send_user_message('Mine')\n",
+        encoding="utf-8",
+    )
+    for reply in ("One", "Two", "Three", "Four"):
+        server.reply(*anthropic_reply(reply))
+    run("-e", "asks.py", "-p", "/ask")
+    run("-c", "-p", "Yours")
+    (source,) = list_sessions()
+    resumed = run("-r", "-p", "c", typed="1\n")
+    assert "  [asks.py] Mine\n" in resumed.stderr
+    forked = run("--fork", source.id, "-p", "c", typed="2\n")
+    assert "   1  [asks.py] Mine\n   2  Yours\n" in forked.stderr
+
+
 # Importing
 
 

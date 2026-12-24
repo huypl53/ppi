@@ -11,7 +11,7 @@ from typing import cast
 
 from ppi._audit import is_audit
 from ppi._models import total_usage, unique_ids
-from ppi._session_file import Entry, content_text
+from ppi._session_file import Entry, content_text, senders
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
@@ -81,15 +81,13 @@ class HistoryItem:
 
 def history(branch: list[Entry], messages: list[AgentMessage]) -> list[HistoryItem]:
     """`messages` is the conversation that the branch holds."""
-    senders: dict[str, str] = {}
+    sent_by = senders(branch)
     inputs: dict[str, dict[str, dict[str, object]]] = {}
     answer = ""
     for entry in branch:
         data = _object(entry.get("data")) if is_audit(entry) else {}
         if _object(entry.get("message")).get("role") == "assistant":
             answer = str(entry["id"])
-        elif data.get("kind") == "user_message_sent":
-            senders[_text(data.get("entryId"))] = _text(data.get("extension"))
         elif data.get("kind") == "changed_input_ran":
             # An ID can come again in a later answer.
             ran = inputs.setdefault(answer, {})
@@ -109,8 +107,8 @@ def history(branch: list[Entry], messages: list[AgentMessage]) -> list[HistoryIt
     items: list[HistoryItem] = []
     for message in messages:
         id_ = next(ids.get(message["role"], iter(())), "")
-        extension = senders.get(id_) if message["role"] == "user" else None
-        items.append(HistoryItem(message, extension or None, inputs.get(id_, {})))
+        extension = sent_by.get(id_) if message["role"] == "user" else None
+        items.append(HistoryItem(message, extension, inputs.get(id_, {})))
     return items
 
 

@@ -115,7 +115,7 @@ def test_prompt_and_print_flag_need_each_other(args: list[str]) -> None:
 @pytest.mark.parametrize(
     "piped", ["A diff\n", " \n one\r\ntwo\t \n", "\ufeffmarked", " \n", ""]
 )
-@pytest.mark.parametrize("prompt", [["Review"], []])
+@pytest.mark.parametrize("prompt", [["Review"], [""], []])
 def test_piped_input_is_added_as_in_pi(
     server: FakeServer,
     pi: tuple[Path, Path],
@@ -123,8 +123,8 @@ def test_piped_input_is_added_as_in_pi(
     piped: str,
     prompt: list[str],
 ) -> None:
-    if not piped.strip() and not prompt:
-        result = run("-p", typed=piped)
+    if not piped.strip() and not any(prompt):
+        result = run("-p", *prompt, typed=piped)
         assert (result.returncode, result.stdout) == (2, "")
         assert "-p needs a prompt, as an argument or piped to ppi" in result.stderr
         return
@@ -138,6 +138,14 @@ def test_piped_input_is_added_as_in_pi(
         request.body["messages"][0]["content"][0]["text"] for request in server.requests
     )
     assert ours == theirs
+
+
+@pytest.mark.parametrize("option", [["-r"], ["--fork", "x"]])
+def test_piped_input_is_no_prompt_where_the_choice_is_read(option: list[str]) -> None:
+    result = run(*option, "-p", typed="1\nrest")
+    assert (result.returncode, result.stdout) == (2, "")
+    assert "as an argument, because stdin is for your choice" in result.stderr
+    assert "piped" not in result.stderr.splitlines()[-1]
 
 
 def test_piped_input_in_json_mode_and_not_in_utf_8(server: FakeServer) -> None:
@@ -229,6 +237,25 @@ def test_what_a_command_reports_goes_to_stderr(
     server.reply(*anthropic_reply("Fine"))
     result = run("-e", "notifies.py", *mode, "Hi")
     assert (result.returncode, result.stderr) == (0, "Careful\n")
+
+
+DELEGATES = """
+def extension(pi):
+    @pi.register_command("report")
+    def report(args, ctx):
+        ctx.ui.notify("Child is done")
+
+    @pi.register_command("delegate")
+    async def delegate(args, ctx):
+        async with await pi.create_child_session(ui=ctx.ui) as child:
+            await child.prompt("/report")
+"""
+
+
+def test_what_a_command_of_a_child_reports_goes_to_stderr(server: FakeServer) -> None:
+    Path("delegates.py").write_text(DELEGATES, encoding="utf-8")
+    result = run("-e", "delegates.py", "-p", "/delegate")
+    assert (result.returncode, result.stderr) == (0, "Child is done\n")
 
 
 PARTS = ("a\x1b", "[31", "mred\x1b[2J\x1b]0;t\x07 b\r", "\nc\x1b[")

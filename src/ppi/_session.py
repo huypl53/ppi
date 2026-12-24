@@ -49,6 +49,7 @@ from ppi._extensions import (
     FlagChooser,
     Flags,
     Notice,
+    owned,
 )
 from ppi._guidance import Guidance
 from ppi._http import ReplyEnd
@@ -627,10 +628,9 @@ class AgentSession:
 
         Do not await this in a tool or a handler, which have `ctx.compact()`.
         """
-        requested = None
-        if parent := self._parent():
-            requested = self._requested(parent, custom_instructions)
-        return await self._compact_for(parent, custom_instructions, requested)
+        who = self._outsider()
+        requested = self._requested(who, custom_instructions) if who else None
+        return await self._compact_for(who, custom_instructions, requested)
 
     def _requested(
         self, who: _audit.Actor, instructions: str | None
@@ -795,6 +795,18 @@ class AgentSession:
         """The same for the messages from `follow_up`."""
         return _texts(self._follow_up)
 
+    def get_queue(self) -> tuple[list[HistoryItem], list[HistoryItem]]:
+        """The messages of both, each with the extension that sent it."""
+        steering, follow_up = (
+            [
+                HistoryItem(queued.message, queued.extension)
+                for queued in queue
+                if queued.message["role"] == "user"
+            ]
+            for queue in (self._steering, self._follow_up)
+        )
+        return steering, follow_up
+
     def clear_queue(self) -> QueuedMessages:
         """Take back the user's messages that have not been sent yet, and return them.
 
@@ -868,7 +880,7 @@ class AgentSession:
         As in pi, this is recorded at once, and a running prompt uses the new model from
         its next turn on.
         """
-        self._set_model(name, self._parent())
+        self._set_model(name, self._outsider())
 
     def _set_model(self, name: str, who: _audit.Actor) -> None:
         """`who` is recorded, if it is an extension or the parent."""
@@ -878,9 +890,8 @@ class AgentSession:
             )
         model = self._models.find(name)
         key = request_key(model)
-        is_other = (model.provider, model.id) != (self._model.provider, self._model.id)
         with self._file.together():
-            if who and is_other:
+            if who:
                 self._save_note("model_changed", who, save=False)
             self._file.append(
                 "model_change",
@@ -1393,13 +1404,13 @@ class AgentSession:
 
     def _stop_from_outside(self) -> None:
         """For callers that have the session, which an extension gets only of a child."""
-        who = _audit.actor()
-        with _audit.acting(_audit.PARENT if self._is_child and who else who):
+        with _audit.acting(self._outsider()):
             self._stop()
 
-    def _parent(self) -> _audit.Actor:
-        """The parent, if one of its extensions calls. Empty for an application."""
-        return _audit.PARENT if self._is_child and _audit.actor() else {}
+    def _outsider(self) -> _audit.Actor:
+        """Who calls a method of the session. Empty for an application."""
+        who = _audit.actor()
+        return _audit.PARENT if self._is_child and who else who
 
     def _stop(self) -> None:
         if self._run and not self._run.done() and not self._signal.cancelled:
@@ -1803,11 +1814,13 @@ class AgentSession:
         }
 
     def _set_active_tools(self, extension: str, names: Sequence[str]) -> None:
-        before = self._active_tools().keys()
-        self._inactive = self._all_tools().keys() - set(names)
-        if (now := self._active_tools().keys()) != before:
+        tools = [name for name in self._all_tools() if name in names]
+        if tools != list(self._active_tools()):
             who = _audit.acting_for(extension)
-            self._note("active_tools_changed", who, tools=list(now))
+            if not self._note("active_tools_changed", who, tools=tools):
+                # The run ends with the error.
+                return
+        self._inactive = self._all_tools().keys() - set(names)
 
     def _add(self, message: CustomMessage) -> None:
         """Add a message to the conversation that is not part of a turn."""
@@ -2463,12 +2476,13 @@ class AgentSession:
             started[index] = time.perf_counter()
             result: ToolResult
             is_error = False
+            tool_ctx = ToolContext(**vars(ctx), call_id=call["id"], progress=progress)
             try:
                 who = {"extension": tool.extension, **about} if tool.extension else {}
                 with _audit.acting(who):
                     result = await tool.run(
                         arguments,
-                        ToolContext(**vars(ctx), call_id=call["id"], progress=progress),
+                        owned(tool_ctx, tool.extension) if tool.extension else tool_ctx,
                     )
                     is_error = result.pop("isError", False)
             except ToolError as error:

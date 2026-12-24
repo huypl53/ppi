@@ -1,6 +1,7 @@
 """What the session records about extensions, approvals and interruptions."""
 
 import asyncio
+import contextlib
 import functools
 import hashlib
 import json
@@ -9,6 +10,7 @@ import re
 import shutil
 import signal
 import subprocess
+import threading
 import time
 from collections.abc import Callable, Sequence
 from dataclasses import dataclass
@@ -1816,15 +1818,19 @@ def test_pi_goes_on_after_what_an_extension_did(
     who = {"extension": "acts.py", "command": "act"}
     data = [e["data"] for e in found if e.get("customType") == "ppi.audit"]
     (sent,) = [e for e in found if "By the command" in json.dumps(e)]
-    # Nothing about the model and the tools that were there already.
+    # Nothing about the tools that were on already.
     assert [one for one in data if one["kind"] != "extensions_loaded"] == [
+        {"kind": "model_changed", **who},
         {"kind": "model_changed", **who},
         {"kind": "active_tools_changed", **who, "tools": ["read"]},
         {"kind": "user_message_sent", **who, "entryId": sent["id"]},
     ]
     noted = [i for i, e in enumerate(found) if e.get("data") == data[-3]]
-    assert found[noted[0] + 1]["type"] == "model_change"
-    assert found[noted[0] + 1]["modelId"] == "claude-haiku-5-5"
+    changes = [found[i + 1] for i in noted]
+    assert [(e["type"], e["modelId"]) for e in changes] == [
+        ("model_change", "claude-opus-5-6"),
+        ("model_change", "claude-haiku-5-5"),
+    ]
 
     copy = tmp_path / "copy.jsonl"
     shutil.copy(path, copy)
@@ -1960,6 +1966,123 @@ async def test_compaction_of_an_application_has_no_extension(
         await session.compact("Names")
         session.set_model("anthropic/claude-haiku-5-5")
         assert audit(session) == []
+
+
+async def test_failed_summary_tells_who_asked_for_it(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("shrink")
+        def shrink(args: str, ctx: ExtensionContext) -> None:
+            ctx.compact()
+
+    server.reply(*anthropic_reply(" "))
+    async with await opened(extension, session_file=history(tmp_path)) as session:
+        await session.prompt("/shrink")
+        await session.wait_for_idle()
+        assert session.session_file
+        requested, paid = read_all(session.session_file)[-2:]
+    assert requested["data"] == {
+        "kind": "compaction_requested",
+        "extension": by(extension),
+        "command": "shrink",
+    }
+    assert paid["type"] == "usage"
+
+
+async def test_extension_that_holds_the_session_is_named(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    held: list[AgentSession] = []
+    work: list[asyncio.Task[Any]] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("shrink")
+        def shrink(args: str, ctx: ExtensionContext) -> None:
+            held[0].set_model("anthropic/claude-haiku-5-5")
+            work.append(asyncio.create_task(held[0].compact("Names")))
+
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Half", barrier))
+    server.reply(*anthropic_reply("Summary"))
+    async with await opened(extension, session_file=history(tmp_path)) as session:
+        held.append(session)
+        run = asyncio.create_task(session.prompt("Go"))
+        await asyncio.to_thread(barrier.reached.wait)
+        await session.prompt("/shrink")
+        await work[0]
+        await run
+        who = {"extension": by(extension), "command": "shrink"}
+        assert audit(session) == [
+            {"kind": "model_changed", **who},
+            {"kind": "run_aborted", **who},
+            {"kind": "compaction_requested", **who, "instructions": "Names"},
+        ]
+
+
+@pytest.mark.parametrize(
+    "kind",
+    [
+        "model_changed",
+        "active_tools_changed",
+        "user_message_sent",
+        "compaction_requested",
+    ],
+)
+async def test_extension_is_named_also_from_a_thread_of_its_own(
+    server: FakeServer, tmp_path: Path, kind: str
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("later")
+        async def later(args: str, ctx: ExtensionContext) -> None:
+            loop, done = asyncio.get_running_loop(), asyncio.Event()
+
+            def act() -> None:
+                match args:
+                    case "model_changed":
+                        pi.set_model("anthropic/claude-haiku-5-5")
+                    case "active_tools_changed":
+                        pi.set_active_tools(["read"])
+                    case "user_message_sent":
+                        pi.send_user_message("Hi")
+                    case "compaction_requested":
+                        ctx.compact()
+                done.set()
+
+            # A thread does not know which command has started it.
+            threading.Thread(target=loop.call_soon_threadsafe, args=[act]).start()
+            await done.wait()
+
+    for _ in range(2):
+        server.reply(*anthropic_reply("Fine"))
+    async with await opened(extension, session_file=history(tmp_path)) as session:
+        await session.prompt(f"/later {kind}")
+        await session.wait_for_idle()
+        # What an extension does on its own is saved once the session is used.
+        await session.prompt("Go")
+        (entry,) = audit(session)
+        assert (entry["kind"], entry["extension"]) == (kind, by(extension))
+
+
+async def test_tools_stay_if_their_change_cannot_be_recorded(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_command("only-read")
+        def only_read(args: str, ctx: ExtensionContext) -> None:
+            pi.set_active_tools(["read"])
+
+    for text in ("One", "Two"):
+        server.reply(*anthropic_reply(text))
+    async with await opened(extension) as session:
+        await session.prompt("Hi")
+        disk_is_full_for(monkeypatch, "active_tools_changed")
+        with contextlib.suppress(SessionFileError):
+            await session.prompt("/only-read")
+        await session.prompt("Go on")
+        assert "active_tools_changed" not in story(session)
+    before, after = (request.body["tools"] for request in server.requests)
+    assert after == before
 
 
 async def test_history_tells_what_ran_instead(server: FakeServer) -> None:

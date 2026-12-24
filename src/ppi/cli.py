@@ -316,9 +316,12 @@ def _checked_prompt(
         if args.prompt is not None:
             parser.error("-p and a prompt must be given together")
         return None
-    if args.prompt == "" or not (args.prompt or piped):
+    if not (args.prompt or piped):
         option = "-p" if args.print else "--mode json"
-        parser.error(f"{option} needs a prompt, as an argument or piped to ppi")
+        how = "as an argument or piped to ppi"
+        if args.resume or args.fork:
+            how = "as an argument, because stdin is for your choice"
+        parser.error(f"{option} needs a prompt, {how}")
     if not args.prompt:
         return piped
     # As in pi. But a file or a web page must not run a command of an extension.
@@ -567,7 +570,7 @@ def _session(args: argparse.Namespace) -> Path | Callable[[], Path] | None:
         return _find_session(args.session)
     if args.fork is not None:
         info = session_info(_find_session(args.fork))
-        options = [_one_line(text) for text in info.user_messages.values()]
+        options = [_said(info, entry_id) for entry_id in info.user_messages]
         index = _choose("message", [*options, "(the whole session)"])
         return partial(fork_session, info.path, [*info.user_messages, None][index])
     if args.resume:
@@ -600,9 +603,19 @@ def _find_session(name: str) -> Path:
 
 
 def _title(info: SessionInfo) -> str:
-    title = info.name or next(iter(info.user_messages.values()), "(no messages)")
+    first = next(iter(info.user_messages), None)
+    title = _said(info, first) if first else "(no messages)"
+    if info.name:
+        title = _one_line(info.name)
     time = info.modified.astimezone().strftime("%Y-%m-%d %H:%M")
-    return f"{time}  {_one_line(info.id)[:8]}  {_one_line(title)}"
+    return f"{time}  {_one_line(info.id)[:8]}  {title}"
+
+
+def _said(info: SessionInfo, entry_id: str) -> str:
+    """The start of a message, with the extension if one sent it."""
+    text = _one_line(info.user_messages[entry_id])
+    extension = info.extensions.get(entry_id)
+    return f"[{_one_line(extension)}] {text}" if extension else text
 
 
 def _quoted(text: str, length: int) -> str:

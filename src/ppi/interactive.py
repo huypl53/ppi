@@ -14,7 +14,7 @@ from collections import deque
 from collections.abc import Callable, Coroutine, Sequence
 from contextlib import suppress
 from importlib.metadata import version
-from typing import Literal, NamedTuple, TextIO
+from typing import Literal, NamedTuple, TextIO, cast
 
 from prompt_toolkit.application import Application
 from prompt_toolkit.buffer import Buffer
@@ -53,6 +53,7 @@ from ppi import (
     AgentEvent,
     AgentSession,
     CompactionError,
+    HistoryItem,
     PpiError,
     TextContent,
     UserInterface,
@@ -945,6 +946,9 @@ class Conversation:
 
     def _choose_model(self, name: str) -> None:
         level = self._session.thinking_level
+        if len(name.split()) > 1:
+            self._show_error("Give only one model, as /model provider/id.")
+            return
         if name:
             try:
                 self._session.set_model(name)
@@ -1118,9 +1122,10 @@ class Conversation:
         lines: StyleAndTextTuples = []
         if self._line:
             lines.append(("", _flat(self._line[-room:]) + "\n"))
+        steering, follow_up = self._session.get_queue()
         notes = [
-            *(f"Steering: {text}" for text in self._session.get_steering_messages()),
-            *(f"Follow-up: {text}" for text in self._session.get_follow_up_messages()),
+            *(_describe_queued("Steering", item) for item in steering),
+            *(_describe_queued("Follow-up", item) for item in follow_up),
         ]
         # Those that tell what they do come last, where there is room for them.
         for call, what in sorted(
@@ -1173,6 +1178,11 @@ def _cancel(task: asyncio.Task[None]) -> None:
 
 def _text_of(message: UserMessage) -> str:
     return as_typed("".join(block["text"] for block in message["content"]))
+
+
+def _describe_queued(what: str, item: HistoryItem) -> str:
+    sender = f" from {item.extension}" if item.extension else ""
+    return f"{what}{sender}: {_text_of(cast(UserMessage, item.message))}"
 
 
 def _flat(text: str) -> str:

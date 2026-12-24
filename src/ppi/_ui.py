@@ -100,8 +100,10 @@ class ExtensionUI(UserInterface):
                 f'The type of a message is "info", "warning" or "error", not {type!r}'
             )
         _text(message, "The message")
-        # The user has started the command, and waits for what it says.
-        if self.has_user or type != "info" or "command" in _audit.actor():
+        who = _audit.actor()
+        # The user has started the command, and waits for what it says. Without an actor,
+        # a child session passes on what it has already let through.
+        if self.has_user or type != "info" or not who or "command" in who:
             self._tell(self._user.notify, message, type)
 
     def set_status(self, key: str, text: str | None) -> None:

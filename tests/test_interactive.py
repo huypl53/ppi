@@ -1213,6 +1213,8 @@ def test_model_is_shown_and_changed(server: FakeServer) -> None:
         window.wait("nobody")
         window.send("/model openai/gpt-6-luna")
         window.wait("OPENAI_API_KEY")
+        window.send("/model anthropic/claude-haiku-5-5 extra")
+        window.wait("only one model")
         window.send("Go")
         window.wait("Hel")
         window.send("/model anthropic/claude-haiku-5-5")
@@ -1223,6 +1225,15 @@ def test_model_is_shown_and_changed(server: FakeServer) -> None:
         window.wait("Fine")
     models = [request.body["model"] for request in server.requests]
     assert models == ["claude-opus-5-6", "claude-haiku-5-5"]
+
+
+def test_level_that_a_model_changes_is_shown(server: FakeServer) -> None:
+    with opened("--thinking", "off") as window:
+        window.send("/model anthropic/claude-haiku-5-5")
+        window.wait("Model: anthropic/claude-haiku-5-5, thinking level: off")
+        # This one cannot answer without thinking.
+        window.send("/model anthropic/claude-opus-5-6")
+        window.wait("Model: anthropic/claude-opus-5-6, thinking level: low")
 
 
 BACKGROUND = """
@@ -1247,14 +1258,14 @@ def test_what_extensions_did_is_shown_as_theirs(server: FakeServer) -> None:
         window.send("Go")
         window.wait("Hel")
         window.send("/later")
-        window.wait("Follow-up: From the")
+        window.wait("Follow-up from later.py: From the")
         window.send("Mine")
         window.wait("Steering: Mine")
         window.type(CTRL_C)
         # Only the message of the user comes back. The other one stays queued.
         shown = window.wait_until_idle()
         assert re.search(r"\n> Mine\n", shown)
-        assert "Follow-up: From the" in shown
+        assert "Follow-up from later.py: From the" in shown
         window.type("\r")
         window.wait("Two")
         shown = window.wait_until_idle()
