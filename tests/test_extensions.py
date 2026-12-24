@@ -4,12 +4,14 @@ import os
 import subprocess
 import threading
 from collections.abc import Sequence
+from datetime import date
+from enum import Enum
 from pathlib import Path
 from typing import Annotated, Any
 
 import pytest
 from fake_server import FakeServer, anthropic_reply, anthropic_tools
-from pydantic import BaseModel, Field, field_validator
+from pydantic import AfterValidator, BaseModel, Field, field_validator
 from test_cli import PPI, run
 
 from ppi import (
@@ -697,7 +699,7 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
 @pytest.mark.parametrize(
     ("body", "expected"),
     [
-        ("1 / 0", "ZeroDivisionError: division by zero (bad.py, line 6)"),
+        ("1 / 0", "ZeroDivisionError: division by zero (bad.py, line 9)"),
         ("raise SystemExit(2)", "it tried to exit with status 2"),
         (
             "pi.on('tool_cal')",
@@ -712,6 +714,20 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
         (
             "pi.register_tool(f, description='x')",
             'Parameter "a" of tool "f" needs a type',
+        ),
+        ("pi.register_tool('f')", "needs a function, not 'f'"),
+        ("pi.on('tool_call')(None)", "needs a function, not None"),
+        *(
+            (
+                f"pi.register_tool({name}, description='x')",
+                f'Parameter "ctx" of tool "{name}" must have the type ToolContext',
+            )
+            for name in ("base", "maybe")
+        ),
+        (
+            "pi.register_tool(f, description='x', parameters={'type': 'object'})",
+            'calls the function of tool "f" with the arguments as one dictionary, and '
+            "the context: too many positional arguments",
         ),
         ("pi.register_tool(g, description='x')", "cannot have the parameter *a"),
         ("pi.register_tool(h, description='x')", "Unable to generate"),
@@ -735,6 +751,9 @@ async def test_extension_that_fails_to_load_is_named_and_left_out(
 ) -> None:
     write(
         "bad.py",
+        "from ppi import ExtensionContext, ToolContext\n"
+        "def base(ctx: ExtensionContext): ...\n"
+        "def maybe(ctx: ToolContext | None = None): ...\n"
         "def f(a): ...\ndef g(*a: int): ...\ndef h(a: open): ...\n"
         "def extension(pi):\n"
         "    pi.register_tool(lambda a, b: '', name='left', description='x', "
@@ -755,29 +774,21 @@ async def test_extension_that_fails_to_load_is_named_and_left_out(
     assert names == ["read", "bash", "good"]
 
 
-def test_command_names_what_failed_and_answers(server: FakeServer) -> None:
-    files = {
-        "syntax.py": "def extension(pi:\n",
-        "empty.py": "",
-        "crash.py": "def extension(pi):\n"
+def test_command_goes_on_if_an_extension_fails_later(server: FakeServer) -> None:
+    write(
+        "crash.py",
+        "def extension(pi):\n"
         "    @pi.on('tool_result')\n"
         "    def handler(event, ctx):\n"
         "        raise KeyError('id')\n",
-    }
-    for name, source in files.items():
-        write(name, source)
+    )
     server.reply(*anthropic_tools(("bash", {"command": "echo hi"})))
     server.reply(*anthropic_reply("Done"))
-    options = [option for name in (*files, "gone.py") for option in ("-e", name)]
-    result = run(*options, "-p", "Go")
+    result = run("-e", "crash.py", "-p", "Go")
     assert (result.returncode, result.stdout) == (0, "Done\n")
-    syntax, empty, gone, crash = result.stderr.splitlines()
-    assert "syntax.py" in syntax and "SyntaxError" in syntax and "line 1" in syntax
-    assert '"empty.py" could not be loaded' in empty
-    assert "no function named `extension`" in empty
-    assert '"gone.py" could not be loaded: FileNotFoundError' in gone
-    assert crash == (
-        "Extension \"crash.py\" failed in tool_result: KeyError: 'id' (crash.py, line 4)"
+    assert result.stderr == (
+        "Extension \"crash.py\" failed in tool_result: KeyError: 'id' "
+        "(crash.py, line 4)\n"
     )
 
 
@@ -916,3 +927,198 @@ def test_one_file_permission_gate_blocks_rm_rf(
         *("rm -rf is not allowed here.", True),
     )
     assert (fine["content"], fine["is_error"]) == ("ok\n", False)
+
+
+PRINTS = """
+import subprocess
+import sys
+
+print("loading")
+
+def extension(pi):
+    @pi.on("tool_call")
+    def gate(event, ctx):
+        print("gate")
+        subprocess.run(["echo", "child"])
+
+    @pi.register_tool
+    def chatty() -> str:
+        "Print."
+        print("tool", flush=True)
+        sys.stdout.write("no newline")
+        return "ok"
+"""
+
+
+def test_command_keeps_the_answer_apart_from_what_extensions_print(
+    server: FakeServer,
+) -> None:
+    write("prints.py", PRINTS)
+    server.reply(*anthropic_tools(("chatty", {})))
+    server.reply(*anthropic_reply("Done"))
+    result = run("-e", "prints.py", "-p", "Go")
+    assert (result.returncode, result.stdout) == (0, "Done\n")
+    assert sorted(result.stderr.split()) == sorted(
+        "loading gate child tool no newline".split()
+    )
+
+
+def test_command_stops_if_an_extension_does_not_load(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """As in pi, after it has named every one of them."""
+    write("syntax.py", "def extension(pi:\n")
+    write("empty.py", "")
+    write("fine.py", "def extension(pi):\n    print('fine')\n")
+    write("crash.py", "def extension(pi):\n    raise KeyError('id')\n")
+    names = ["syntax.py", "empty.py", "fine.py", "crash.py", "gone.py"]
+    options = [option for name in names for option in ("-e", name)]
+    result = run(*options, "-p", "Go")
+    assert (result.returncode, result.stdout) == (1, "")
+    syntax, empty, fine, crash, gone = result.stderr.splitlines()
+    assert '"syntax.py" could not be loaded: SyntaxError' in syntax
+    assert "line 1" in syntax
+    assert '"empty.py" could not be loaded' in empty
+    assert "no function named `extension`" in empty
+    assert fine == "fine"
+    assert crash == (
+        "Extension \"crash.py\" could not be loaded: KeyError: 'id' (crash.py, line 2)"
+    )
+    assert '"gone.py" could not be loaded: FileNotFoundError' in gone
+    assert server.requests == []
+    assert not list((tmp_path / "home").rglob("*.jsonl"))
+
+
+async def test_gates_see_defaults(server: FakeServer) -> None:
+    class Level(Enum):
+        LOW = "low"
+
+    seen: list[dict[str, Any]] = []
+    deployed: list[object] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        def deploy(
+            target: str = "production",
+            level: Any = Level.LOW,
+            when: date = date(2026, 1, 2),
+            retries: int = None,  # ty: ignore[invalid-parameter-default]
+            notes: Annotated[list[str], Field(default_factory=lambda: ["none"])] = ...,  # ty: ignore[invalid-parameter-default]
+        ) -> str:
+            """Deploy."""
+            deployed.append((target, level, when, retries))
+            return target
+
+        @pi.on("tool_call")
+        def change(event: ToolCallEvent, ctx: ExtensionContext) -> None:
+            if event["input"]["target"] == "clear":
+                event["input"].clear()
+
+        @pi.on("tool_call")
+        def gate(event: ToolCallEvent, ctx: ExtensionContext) -> Any:
+            seen.append(event["input"])
+            return {"block": event["input"]["target"] == "production"}
+
+    go = await Run(
+        server,
+        [
+            ("deploy", {}),
+            ("deploy", {"target": "clear"}),
+            ("deploy", {"target": None}),
+            ("deploy", {"target": "test"}),
+        ],
+    )(extension)
+    assert not go.errors
+    defaults = {
+        "target": "production",
+        "level": "low",
+        "when": "2026-01-02",
+        "retries": None,
+    }
+    assert seen == [defaults, defaults, defaults, defaults | {"target": "test"}]
+    assert go.texts == [*["Tool execution was blocked"] * 3, "test"]
+    # The function gets its own defaults, not what JSON makes of them.
+    assert deployed == [("test", Level.LOW, date(2026, 1, 2), None)]
+
+
+class Mute(Exception):
+    def __str__(self) -> str:
+        raise ZeroDivisionError
+
+
+class Stop(BaseException):
+    pass
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        (Mute(), "Mute"),
+        (Stop("now, please"), "it raised Stop: now, please"),
+        (KeyError("id"), "KeyError: 'id'"),
+        (ValueError("7"), "ValueError: 7"),
+        (
+            ExceptionGroup("two", [ValueError("a b"), ExceptionGroup("x", [Mute()])]),
+            "a b; Mute",
+        ),
+        (BaseExceptionGroup("one", [Stop()]), "it raised Stop"),
+    ],
+)
+async def test_any_exception_of_an_extension_is_contained(
+    server: FakeServer, error: BaseException, expected: str
+) -> None:
+    def broken(value: str) -> str:
+        raise error
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.register_tool
+        def thread() -> None:
+            """Fail in a thread."""
+            raise error
+
+        @pi.register_tool
+        async def loop() -> None:
+            """Fail on the event loop."""
+            raise error
+
+        @pi.register_tool
+        def check(value: Annotated[str, AfterValidator(broken)]) -> None:
+            """Fail in a validator."""
+
+    def handlers(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        def result(event: object, ctx: ExtensionContext) -> None:
+            raise error
+
+        @pi.on("tool_execution_end")
+        async def end(event: object, ctx: ExtensionContext) -> None:
+            raise error
+
+    def bad(pi: ExtensionAPI) -> None:
+        raise error
+
+    go = await Run(server, [("thread", {}), ("loop", {}), ("check", {"value": "a"})])(
+        extension, handlers, bad
+    )
+    thread, loop, check = go.texts
+    assert (thread, loop) == (expected, expected)
+    assert expected.split("; ")[-1].split(": ")[-1] in check
+    assert all(result["isError"] for result in go.results)
+    name = f"{__name__}.{test_any_exception_of_an_extension_is_contained.__name__}"
+    assert {error.event for error in go.errors} == {
+        *(None, "tool_result", "tool_execution_end")
+    }
+    for reported in go.errors:
+        assert name in str(reported)
+        assert expected.split("; ")[-1] in str(reported)
+
+
+async def test_keyboard_interrupt_is_not_swallowed(server: FakeServer) -> None:
+    async def main() -> None:
+        def extension(pi: ExtensionAPI) -> None:
+            raise KeyboardInterrupt
+
+        await create_agent_session(extensions=[extension])
+
+    with pytest.raises(KeyboardInterrupt):
+        await asyncio.to_thread(asyncio.run, main())

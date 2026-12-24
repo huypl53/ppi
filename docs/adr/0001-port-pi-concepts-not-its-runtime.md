@@ -13,4 +13,4 @@ Functions and parameters have Python names, but messages, events and tool result
 
 Existing pi packages must have their extension code rewritten in Python.
 
-A few details differ from pi on purpose. The input that a `tool_call` handler changed is checked again, after each handler, so that a permission gate sees exactly what will run. A gate that returns something it should not blocks the call. In print mode pi exits if an extension does not load, while `ppi` reports it and goes on.
+A few details differ from pi on purpose. The input that a `tool_call` handler changed is checked again, after each handler, so that a permission gate sees exactly what will run. A gate that returns something it should not blocks the call. A cancelled run gives tools and handlers two seconds, and then goes on without them, while pi waits for them. The SDK leaves out an extension that does not load, but the command stops, as in pi.

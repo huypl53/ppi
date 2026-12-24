@@ -1,5 +1,6 @@
 """Loads extensions, keeps what they register, and calls their event handlers."""
 
+import asyncio
 import itertools
 import os
 import sys
@@ -48,7 +49,11 @@ _modules = itertools.count(1)
 
 
 class ExtensionAPI:
-    """What the `extension` function of an extension receives."""
+    """What the `extension` function of an extension receives.
+
+    Each session calls the function again, so keep the state of an extension inside of
+    it, and not in the module.
+    """
 
     def __init__(self, name: str) -> None:
         self._name = name
@@ -174,8 +179,11 @@ class ExtensionAPI:
 
         - `tool_call`: before a tool runs. Change `event["input"]`, or block the call by
           returning `{"block": True, "reason": "..."}`. An error in the handler blocks it.
+          The input includes the defaults of the function's own arguments, if JSON can
+          hold them. It lacks a `default_factory`, the defaults inside of a nested model,
+          and what a tool with `parameters` does about arguments that are left out.
         - `tool_result`: after a tool has run. Return the fields to replace, such as
-          `{"content": [...]}`.
+          `{"content": [...]}`. If the handler fails, the model gets the original result.
         - `tool_execution_start`, `tool_execution_update`, `tool_execution_end`: only
           for information.
         """
@@ -185,6 +193,8 @@ class ExtensionAPI:
             )
 
         def register(handler: Handler[Any, Any]) -> Handler[Any, Any]:
+            if not callable(handler):
+                raise TypeError(f'on("{event}") needs a function, not {handler!r}')
             self._handlers.setdefault(event, []).append(handler)
             return handler
 
@@ -206,8 +216,8 @@ class ExtensionHost:
         api = ExtensionAPI(name)
         try:
             if isinstance(source, str | os.PathLike):
-                source = await call(_from_file, name)
-            await call(source, api)
+                source = await _call(_from_file, name)
+            await _call(source, api)
         except Exception as error:  # noqa: BLE001, one extension must not stop the agent
             self._report(ExtensionError(name, None, error))
         else:
@@ -224,7 +234,7 @@ class ExtensionHost:
     async def notify(self, event: _ToolExecutionEvent, ctx: ExtensionContext) -> None:
         for api, handler in self._handlers(event["type"]):
             try:
-                await call(handler, json_copy(event), ctx)
+                await _call(handler, json_copy(event), ctx)
             except Exception as error:  # noqa: BLE001
                 self._report(ExtensionError(api._name, event["type"], error))
 
@@ -237,6 +247,8 @@ class ExtensionHost:
     ) -> dict[str, object]:
         """The arguments to run the tool with. Raises ToolError if it must not run."""
         for api, handler in self._handlers("tool_call"):
+            if ctx.signal.cancelled:
+                break
             event: ToolCallEvent = {
                 "type": "tool_call",
                 "toolCallId": call_id,
@@ -244,12 +256,12 @@ class ExtensionHost:
                 "input": arguments,
             }
             try:
-                decision = _DECISION.validate_python(await call(handler, event, ctx))
-                if decision and decision["block"]:
-                    break
-                # Checked after each handler, so that the next one, which may be a
-                # permission gate, sees exactly what would run.
-                arguments = tool.check(event["input"])
+                decision = _DECISION.validate_python(await _call(handler, event, ctx))
+                blocked = bool(decision and decision["block"])
+                if not blocked:
+                    # Checked after each handler, so that the next one, which may be a
+                    # permission gate, sees exactly what would run.
+                    arguments = tool.check(event["input"])
             except Exception as error:  # noqa: BLE001
                 self._report(ExtensionError(api._name, "tool_call", error))
                 # Without its text, which can hold secrets.
@@ -257,9 +269,11 @@ class ExtensionHost:
                     f'The call was blocked, because the extension "{api._name}" failed '
                     f"while it checked the call ({type(error).__name__})."
                 ) from error
-        else:
-            return arguments
-        raise ToolError(decision.get("reason") or "Tool execution was blocked")
+            if decision and blocked:
+                raise ToolError(decision.get("reason") or "Tool execution was blocked")
+        if ctx.signal.cancelled:
+            raise ToolError("Operation aborted")
+        return arguments
 
     async def after_call(
         self, event: ToolResultEvent, ctx: ExtensionContext
@@ -268,7 +282,7 @@ class ExtensionHost:
         for api, handler in self._handlers("tool_result"):
             try:
                 patch = _PATCH.validate_python(
-                    await call(handler, json_copy(event), ctx)
+                    await _call(handler, json_copy(event), ctx)
                 )
                 if patch:
                     event = {**event, **json_copy(patch)}
@@ -282,6 +296,20 @@ class ExtensionHost:
             for api in self._loaded
             for handler in api._handlers.get(event, ())
         ]
+
+
+async def _call[**P, T](
+    function: Callable[P, Awaitable[T] | T], *args: P.args, **kwargs: P.kwargs
+) -> T:
+    """Like `call`, but raises a cancellation that the function swallowed."""
+    task = asyncio.current_task()
+    before = task.cancelling() if task else 0
+    try:
+        return await call(function, *args, **kwargs)
+    finally:
+        if task and task.cancelling() > before:
+            # A bare `except:` is enough for that.
+            raise asyncio.CancelledError
 
 
 def _from_file(name: str) -> Extension:

@@ -9,8 +9,9 @@ import math
 import re
 import threading
 import typing
-from collections.abc import Awaitable, Callable
-from dataclasses import dataclass
+from collections.abc import Awaitable, Callable, Generator
+from contextlib import contextmanager
+from dataclasses import dataclass, field
 from typing import Any
 
 import jsonschema
@@ -18,23 +19,32 @@ from pydantic import TypeAdapter, ValidationError
 from referencing import Registry
 
 from ppi._signal import CancelSignal
-from ppi._types import Tool, ToolResult
+from ppi._types import Tool, ToolResult, describe
 
 MAX_ERRORS = 10
 
 
 @dataclass(frozen=True)
 class ExtensionContext:
-    """What a handler or a tool can know about the session it runs in."""
+    """What a handler or a tool can know about the session it runs in.
+
+    Only ppi creates contexts. Later versions may add fields.
+    """
 
     cwd: str
     signal: CancelSignal
-    """Set when the user interrupts."""
+    """Set when the user interrupts. There is always one: outside a run it is not set.
+
+    Return soon after that. What still runs two seconds later is cancelled.
+    """
 
 
 @dataclass(frozen=True)
 class ToolContext(ExtensionContext):
-    """What a tool gets besides its arguments."""
+    """What a tool gets besides its arguments.
+
+    Only ppi creates contexts. Later versions may add fields.
+    """
 
     call_id: str
     progress: Callable[[str | ToolResult], None]
@@ -59,9 +69,11 @@ class RegisteredTool:
     sequential: bool = False
     convert: Callable[[dict[str, object]], object] | None = None
     """Raises if a typed function does not accept the arguments."""
+    defaults: dict[str, object] = field(default_factory=dict)
+    """Of a typed function, as far as its schema shows them."""
 
     def check(self, arguments: dict[str, object]) -> dict[str, object]:
-        """A copy of the arguments to run the tool with. Raises ToolError."""
+        """The arguments to run the tool with, and the defaults. Raises ToolError."""
         name = self.declaration["name"]
         try:
             arguments = json_copy(arguments)
@@ -73,14 +85,16 @@ class RegisteredTool:
         try:
             validator = _validator(self.declaration["parameters"])
             _coerce(validator, arguments)
+            given = _without(self.defaults, arguments)
             errors = [
                 ".".join([*map(str, error.absolute_path)]) + f": {error.message}"
                 if error.absolute_path
                 else error.message
-                for error in validator.iter_errors(arguments)
+                for error in validator.iter_errors(given)
             ]
             if not errors and self.convert:
-                self.convert(arguments)
+                with contained():
+                    self.convert(given)
         except ValidationError as error:
             errors = _problems(error)
         except RecursionError:
@@ -89,14 +103,14 @@ class RegisteredTool:
             ) from None
         # Among others, what a validator of a typed function raises.
         except Exception as error:  # noqa: BLE001
-            errors = [str(error) or type(error).__name__]
+            errors = [describe(error)]
         if errors:
             listed = "\n".join(f"  - {error}" for error in errors[:MAX_ERRORS])
             raise ToolError(
                 f'Validation failed for tool "{name}":\n{listed}\n\n'
                 f"Received arguments:\n{json.dumps(arguments)}"
             )
-        return arguments
+        return json_copy(self.defaults) | given
 
     async def run(self, arguments: dict[str, object], ctx: ToolContext) -> ToolResult:
         """Raises ToolError with what to tell the model if the tool fails."""
@@ -112,7 +126,7 @@ class RegisteredTool:
             raise
         # Whatever goes wrong in a tool is for the model to read and work around.
         except Exception as error:  # noqa: BLE001
-            raise ToolError(str(error) or type(error).__name__) from error
+            raise ToolError(describe(error)) from error
 
 
 def define_tool(
@@ -126,6 +140,8 @@ def define_tool(
     sequential: bool,
 ) -> RegisteredTool:
     """Raises ValueError or TypeError if a provider or the agent could not use it."""
+    if not callable(function):
+        raise TypeError(f"register_tool needs a function, not {function!r}")
     name = name or getattr(function, "__name__", "")
     # One bad name or schema would make the provider refuse every request.
     if not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
@@ -144,8 +160,9 @@ def define_tool(
     if isinstance(prompt_guidelines, str):
         raise TypeError(f'prompt_guidelines of tool "{name}" must be a list of strings')
     convert = None
+    defaults: dict[str, object] = {}
     if parameters is None:
-        parameters, convert, function = _typed(name, function)
+        parameters, defaults, convert, function = _typed(name, function)
     parameters = json_copy(parameters)
     if parameters.get("type") != "object":
         raise ValueError(f'The parameters of tool "{name}" must have the type "object"')
@@ -158,6 +175,8 @@ def define_tool(
             f'The parameters of tool "{name}" are not a valid JSON Schema: '
             f"{error.message}"
         ) from None
+    if not convert:
+        _check_takes_two(name, function)
     return RegisteredTool(
         {"name": name, "description": description, "parameters": parameters},
         function,
@@ -165,13 +184,34 @@ def define_tool(
         tuple(rule.strip() for rule in prompt_guidelines),
         sequential,
         convert,
+        defaults,
     )
+
+
+def _check_takes_two(name: str, function: ToolFunction) -> None:
+    try:
+        signature = inspect.signature(function)
+    except ValueError:
+        # Some functions written in C do not tell.
+        return
+    try:
+        signature.bind({}, None)
+    except TypeError as error:
+        raise TypeError(
+            f'With parameters=, ppi calls the function of tool "{name}" with the '
+            f"arguments as one dictionary, and the context: {error}"
+        ) from None
 
 
 def _typed(
     name: str, function: ToolFunction
-) -> tuple[dict[str, Any], Callable[[dict[str, object]], object], ToolFunction]:
-    """The schema of a typed function, a check for its arguments, and a way to call it."""
+) -> tuple[
+    dict[str, Any],
+    dict[str, object],
+    Callable[[dict[str, object]], object],
+    ToolFunction,
+]:
+    """Its schema, its defaults, a check for its arguments, and a way to call it."""
     signature = inspect.signature(function)
     hints = typing.get_type_hints(function, include_extras=True)
     contexts = [key for key in signature.parameters if hints.get(key) is ToolContext]
@@ -192,6 +232,11 @@ def _typed(
                 f'Parameter "{key}" of tool "{name}" needs a type, so that the model '
                 "knows what to send. The type of the context is ToolContext."
             )
+        if {ExtensionContext, ToolContext} & {hints[key], *typing.get_args(hints[key])}:
+            raise TypeError(
+                f'Parameter "{key}" of tool "{name}" must have the type ToolContext, '
+                "and no other, to receive the context."
+            )
         accepted.append(parameter.replace(annotation=hints[key]))
 
     def collect(**arguments: object) -> dict[str, object]:
@@ -205,19 +250,28 @@ def _typed(
     collect.__annotations__ = {key.name: key.annotation for key in accepted}
     adapter: TypeAdapter[dict[str, object]] = TypeAdapter(collect)  # ty: ignore[invalid-type-form]
 
+    schema = adapter.json_schema()
+    defaults = {
+        key: json_copy(argument["default"])
+        for key, argument in schema.get("properties", {}).items()
+        if "default" in argument
+    }
+
     def convert(arguments: dict[str, object]) -> dict[str, object]:
         return adapter.validate_json(json.dumps(arguments))
 
     def run(
         arguments: dict[str, object], ctx: ToolContext
     ) -> Awaitable[ToolOutput] | ToolOutput:
-        return function(**convert(arguments), **dict.fromkeys(contexts, ctx))
+        # The function has its own defaults. JSON cannot hold every one of them.
+        given = convert(_without(defaults, arguments))
+        return function(**given, **dict.fromkeys(contexts, ctx))
 
     async def run_async(arguments: dict[str, object], ctx: ToolContext) -> ToolOutput:
         output = run(arguments, ctx)
         return await output if inspect.isawaitable(output) else output
 
-    return adapter.json_schema(), convert, run_async if _is_async(function) else run
+    return schema, defaults, convert, run_async if _is_async(function) else run
 
 
 def to_result(output: object) -> ToolResult:
@@ -244,10 +298,22 @@ _RESULT = TypeAdapter(ToolResult)
 async def call[**P, T](
     function: Callable[P, Awaitable[T] | T], *args: P.args, **kwargs: P.kwargs
 ) -> T:
-    """Call code of an extension. All that goes wrong in it is raised as an Exception."""
-    try:
+    """Call code of an extension. See `contained`."""
+    with contained():
         result = function(*args, **kwargs)
         return await result if inspect.isawaitable(result) else result
+
+
+@contextmanager
+def contained() -> Generator[None]:
+    """Raise all that goes wrong in the code of an extension as an Exception.
+
+    What does not come from the extension passes: Ctrl-C, and that the run is cancelled.
+    """
+    try:
+        yield
+    except (Exception, KeyboardInterrupt, GeneratorExit):
+        raise
     except SystemExit as error:
         raise RuntimeError(f"it tried to exit with status {error.code}") from error
     except asyncio.CancelledError as error:
@@ -256,6 +322,22 @@ async def call[**P, T](
             raise
         # Something it waited for was cancelled, and not the run.
         raise RuntimeError("it was cancelled") from error
+    except BaseException as error:
+        if isinstance(error, BaseExceptionGroup) and error.subgroup(KeyboardInterrupt):
+            raise
+        raise RuntimeError(f"it raised {describe(error, with_type=True)}") from error
+
+
+def _without(
+    defaults: dict[str, object], arguments: dict[str, object]
+) -> dict[str, object]:
+    """The arguments that are not only the default."""
+    return {
+        key: value
+        for key, value in arguments.items()
+        # As JSON, because in Python True equals 1.
+        if key not in defaults or json.dumps(value) != json.dumps(defaults[key])
+    }
 
 
 def json_copy[T](value: T) -> T:

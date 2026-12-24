@@ -269,7 +269,7 @@ class AgentSession:
 
     def _stop(self) -> None:
         if self._run and not self._run.done() and not self._signal.cancelled:
-            self._signal.set()
+            self._signal._set()
             # Not at once, because a run that has not started yet would never record
             # the user's message.
             asyncio.get_running_loop().call_soon(self._run.cancel)
@@ -534,9 +534,11 @@ class AgentSession:
                 published.set()
 
         async def give_up(index: int, end: ToolExecutionEnd) -> None:
-            if index not in announced:
-                await announce(index)
-            await self._notify(end, signal)
+            try:
+                if index not in announced:
+                    await announce(index)
+            finally:
+                await self._notify(end, signal)
 
         await supervisor.finish(check())
         work: list[Coroutine[None, None, None]] = []
@@ -595,7 +597,7 @@ class _Supervisor:
             yield
         except Exception as error:  # noqa: BLE001
             self.failures.append(error)
-            self.signal.set()
+            self.signal._set()
 
     async def finish(self, *work: Coroutine[None, None, None]) -> None:
         """Wait for the work. Once the run is cancelled, only for a limited time."""
@@ -612,12 +614,12 @@ class _Supervisor:
                     return_when=asyncio.FIRST_EXCEPTION,
                 )
             except asyncio.CancelledError:
-                self.signal.set()
+                self.signal._set()
                 wait = GRACE_SECONDS if self._deadline is None else HURRY_SECONDS
                 self._deadline = now() + wait
                 continue
             if self._failed(done):
-                self.signal.set()
+                self.signal._set()
                 self._deadline = self._deadline or now() + GRACE_SECONDS
         for task in running:
             task.cancel()

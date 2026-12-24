@@ -388,7 +388,7 @@ opens = Path.open
 
 def stuck(path, *args, **options):
     if path.name == "stuck":
-        print("stuck", flush=True)
+        print("stuck", file=sys.stderr, flush=True)
         threading.Event().wait()
     return opens(path, *args, **options)
 
@@ -412,8 +412,8 @@ def test_command_ends_although_a_tool_does_not(
         started(python, "-c", STUCK) as impatient,
     ):
         for process in (patient, impatient):
-            assert process.stdout
-            assert process.stdout.readline() == b"stuck\n"
+            assert process.stderr
+            assert process.stderr.readline() == b"stuck\n"
         patient.send_signal(signal.SIGTERM)
         began = time.monotonic()
         impatient.send_signal(signal.SIGINT)

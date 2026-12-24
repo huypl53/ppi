@@ -5,7 +5,9 @@ import os
 import signal
 import sys
 import threading
+from functools import partial
 from importlib.metadata import version
+from typing import TextIO
 
 from ppi import (
     AgentEvent,
@@ -56,10 +58,12 @@ def main() -> int:
     # A character that stdout cannot show must not end the run and lose the answer.
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
+    answer = _reserve_stdout()
     try:
         return asyncio.run(
             _print_answer(
                 args.prompt,
+                answer,
                 model=args.model,
                 persist=not args.no_session,
                 show_usage=args.usage,
@@ -70,12 +74,30 @@ def main() -> int:
         print(error, file=sys.stderr)
     except BrokenPipeError:
         # The reader has gone. Python would fail again when it flushes stdout at exit.
-        os.dup2(os.open(os.devnull, os.O_WRONLY), sys.stdout.fileno())
+        if answer:
+            os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
     return 1
+
+
+def _reserve_stdout() -> TextIO | None:
+    """The stdout, for the answer alone. As in pi, all else that is printed goes to stderr.
+
+    So does the output of other programs that an extension runs, unlike in pi.
+    """
+    answer = sys.stdout
+    if isinstance(answer, io.TextIOWrapper) and sys.stderr:
+        number = answer.fileno()
+        answer = open(  # noqa: SIM115, open until the end
+            os.dup(number), "w", encoding=answer.encoding, errors=answer.errors
+        )
+        os.dup2(sys.stderr.fileno(), number)
+        sys.stdout = sys.stderr
+    return answer
 
 
 async def _print_answer(
     prompt: str,
+    answer: TextIO | None,
     *,
     model: str | None,
     persist: bool,
@@ -110,6 +132,7 @@ async def _print_answer(
     try:
         return await _run_prompt(
             prompt,
+            answer,
             model=model,
             persist=persist,
             show_usage=show_usage,
@@ -130,19 +153,30 @@ async def _print_answer(
 
 async def _run_prompt(
     prompt: str,
+    answer: TextIO | None,
     *,
     model: str | None,
     persist: bool,
     show_usage: bool,
     extensions: list[str],
 ) -> int:
+    unloaded: list[ExtensionError] = []
+
+    def report(error: ExtensionError) -> None:
+        print(error, file=sys.stderr)
+        if error.event is None:
+            unloaded.append(error)
+
     async with await create_agent_session(
         model=model,
         settings=load_settings(),
         persist=persist,
         extensions=extensions,
-        on_extension_error=_print_extension_error,
+        on_extension_error=report,
     ) as session:
+        if unloaded:
+            # As in pi. One of them may be the gate that the user relies on.
+            return 1
         if session.model.cost is None:
             print(
                 f"Warning: the prices of {session.model.provider}/{session.model.id} "
@@ -150,19 +184,19 @@ async def _run_prompt(
                 "~/.ppi/settings.json.",
                 file=sys.stderr,
             )
-        session.subscribe(_print_event)
+        session.subscribe(partial(_print_event, answer))
         await session.prompt(prompt)
-        answer = session.messages[-1]
+        last = session.messages[-1]
         if show_usage:
             print(
                 _describe(session.usage, session.model.cost is not None),
                 file=sys.stderr,
             )
-    if answer["role"] == "assistant":
-        if answer["stopReason"] in ("error", "aborted"):
-            print(answer.get("errorMessage"), file=sys.stderr)
+    if last["role"] == "assistant":
+        if last["stopReason"] in ("error", "aborted"):
+            print(last.get("errorMessage"), file=sys.stderr)
             return 1
-        if answer["stopReason"] == "length":
+        if last["stopReason"] == "length":
             print(
                 "The answer was truncated: the model reached its output "
                 "limit. Ask for a shorter one.",
@@ -172,21 +206,17 @@ async def _run_prompt(
     return 0
 
 
-def _print_extension_error(error: ExtensionError) -> None:
-    print(error, file=sys.stderr)
-
-
-def _print_event(event: AgentEvent) -> None:
+def _print_event(answer: TextIO | None, event: AgentEvent) -> None:
     if event["type"] == "message_update":
         update = event["assistantMessageEvent"]
         if update["type"] == "text_delta":
-            print(update["delta"], end="", flush=True)
+            print(update["delta"], end="", file=answer, flush=True)
     elif event["type"] == "message_end":
         message = event["message"]
         if message["role"] == "assistant" and any(
             block["type"] == "text" for block in message["content"]
         ):
-            print(flush=True)
+            print(file=answer, flush=True)
 
 
 def _describe(usage: Usage, prices_known: bool) -> str:

@@ -266,6 +266,27 @@ class SessionClosedError(PpiError):
     """The session was used after it was closed, or closed during a prompt."""
 
 
+def _leaves(error: BaseException) -> list[BaseException]:
+    if isinstance(error, BaseExceptionGroup):
+        return [leaf for inner in error.exceptions for leaf in _leaves(inner)]
+    return [error]
+
+
+def describe(error: BaseException, *, with_type: bool = False) -> str:
+    """What an exception says, with its type if you ask for it or it says little."""
+    texts = []
+    for leaf in _leaves(error):
+        try:
+            text = str(leaf).strip()
+        except Exception:  # noqa: BLE001, extensions bring their own exceptions
+            text = ""
+        # A single word is often only the name of what is missing.
+        if with_type or isinstance(leaf, KeyError) or " " not in text:
+            text = f"{type(leaf).__name__}: {text}".removesuffix(": ")
+        texts.append(text)
+    return "; ".join(texts)
+
+
 class ExtensionError(PpiError):
     """An extension failed. The exception that it raised is the `__cause__`."""
 
@@ -275,12 +296,15 @@ class ExtensionError(PpiError):
         self.event = event
         """The event it was handling, or None if it failed to load."""
         doing = f"failed in {event}" if event else "could not be loaded"
-        frames = traceback.extract_tb(cause.__traceback__)
-        # In its own file, and not in a library that it called.
-        own = [frame for frame in frames if frame.filename == extension]
-        where = f" ({own[-1].filename}, line {own[-1].lineno})" if own else ""
+        where = ""
+        for error in (*_leaves(cause), cause, *_leaves(cause.__cause__ or cause)):
+            frames = traceback.extract_tb(error.__traceback__)
+            # In its own file, and not in a library that it called.
+            if own := [frame for frame in frames if frame.filename == extension]:
+                where = f" ({own[-1].filename}, line {own[-1].lineno})"
+                break
         super().__init__(
-            f'Extension "{extension}" {doing}: {type(cause).__name__}: {cause}{where}'
+            f'Extension "{extension}" {doing}: {describe(cause, with_type=True)}{where}'
         )
         self.__cause__ = cause
 

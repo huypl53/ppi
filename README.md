@@ -80,4 +80,12 @@ uv run ppi -e my_extension.py -p "How many words does README.md have?"
 
 `register_tool` and `on` document the rest: a raw JSON Schema instead of type hints, prompt guidance, sequential tools, and the other events. An application passes the same function to `create_agent_session(extensions=[extension])`.
 
-An extension runs with all the rights of your user account. One that fails to load is reported on stderr and left out, and `ppi` goes on without it, so look there before you rely on a permission gate. A gate that fails later blocks the call.
+An extension runs with all the rights of your user account. `ppi` stops before it asks the model if one does not load. Through the SDK, such an extension is reported and left out unless you raise the error in `on_extension_error`, so do that if you rely on a permission gate.
+
+An extension that fails later is reported, and the agent goes on. A `tool_call` handler that fails blocks the call. A `tool_result` handler that fails lets the original result through, so do not count on one to keep secrets from the model.
+
+A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.
+
+On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled. No other tool starts after the signal.
+
+Only ppi creates `ExtensionContext` and `ToolContext`, and later versions may add fields to them. Keep the state of an extension inside of `extension()`, because each session calls it again. What an extension prints goes to stderr, so that stdout holds only the answer.

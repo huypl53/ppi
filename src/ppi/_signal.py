@@ -4,7 +4,10 @@ import asyncio
 
 
 class CancelSignal:
-    """Set once, when a run is cancelled. Code in threads can check `cancelled`."""
+    """Tells a tool or a handler to stop. Code in threads can check `cancelled`.
+
+    Only ppi sets it, once, when the user interrupts the run.
+    """
 
     def __init__(self) -> None:
         self._event = asyncio.Event()
@@ -16,5 +19,5 @@ class CancelSignal:
     async def wait(self) -> None:
         await self._event.wait()
 
-    def set(self) -> None:
+    def _set(self) -> None:
         self._event.set()
