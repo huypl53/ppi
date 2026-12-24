@@ -24,6 +24,20 @@ type Entry = dict[str, Any]
 
 
 def read(path: Path) -> list[Entry]:
+    """What a session holds as in pi, without the audit, which has its own tests."""
+    parents: dict[object, object] = {}
+    entries: list[Entry] = []
+    for entry in read_all(path):
+        if entry.get("parentId") in parents:
+            entry["parentId"] = parents[entry["parentId"]]
+        if entry.get("customType") == "ppi.audit":
+            parents[entry["id"]] = entry["parentId"]
+        else:
+            entries.append(entry)
+    return entries
+
+
+def read_all(path: Path) -> list[Entry]:
     text = path.read_text(encoding="utf-8")
     assert text.endswith("\n")
     return [json.loads(line) for line in text.removesuffix("\n").split("\n")]

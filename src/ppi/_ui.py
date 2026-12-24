@@ -4,6 +4,7 @@ import asyncio
 from collections.abc import Awaitable, Callable, Sequence
 from typing import Literal, get_args
 
+from ppi import _audit
 from ppi._signal import CancelSignal
 from ppi._types import PpiError
 
@@ -52,7 +53,7 @@ class UserInterface:
 class ExtensionUI(UserInterface):
     """Passes on to the user what extensions want, one dialog at a time.
 
-    All answers come through `_ask`, so the audit (ticket 18) can record them there.
+    All answers come through `_ask`, which records them.
     """
 
     def __init__(
@@ -62,11 +63,17 @@ class ExtensionUI(UserInterface):
         turn: asyncio.Lock,
         statuses: set[str],
         is_replaced: Callable[[], bool],
+        record: Callable[..., bool],
+        can_redact_results: Callable[[], bool],
     ) -> None:
         """`turn` is held while a dialog is open. All contexts of a session share it.
 
         They also share `statuses`, the keys of those in view. Nothing is shown any more
         once a reload has replaced the extension.
+
+        `record` gets the kind and the fields of an entry for the audit, and returns
+        whether it was recorded. `can_redact_results` tells whether an extension may take
+        something out of what a tool returns.
         """
         self._user = user or UserInterface()
         self._has_user = user is not None
@@ -74,6 +81,10 @@ class ExtensionUI(UserInterface):
         self._turn = turn
         self._statuses = statuses
         self._is_replaced = is_replaced
+        self._record = record
+        self._can_redact_results = can_redact_results
+        self._unasked: list[object] = []
+        """The questions that nobody could see, to record each one once."""
         self._loop = asyncio.get_running_loop()
 
     def notify(self, message: str, type: NoticeType = "info") -> None:
@@ -97,24 +108,38 @@ class ExtensionUI(UserInterface):
         if isinstance(options, str) or not options:
             raise ValueError("select needs a list with at least one option")
         options = [_text(option, "An option") for option in options]
-        answer = await self._ask(lambda: self._user.select(title, options))
-        if answer is not None and answer not in options:
-            raise ValueError(f"The answer {answer!r} is none of the options")
-        return answer
+
+        async def ask() -> str | None:
+            answer = await self._user.select(title, options)
+            if answer is not None and answer not in options:
+                raise ValueError(f"The answer {answer!r} is none of the options")
+            return answer
+
+        return await self._ask(ask, "select", title=title, options=options)
 
     async def confirm(self, title: str, message: str = "") -> bool | None:
         _text(title, "The title")
         _text(message, "The message")
-        answer = await self._ask(lambda: self._user.confirm(title, message))
-        if answer is not None and not isinstance(answer, bool):
-            raise TypeError(f"The answer must be True, False or None, not {answer!r}")
-        return answer
+
+        async def ask() -> bool | None:
+            answer = await self._user.confirm(title, message)
+            if answer is not None and not isinstance(answer, bool):
+                raise TypeError(
+                    f"The answer must be True, False or None, not {answer!r}"
+                )
+            return answer
+
+        return await self._ask(ask, "confirm", title=title, message=message)
 
     async def input(self, title: str, placeholder: str = "") -> str | None:
         _text(title, "The title")
         _text(placeholder, "The placeholder")
-        answer = await self._ask(lambda: self._user.input(title, placeholder))
-        return None if answer is None else _text(answer, "The answer")
+
+        async def ask() -> str | None:
+            answer = await self._user.input(title, placeholder)
+            return None if answer is None else _text(answer, "The answer")
+
+        return await self._ask(ask, "input", title=title, placeholder=placeholder)
 
     def _tell[*P](self, function: Callable[[*P], None], *args: *P) -> None:
         try:
@@ -132,13 +157,31 @@ class ExtensionUI(UserInterface):
             # Tools that are not async call this from their own thread.
             self._loop.call_soon_threadsafe(tell)
 
-    async def _ask[T](self, question: Callable[[], Awaitable[T | None]]) -> T | None:
+    async def _ask[T: bool | str](
+        self,
+        question: Callable[[], Awaitable[T | None]],
+        dialog: str,
+        **asked: str | list[str],
+    ) -> T | None:
         if asyncio.get_running_loop() is not self._loop:
             raise PpiError(
                 "An extension opened a dialog in another thread, which is also where a "
                 "tool runs that is not async. Make the tool async."
             )
+
+        def may_quote() -> bool:
+            return _audit.may_quote(can_redact_results=self._can_redact_results())
+
+        def note(outcome: str, **more: object) -> bool:
+            texts = asked if may_quote() else {"isTextOmitted": True}
+            return self._record(
+                "dialog", dialog=dialog, **texts, outcome=outcome, **more
+            )
+
         if not self._has_user or self._signal._ended.is_set():
+            if (unseen := (_audit.actor(), dialog, asked)) not in self._unasked:
+                self._unasked.append(unseen)
+                note("ended" if self._has_user else "no_user")
             # An extension that asks until it gets an answer must not block the event loop.
             await asyncio.sleep(0)
             return None
@@ -148,14 +191,32 @@ class ExtensionUI(UserInterface):
                 # It can have ended while this waited.
                 return None if self._signal._ended.is_set() else await question()
 
-        asking = asyncio.create_task(ask())
+        # What the user does there, such as to stop the run, is not done by the extension.
+        with _audit.acting({}):
+            asking = asyncio.create_task(ask())
         ended = asyncio.create_task(self._signal._ended.wait())
         try:
             await asyncio.wait([asking, ended], return_when=asyncio.FIRST_COMPLETED)
-            return asking.result() if asking.done() else None
+            answer = asking.result() if asking.done() else None
+        except asyncio.CancelledError:
+            note("ended" if self._signal._ended.is_set() else "withdrawn")
+            raise
+        except Exception as error:
+            note("failed", error=type(error).__name__)
+            raise
         finally:
             asking.cancel()
             ended.cancel()
+        if answer is None:
+            note("ended" if self._signal._ended.is_set() else "dismissed")
+            return None
+        given: dict[str, object] = {}
+        if isinstance(answer, bool) or may_quote():
+            given = {"answer": answer}
+        elif dialog == "select":
+            given = {"choice": asked["options"].index(str(answer)) + 1}
+        # Nothing may happen because of an approval that is not in the session.
+        return answer if note("answered", **given) else None
 
 
 def _text(value: str, what: str) -> str:
