@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import sys
 from collections.abc import Callable
 from pathlib import Path
 from typing import Any
@@ -13,7 +14,7 @@ from test_cli import run
 from test_compaction import history
 from test_extension_events import until
 from test_extension_ui import User, asked
-from test_interactive import CTRL_C, messages, opened
+from test_interactive import CTRL_C, PPI, messages, opened, started
 from test_providers import COST
 
 from ppi import (
@@ -23,6 +24,7 @@ from ppi import (
     ExtensionError,
     ModelNotFoundError,
     PpiError,
+    ProjectInfo,
     SessionBusyError,
     SessionClosedError,
     create_agent_session,
@@ -196,6 +198,7 @@ async def test_nothing_of_the_old_instance_stays(server: FakeServer) -> None:
             lambda: apis[0].set_active_tools([]),
             lambda: apis[0].events.emit("ping"),
             lambda: contexts[0].compact(),
+            lambda: contexts[0].abort(),
         ):
             with pytest.raises(SessionClosedError, match="reload"):
                 call()
@@ -230,6 +233,110 @@ async def test_the_provider_of_the_model_is_gone(
         server.reply(*anthropic_reply("Hello"))
         await session.prompt("Hi")
     assert len(server.requests) == 1
+
+
+async def test_old_modules_are_dropped(server: FakeServer) -> None:
+    put("a.py", "import helper\ndef extension(pi): pass\n")
+    put("helper.py", "")
+    before = set(sys.modules)
+    async with await create_agent_session(extensions=["a.py"]) as session:
+        first = set(sys.modules) - before
+        assert len(first) == 2
+        await session.reload()
+        second = set(sys.modules) - before
+        assert len(second) == 2
+        assert not first & second
+    assert set(sys.modules) == before
+
+
+async def test_a_command_cannot_abort_runs_after_a_reload(server: FakeServer) -> None:
+    kept: list[CommandContext] = []
+
+    def extension(pi: ExtensionAPI) -> None:
+        pi.register_command("keep")(lambda args, ctx: kept.append(ctx))
+
+    barrier = Barrier()
+    server.reply(*anthropic_reply("Hel", barrier, "lo"))
+    async with await create_agent_session(extensions=[extension]) as session:
+        await session.prompt("/keep")
+        await session.reload()
+        assert len(session.extensions) == 1
+        run = asyncio.create_task(session.prompt("Hi"))
+        await until(lambda: bool(server.requests))
+        with pytest.raises(SessionClosedError, match="replaced by a reload"):
+            kept[0].abort()
+        barrier.release()
+        await run
+        assert session.last_assistant_text == "Hello"
+
+
+# Dialogs
+
+
+async def test_trust_waits_for_the_dialog_and_ends_the_next(server: FakeServer) -> None:
+    """One dialog at a time, and none of an extension that is about to go."""
+    put(".ppi/extensions/a.py", "def extension(pi): pass\n")
+    user = User(True, True, True)
+    answers: list[bool | None] = []
+    tasks: list[asyncio.Task[None]] = []
+    contexts: list[ExtensionContext] = []
+
+    async def ask(ctx: ExtensionContext, title: str) -> None:
+        answers.append(await ctx.ui.confirm(title))
+
+    def extension(pi: ExtensionAPI) -> None:
+        @pi.on("session_start")
+        def start(event: Any, ctx: ExtensionContext) -> None:
+            contexts.append(ctx)
+            if event["reason"] == "startup":
+                tasks.append(asyncio.create_task(ask(ctx, "First")))
+
+    async def choose(project: ProjectInfo) -> bool | None:
+        if not contexts:
+            return False
+        tasks.append(asyncio.create_task(ask(contexts[0], "Second")))
+        return await user.confirm("Trust?")
+
+    async with asyncio.timeout(10):
+        async with await create_agent_session(
+            extensions=[extension], ui=user, discover=True, trust_project=choose
+        ) as session:
+            await user.asked.wait()
+            await session.reload()
+            await asyncio.wait(tasks)
+    assert user.seen == [("First", ""), ("Trust?", "")]
+    assert answers == [True, None]
+
+
+async def test_a_failed_reload_leaves_no_dialog(server: FakeServer) -> None:
+    user = User()
+    tasks: list[asyncio.Task[bool | None]] = []
+    loads = 0
+
+    def extension(pi: ExtensionAPI) -> None:
+        nonlocal loads
+        loads += 1
+        if loads == 1:
+
+            @pi.register_tool
+            def needed() -> None:
+                """Gone after the reload, which therefore fails."""
+
+        @pi.on("session_start")
+        async def start(event: Any, ctx: ExtensionContext) -> None:
+            if event["reason"] == "reload":
+                work = ctx.ui.confirm("Late?")
+                tasks.append(asyncio.ensure_future(work))
+                await user.asked.wait()
+
+    async with asyncio.timeout(10):
+        async with await create_agent_session(
+            extensions=[extension], ui=user, tools=["needed"]
+        ) as session:
+            with pytest.raises(PpiError, match="no tool named 'needed'"):
+                await session.reload()
+            assert await tasks[0] is None
+            assert user.open == 0
 
 
 async def test_session_start_can_send_a_message(server: FakeServer) -> None:
@@ -453,6 +560,37 @@ async def test_a_reload_that_is_stopped(
 # The command
 
 
+def test_a_message_that_waits_for_a_reload(server: FakeServer) -> None:
+    config = {
+        "baseUrl": f"{server.url}/v1",
+        "models": [{"id": "one", "cost": COST}],
+    }
+    slow = (
+        "import asyncio, os\n"
+        "def extension(pi):\n"
+        "    @pi.on('session_start')\n"
+        "    async def start(event, ctx):\n"
+        "        if event['reason'] == 'reload':\n"
+        "            ctx.ui.notify('hanging')\n"
+        "            while not os.path.exists('go'): await asyncio.sleep(0.01)\n"
+    )
+    put("a.py", f"{slow}    pi.register_provider('acme', {config!r})\n")
+    with started(PPI, "-e", "a.py", "--model", "acme/one") as window:
+        window.wait("/help lists the commands")
+        window.wait_until_idle()
+        put("a.py", slow)
+        window.send("/reload")
+        window.wait("hanging")
+        window.send("Keep me")
+        window.wait("Steering: Keep me")
+        Path("go").touch()
+        shown = window.wait("The message that waited for the reload could not be sent")
+        assert 'Extension ""' not in shown
+        assert "gone since the last reload" in shown.replace("\n", "")
+        assert "> Keep me" in window.wait_until_idle()
+    assert server.requests == []
+
+
 def test_reload_in_the_conversation(server: FakeServer, tmp_path: Path) -> None:
     name = str(Path.home() / ".ppi" / "extensions" / "greet" / "__init__.py")
     helper = str(Path(name).with_name("words.py"))
@@ -475,7 +613,7 @@ def test_reload_in_the_conversation(server: FakeServer, tmp_path: Path) -> None:
         window.wait_until_idle()
         put(helper, "WORD = 'second'")
         window.send("/reload")
-        shown = window.wait("Loaded the settings and extensions again.")
+        shown = window.wait(f"again, and these extensions:\n  {name[:40]}")
         assert "reload second" in shown
         window.wait("\nsecond\nanthropic")
         window.wait_until_idle()

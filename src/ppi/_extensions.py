@@ -75,7 +75,7 @@ from ppi._types import (
 
 if TYPE_CHECKING:
     from ppi._custom import StreamFunction
-    from ppi._project import Origin, Source
+    from ppi._project import Source
     from ppi._session import AgentSession
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
@@ -217,12 +217,10 @@ class ExtensionAPI:
     events: EventBus
     """Shared by all extensions of the session."""
 
-    def __init__(self, host: "ExtensionHost", name: str, origin: "Origin") -> None:
+    def __init__(self, host: "ExtensionHost", name: str) -> None:
         self.events = EventBus(self)
         self._host = host
         self._name = name
-        self._origin = origin
-        """With the name, where it comes from: the audit (ticket 18) can record it."""
         self._module: str | None = None
         """The module of an extension from a file. Its helpers are submodules of it."""
         self._has_failed = False
@@ -930,11 +928,11 @@ class ExtensionHost:
         for module in self._modules:
             forget(module)
 
-    async def load_all(self, found: "Sequence[tuple[Source, Origin]]") -> None:
-        for source, origin in found:
-            await self.load(source, origin)
+    async def load_all(self, found: "Sequence[Source]") -> None:
+        for source in found:
+            await self.load(source)
 
-    async def load(self, source: "Source", origin: "Origin") -> None:
+    async def load(self, source: "Source") -> None:
         """Add one extension, or report why that is not possible and add nothing."""
         if isinstance(source, str | os.PathLike):
             name = os.fspath(source)
@@ -944,7 +942,7 @@ class ExtensionHost:
         else:
             module = getattr(source, "__module__", "")
             name = f"{module}.{getattr(source, '__qualname__', repr(source))}"
-        api = ExtensionAPI(self, name, origin)
+        api = ExtensionAPI(self, name)
         try:
             if isinstance(source, str | os.PathLike):
                 api._name, api._module, source = await _call(_from_file, name)
@@ -965,6 +963,9 @@ class ExtensionHost:
                 add()
             api._registrations = None
             self._loaded.append(api)
+
+    def names(self) -> list[str]:
+        return [api._name for api in self._loaded]
 
     def tools(self) -> dict[str, RegisteredTool]:
         """The first extension to register a name wins."""

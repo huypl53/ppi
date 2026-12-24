@@ -3,8 +3,10 @@
 import builtins
 import itertools
 import os
+import stat
 import sys
 from collections.abc import Callable, Mapping, Sequence
+from contextlib import suppress
 from importlib.machinery import FileFinder, ModuleSpec, SourceFileLoader
 from importlib.util import find_spec, module_from_spec, spec_from_loader
 from pathlib import Path
@@ -25,21 +27,39 @@ def find_extensions(folder: Path) -> list[Path]:
         entries = sorted(folder.iterdir())
         found = []
         for path in entries:
-            if path.name.startswith((".", "_")):
-                continue
-            if (path / "__init__.py").exists():
-                found.append(path / "__init__.py")
-            elif path.suffix == ".py" and not path.is_dir():
-                # Also a link to nowhere, which then does not load: it may be a gate.
-                found.append(path)
-    except (FileNotFoundError, NotADirectoryError):
+            if not path.name.startswith((".", "_")) and (file := _entry_file(path)):
+                found.append(file)
+    except (FileNotFoundError, NotADirectoryError) as error:
+        for link in (folder.parent, folder):
+            if link.is_symlink() and not link.exists():
+                raise PpiError(
+                    f"The extensions in {folder} cannot be loaded, because {link} is a "
+                    "link to nowhere. Repair or remove it."
+                ) from error
         return []
     except OSError as error:
         raise PpiError(
-            f"Could not look for extensions in {folder}: {error.strerror}. Make it "
-            "readable, or remove it."
+            f"Could not look for extensions in {error.filename or folder}: "
+            f"{error.strerror}. Repair or remove it."
         ) from error
     return found
+
+
+def _entry_file(path: Path) -> Path | None:
+    """The file to load, or None if it is no extension.
+
+    A link to nowhere counts as one, which then does not load: it may be a gate.
+    """
+    package = path / "__init__.py"
+    # Not `exists()`, which can hide that a directory is not readable.
+    with suppress(FileNotFoundError, NotADirectoryError):
+        os.lstat(package)
+        return package
+    try:
+        is_folder = stat.S_ISDIR(os.stat(path).st_mode)
+    except FileNotFoundError:
+        return path
+    return path if path.suffix == ".py" and not is_folder else None
 
 
 def import_file(name: str) -> tuple[str, ModuleType]:

@@ -118,11 +118,11 @@ uv run ppi -e my_extension.py -p "How many words does README.md have?"
 3. Your own, in `~/.ppi/extensions/`.
 4. Those of [packages](#packages).
 
-In the directories, every `name.py` and `name/__init__.py` is an extension, in the order of their names. What begins with `.` or `_` is not. A file that is found twice loads once.
+In the directories, every `name.py` and `name/__init__.py` is an extension, in the order of their names. What begins with `.` or `_` is not. A file that is found twice loads once. If a directory cannot be read, or a link leads nowhere, `ppi` stops, because that may be your permission gate.
 
 An extension can import the modules next to its file, with `from . import helper` or `import helper`. They belong to it alone, so another one can have a `helper` too. If a library has the same name, a plain `import` gets the library.
 
-`/reload` loads the settings and all extensions again, with their modules, to pick up your edits. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
+`/reload` loads the settings and all extensions again, with their modules, to pick up your edits, and names the extensions that it loaded. The conversation, the model, the values of flags and the tools that were turned off stay. The old instances get `session_shutdown` and the new ones `session_start`, both with the `reason` "reload", and all that the old ones registered is gone. End the tasks and threads that an extension starts itself in `session_shutdown`. Afterwards its actions raise an error. The code of packages and other installed libraries stays as it was until `ppi` starts again.
 
 - It waits for nothing: during an answer, a compaction or a command it is refused.
 - If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
@@ -132,7 +132,7 @@ An extension can import the modules next to its file, with `from . import helper
 
 The extensions and settings in the `.ppi` directory of a project can come from anybody who wrote to the repository. Extensions run with all the rights of your user account, and `.ppi/settings.json` can send your messages and API keys to another address. So `ppi` reads none of these files before you approve the project. It only looks for their names, and asks when a conversation starts:
 
-- Your answer is remembered in `~/.ppi/trust.json`, by the path of the directory without symbolic links. To change it, edit or remove the entry there. Without an answer, `ppi` starts without these files and asks again next time.
+- Your answer is remembered in `~/.ppi/trust.json`, by the path of the directory without symbolic links. Another spelling of the path, as macOS allows, is the same directory. To change the answer, edit or remove the entry there. `/reload` reads it again: a no then counts at once, and without an entry the yes that you gave since the start still does. Without an answer, `ppi` starts without these files and asks again next time.
 - With `ppi -p` and `--mode json` nobody is asked. A project without a decision is not trusted, and stderr names what was skipped.
 - `--approve` loads the files for one run, and is not remembered.
 - If `trust.json` is damaged or cannot be read, nothing is trusted.

@@ -58,7 +58,7 @@ from ppi._models import (
     usable_level,
     with_unique_ids,
 )
-from ppi._project import Origin, Resources, Source, TrustChooser
+from ppi._project import Resources, Source, TrustChooser
 from ppi._providers import ModelRegistry, request_key, stream, unchanged
 from ppi._session_file import ReadonlySession, SessionFile, current_directory
 from ppi._signal import CancelSignal
@@ -198,7 +198,7 @@ async def create_agent_session(
     anywhere. So they are only used with `trust_project`: its extensions load before those
     of the user, and its settings win. `trust_project` can be a function, which may be
     async. If the project has something to load, it gets a `ProjectInfo` and returns
-    whether the user approves. Only True is a yes. A reload asks again without one.
+    whether the user approves. Only True is a yes. A reload calls it again.
     `load_project_trust` and `save_project_trust` remember what the user decided.
 
     `packages` are entry points that load after all others, as the packages of `ppi` do.
@@ -617,6 +617,14 @@ class AgentSession:
         self._enqueue(_Queued(_user_message(text), "followUp"))
 
     @property
+    def extensions(self) -> list[str]:
+        """The names of the extensions that have loaded, in that order.
+
+        As in `ExtensionError`, it is the path for one from a file.
+        """
+        return self._extensions.names()
+
+    @property
     def commands(self) -> list[CommandInfo]:
         """The slash commands of the extensions. `prompt` runs them."""
         return [info for info, _ in self._extensions.commands().values()]
@@ -829,6 +837,8 @@ class AgentSession:
         except BaseException:
             failed = self._extensions
             if self._is_broken:
+                # No dialog of theirs stays open.
+                self._first_signal._end()
                 self._extensions = self._no_extensions()
                 self._clear_statuses()
             # Nobody goes on with what the extensions have asked for.
@@ -841,7 +851,7 @@ class AgentSession:
         await self._go_on(earlier)
 
     async def _replace_extensions(
-        self, models: Models, found: Sequence[tuple[Source, Origin]]
+        self, models: Models, found: Sequence[Source]
     ) -> None:
         self._first_signal._end()
         self._hurry = False
@@ -985,9 +995,11 @@ class AgentSession:
         new = [item for item in queued if all(item is not one for one in earlier)]
         if new and not self._is_running:
             queue = self._steering if new[0] in self._steering else self._follow_up
-            queue.remove(new[0])
             self._is_active = True
             self._begin_alone(new[0])
+            if self._is_running or new[0].extension:
+                queue.remove(new[0])
+            # Otherwise the user gets back what could not be sent.
 
     @property
     def _is_running(self) -> bool:
@@ -1075,7 +1087,15 @@ class AgentSession:
             if command or signal is self._signal:
                 self._stop()
 
+        def check() -> None:
+            if host is not self._extensions:
+                raise SessionClosedError(
+                    "This instance of the extension was replaced by a reload, so it "
+                    "cannot do anything any more."
+                )
+
         def abort() -> None:
+            check()
             # Tools that are not async call this from their own thread.
             if threading.get_ident() == thread:
                 stop()
@@ -1088,11 +1108,7 @@ class AgentSession:
             on_complete: Callable[[CompactionResult], object] | None = None,
             on_error: Callable[[PpiError], object] | None = None,
         ) -> None:
-            if host is not self._extensions:
-                raise SessionClosedError(
-                    "This instance of the extension was replaced by a reload, so it "
-                    "cannot do anything any more."
-                )
+            check()
 
             def start() -> None:
                 work = self._compact_later(custom_instructions, on_complete, on_error)

@@ -733,7 +733,11 @@ class Conversation:
                 "again before you go on."
             )
             raise
-        self._terminal.show("\nLoaded the settings and extensions again.", "dim")
+        names = "\n".join(f"  {name}" for name in self._session.extensions)
+        self._terminal.show(
+            f"\nLoaded the settings again, and these extensions:\n{names or '  (none)'}",
+            "dim",
+        )
         self._warn_about_commands()
 
     def _keys(self) -> KeyBindings:

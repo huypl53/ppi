@@ -138,15 +138,15 @@ class ExtensionUI(UserInterface):
                 "An extension opened a dialog in another thread, which is also where a "
                 "tool runs that is not async. Make the tool async."
             )
-        is_over = self._signal._ended.is_set() or self._is_replaced()
-        if not self._has_user or is_over:
+        if not self._has_user or self._signal._ended.is_set():
             # An extension that asks until it gets an answer must not block the event loop.
             await asyncio.sleep(0)
             return None
 
         async def ask() -> T | None:
             async with self._turn:
-                return await question()
+                # It can have ended while this waited.
+                return None if self._signal._ended.is_set() else await question()
 
         asking = asyncio.create_task(ask())
         ended = asyncio.create_task(self._signal._ended.wait())

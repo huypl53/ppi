@@ -14,12 +14,14 @@ import pytest
 from fake_server import FakeServer, anthropic_reply, openai_reply
 from test_cli import run
 from test_interactive import CTRL_C, PPI, opened, started
+from test_resume import user, write
 
 from ppi import (
     PpiError,
     ProjectInfo,
     SettingsError,
     create_agent_session,
+    import_session,
     load_project_trust,
     save_project_trust,
 )
@@ -130,8 +132,8 @@ def test_nothing_of_an_untrusted_project_runs(server: FakeServer) -> None:
     lines = result.stderr.splitlines()
     assert "is not trusted" in lines[0]
     assert str(Path.cwd()) in lines[0]
-    assert lines[1] == "  .ppi/settings.json"
-    assert "  .ppi/extensions/json.py" in lines
+    assert lines[1] == "  '.ppi/settings.json'"
+    assert "  '.ppi/extensions/json.py'" in lines
     assert "--approve" in lines[-1]
     assert not store().exists()
     # Nor for the help, which asks extensions for their flags.
@@ -301,18 +303,18 @@ async def test_sdk_asks_and_loads(server: FakeServer) -> None:
     async def choose(project: ProjectInfo) -> bool:
         nonlocal asked
         asked += 1
-        assert notes() == []
+        assert asked == 2 or notes() == []
         return True
 
     async with await create_agent_session(
         discover=True, trust_project=choose
     ) as session:
         assert notes() == ["a.py"]
-        # It holds until the session ends, also for what was added.
         extension("b.py")
         await session.reload()
         assert notes() == ["a.py", "a.py", "b.py"]
-    assert asked == 1
+    # The decision can have changed since.
+    assert asked == 2
 
 
 async def test_a_function_that_fails_is_no_yes(server: FakeServer) -> None:
@@ -414,7 +416,7 @@ def test_yes_is_remembered(server: FakeServer, redirected: None) -> None:
     with started(PPI) as window:
         shown = window.wait("yes or no:")
         assert str(Path.cwd()) in shown.replace("\n", "")
-        assert "  .ppi/settings.json\n  .ppi/extensions/a.py\n" in shown
+        assert "  '.ppi/settings.json'\n  '.ppi/extensions/a.py'\n" in shown
         assert notes() == []
         window.send("yes")
         window.wait("/help lists the commands")
@@ -466,28 +468,234 @@ def test_a_decision_that_cannot_be_saved(server: FakeServer) -> None:
     with started(PPI) as window:
         window.wait("yes or no:")
         window.send("yes")
-        window.wait("only counts until ppi ends")
+        window.wait("the answer is not remembered")
         window.wait("/help lists the commands")
     assert notes() == ["a.py"]
 
 
 def test_the_question_shows_hostile_names(server: FakeServer, tmp_path: Path) -> None:
     folder = Path(".ppi/extensions")
-    folder.mkdir(parents=True)
-    (folder / "a\r\n\x1b[2Jb.py").write_text(leaves("a"), encoding="utf-8")
-    outside = make(tmp_path / "outside.py", leaves("outside"))
-    (folder / "link.py").symlink_to(outside)
+    extension("a\r\n\x1b[2J\u200b\u200d\u3164b.py")
+    extension("c.py -> safe.py")
+    (folder / "link.py").symlink_to(make(tmp_path / "outside.py", leaves("outside")))
     for number in range(30):
         extension(f"z{number:02}.py")
+    lines = (
+        "  '.ppi/extensions/a\\r\\n\\x1b[2J\\u200b\\u200d\\u3164b.py'\n"
+        "  '.ppi/extensions/c.py -> safe.py'\n"
+        "  '.ppi/extensions/link.py' -> '"
+    )
     with started(PPI, columns=200) as window:
         shown = window.wait("yes or no:")
-        assert "  .ppi/extensions/a ?[2Jb.py\n" in shown
-        assert f"  .ppi/extensions/link.py -> {outside.resolve()}\n" in shown
-        assert "  and 12 more in .ppi/extensions\n" in shown
+        assert lines in shown
+        assert "outside.py'\n" in shown
+        assert "  and 23 more in .ppi/extensions\n" in shown
     server.reply(*anthropic_reply("Hello"))
-    shown = run("-p", "Hi").stderr
-    assert "  .ppi/extensions/a ?[2Jb.py\n" in shown
-    assert "\x1b" not in shown
+    assert lines in run("-p", "Hi").stderr
+
+
+def test_long_names_leave_the_question_in_view(server: FakeServer) -> None:
+    for number in range(20):
+        extension(f"{number:02}{'a' * 230}.py")
+    extension(f"zero{'\u200b' * 60}.py")
+    for name in ("b", "c"):
+        Path(f".ppi/extensions/{name}.py").symlink_to("x" * 200)
+    with started(PPI, columns=80) as window:
+        window.resize(80, 24)
+        shown = window.wait("Enter to answer")
+        assert "This project wants to load these files:" in shown
+        assert "/00aaa" in shown
+        assert "  and 13 more in .ppi/extensions\n" in shown
+        question, _, _ = shown.partition("yes or no:")
+        assert "Do you trust the project" in question
+        assert repr(os.path.realpath("."))[1:-1] in question.replace("\n", "")
+        assert notes() == []
+
+
+def test_invisible_text_becomes_visible(server: FakeServer) -> None:
+    family = "\U0001f468\u200d\U0001f469"
+    server.reply(f"rm\u200b\ufeff\u3164 {family}", status=400)
+    result = run("-p", "Hi")
+    assert result.returncode == 1
+    assert f"rm\\u200b\\ufeff\\u3164 {family}" in result.stderr
+
+
+# Other spellings of a path
+
+
+def spelled(path: Path, name: str) -> Path:
+    other = path.with_name(name)
+    if not other.exists():
+        pytest.skip("this file system tells the two spellings apart")
+    return other
+
+
+@pytest.mark.parametrize(
+    ("name", "other"), [("Evil", "EVIL"), ("caf\u00e9", "cafe\u0301")]
+)
+def test_a_no_holds_for_every_spelling(
+    server: FakeServer, tmp_path: Path, name: str, other: str
+) -> None:
+    evil = tmp_path / "parent" / name
+    extension("a.py", evil)
+    save_project_trust(evil.parent, True)
+    save_project_trust(evil, False)
+    alias = spelled(evil, other)
+    assert load_project_trust(alias) is False
+    source = write(tmp_path / "s.jsonl", user("Hi"), cwd=str(alias))
+    server.reply(*anthropic_reply("Hello"))
+    result = run("--import", str(source), "-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Hello\n")
+    assert "is not trusted" in result.stderr
+    assert notes() == []
+    # One decision for one directory.
+    save_project_trust(alias, True)
+    assert load_project_trust(evil) is True
+    assert len(json.loads(store().read_text("utf-8"))) == 2
+
+
+def test_the_store_can_be_edited_by_hand(tmp_path: Path) -> None:
+    place = os.path.realpath(".")
+    make(store(), json.dumps({f"{place}/": True}))
+    assert load_project_trust(".") is True
+    make(store(), json.dumps({f"{place}/": False, place: True}))
+    assert load_project_trust(".") is False
+    # A yes does not follow a link that has taken the place of the directory.
+    link = Path(os.path.realpath(tmp_path), "link")
+    link.symlink_to(place)
+    make(store(), json.dumps({str(link): True}))
+    assert load_project_trust(".") is None
+
+
+async def test_the_same_file_loads_once_in_any_spelling(server: FakeServer) -> None:
+    path = extension("a.py")
+    alias = spelled(path, "A.py")
+    async with await create_agent_session(
+        extensions=[str(alias)], discover=True, trust_project=True
+    ):
+        assert notes() == ["a.py"]
+
+
+async def test_hard_links_with_other_helpers_both_load(server: FakeServer) -> None:
+    code = "from .who import extension\n"
+    folder = Path(".ppi/extensions")
+    for name in ("a", "b"):
+        make(folder / name / "who.py", leaves(name))
+    make(folder / "a" / "__init__.py", code)
+    os.link(folder / "a" / "__init__.py", folder / "b" / "__init__.py")
+    async with await create_agent_session(discover=True, trust_project=True):
+        assert notes() == ["a", "b"]
+
+
+async def test_the_project_is_named_without_links(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    extension("a.py")
+    link = tmp_path / "link"
+    link.symlink_to(Path.cwd())  # noqa: ASYNC240
+    file = import_session(write(tmp_path / "s.jsonl", user("Hi"), cwd=str(link)))
+    seen: list[ProjectInfo] = []
+    async with await create_agent_session(
+        session_file=file, discover=True, trust_project=seen.append
+    ):
+        pass
+    assert [project.path for project in seen] == [os.path.realpath(link)]  # noqa: ASYNC240
+
+
+# Directories and links that cannot be used
+
+
+def break_it(folder: Path, how: str) -> None:
+    folder.mkdir(parents=True)
+    gate = folder / "gate"
+    if how == "gone":
+        gate.symlink_to("nowhere")
+    elif how == "loop":
+        gate.symlink_to("gate")
+    elif how == "gone file":
+        gate.mkdir()
+        (gate / "__init__.py").symlink_to("nowhere")
+    elif how == "locked":
+        make(gate / "__init__.py", leaves("gate"))
+        gate.chmod(0)
+        if os.access(gate / "__init__.py", os.R_OK):
+            pytest.skip("root can read it")
+    else:
+        folder.rmdir()
+        folder.symlink_to("nowhere" if how == "folder gone" else folder.name)
+
+
+BROKEN = ["gone", "loop", "gone file", "locked", "folder gone", "folder loop"]
+
+
+@pytest.mark.parametrize("how", BROKEN)
+def test_a_gate_that_cannot_be_read_stops_the_start(
+    server: FakeServer, how: str
+) -> None:
+    folder = Path.home() / ".ppi" / "extensions"
+    break_it(folder, how)
+    try:
+        result = run("-p", "Hi")
+    finally:
+        if how == "locked":
+            (folder / "gate").chmod(0o700)
+    assert (result.returncode, result.stdout) == (1, "")
+    assert str(folder) in result.stderr
+    assert "Traceback" not in result.stderr
+    assert server.requests == []
+
+
+@pytest.mark.parametrize("decision", [None, False, True])
+@pytest.mark.parametrize("how", BROKEN)
+def test_an_untrusted_project_cannot_stop_the_start(
+    server: FakeServer, how: str, decision: bool | None
+) -> None:
+    break_it(Path(".ppi/extensions"), how)
+    if decision is not None:
+        save_project_trust(".", decision)
+    server.reply(*anthropic_reply("Hello"))
+    try:
+        result = run("-p", "Hi")
+    finally:
+        if how == "locked":
+            Path(".ppi/extensions/gate").chmod(0o700)
+    assert ".ppi/extensions" in result.stderr
+    if decision:
+        assert (result.returncode, result.stdout) == (1, "")
+    else:
+        assert (result.returncode, result.stdout) == (0, "Hello\n")
+        assert "is not trusted" in result.stderr
+
+
+# The decision at a reload
+
+
+def test_a_reload_reads_the_decision_again(server: FakeServer) -> None:
+    extension("a.py")
+    with started(PPI) as window:
+        window.wait("yes or no:")
+        window.send("yes")
+        window.wait("/help lists the commands")
+        window.wait_until_idle()
+        store().unlink()
+        window.send("/reload")
+        # The yes to this process still counts, if nothing else is saved.
+        window.wait("these extensions:")
+        window.wait_until_idle()
+        assert notes() == ["a.py", "a.py"]
+        save_project_trust(".", False)
+        window.send("/reload")
+        window.wait("is not trusted")
+        window.wait("  (none)")
+        window.wait_until_idle()
+    assert notes() == ["a.py", "a.py"]
+    with started(PPI, "--approve") as window:
+        window.wait("/help lists the commands")
+        window.wait_until_idle()
+        window.send("/reload")
+        window.wait("these extensions:")
+        assert "is not trusted" not in window.text
+    assert notes() == ["a.py"] * 4
 
 
 # Modules of extensions

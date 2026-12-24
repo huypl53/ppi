@@ -8,18 +8,16 @@ from collections.abc import Awaitable, Callable, Iterator, Mapping, Sequence
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint
 from pathlib import Path
-from typing import TYPE_CHECKING, Literal
+from typing import TYPE_CHECKING
 
 from ppi._contract import call
 from ppi._local import find_extensions
 from ppi._models import Models, load_settings, project_settings
-from ppi._types import SettingsError
+from ppi._types import PpiError, SettingsError
 
 if TYPE_CHECKING:
     from ppi._extensions import Extension
 
-type Origin = Literal["given", "project", "global", "package"]
-"""Why an extension is loaded, in the order in which they load."""
 type Source = Extension | str | os.PathLike[str] | EntryPoint
 
 
@@ -31,6 +29,8 @@ class ProjectInfo:
     """Its directory, without symbolic links."""
     resources: tuple[Path, ...]
     """The settings file and the files of extensions. Each can be a symbolic link.
+
+    If the directory of the extensions cannot be read, it is here instead of them.
 
     An extension can import further files. Nothing has been read yet, only listed.
     """
@@ -58,66 +58,92 @@ class Resources:
         self._discover = discover
         self._trust = trust
         self.is_trusted = trust is True
-        """Whether the user has approved the project. It stays so until the end."""
+        """Whether the user has approved the project, as of the last start or reload."""
 
-    async def find(self) -> tuple[Models, list[tuple[Source, Origin]]]:
+    async def find(self) -> tuple[Models, list[Source]]:
         """The providers of the settings, and the extensions in the order to load them.
 
         Until the project is trusted, its files are only listed.
         """
-        found: list[tuple[Source, Origin]] = [(item, "given") for item in self._given]
+        found = list(self._given)
         settings = self._settings
         if self._discover:
-            project = _look_into(self._cwd, with_settings=settings is None)
-            if project.resources and not self.is_trusted and callable(self._trust):
-                self.is_trusted = await call(self._trust, project) is True
+            project, problem = _look_into(self._cwd, with_settings=settings is None)
+            if callable(self._trust):
+                # Each time, because the decision can have changed.
+                self.is_trusted = (
+                    bool(project.resources) and await call(self._trust, project) is True
+                )
+            if self.is_trusted and problem:
+                raise problem
             resources = list(project.resources) if self.is_trusted else []
             if settings is None:
                 settings = load_settings()
                 if resources and resources[0].name == "settings.json":
                     settings = project_settings(settings, resources.pop(0))
             found += self._local(resources)
-        found += [(item, "package") for item in self._packages]
+        found += self._packages
         return Models(settings or {}), found
 
-    def _local(self, project: list[Path]) -> Iterator[tuple[Source, Origin]]:
+    def _local(self, project: list[Path]) -> Iterator[Path]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
         seen = {
-            os.path.realpath(_file(item))
+            _identity(_file(item))
             for item in self._given
             if isinstance(item, str | os.PathLike)
         }
-        user = find_extensions(_global_folder() / "extensions")
-        extensions: list[tuple[Path, Origin]] = [
-            *((path, "project") for path in project),
-            *((path, "global") for path in user),
-        ]
-        for path, origin in extensions:
-            if (place := os.path.realpath(path)) not in seen:
-                seen.add(place)
-                yield path, origin
+        for path in (*project, *find_extensions(_global_folder() / "extensions")):
+            if (identity := _identity(path)) not in seen:
+                seen.add(identity)
+                yield path
 
 
 def _global_folder() -> Path:
     return Path.home() / ".ppi"
 
 
-def _look_into(cwd: str, *, with_settings: bool) -> ProjectInfo:
-    """As in pi, only the directory itself counts, and not those above it."""
+def _is_same(one: str | Path, other: str | Path) -> bool:
+    """By identity: macOS finds a directory in any case and Unicode form."""
+    try:
+        return os.path.samefile(one, other)
+    except (OSError, ValueError):
+        return str(one) == str(other)
+
+
+def _identity(path: Path) -> object:
+    """Equal for two paths of one file.
+
+    Its directory counts too: equal files can be hard links, with other helpers each.
+    """
+    place = os.path.realpath(path)
+    try:
+        file, folder = os.stat(place), os.stat(os.path.dirname(place))
+    except OSError:
+        return place
+    return file.st_dev, file.st_ino, folder.st_dev, folder.st_ino
+
+
+def _look_into(cwd: str, *, with_settings: bool) -> tuple[ProjectInfo, PpiError | None]:
+    """The project, and why its extensions cannot be listed, if so.
+
+    That must not stop us before the project is trusted. As in pi, only the directory
+    itself counts, and not those above it.
+    """
     path = os.path.realpath(cwd)
     folder = Path(path, ".ppi")
-    if os.path.realpath(folder) == os.path.realpath(_global_folder()):
+    if _is_same(folder, _global_folder()):
         # In the home directory it is the user's own.
-        return ProjectInfo(path, ())
+        return ProjectInfo(path, ()), None
     settings = folder / "settings.json"
+    has_settings = with_settings and os.path.lexists(settings)
+    problem = None
+    try:
+        extensions = find_extensions(folder / "extensions")
+    except PpiError as error:
+        extensions, problem = [folder / "extensions"], error
     # New kinds of resources that need trust belong here.
-    return ProjectInfo(
-        path,
-        (
-            *([settings] if with_settings and os.path.lexists(settings) else []),
-            *find_extensions(folder / "extensions"),
-        ),
-    )
+    resources = (*([settings] if has_settings else []), *extensions)
+    return ProjectInfo(path, resources), problem
 
 
 def _file(given: str | os.PathLike[str]) -> Path:
@@ -130,14 +156,25 @@ def load_project_trust(path: str | os.PathLike[str]) -> bool | None:
 
     Decisions are in `~/.ppi/trust.json`, by the path of the directory without symbolic
     links. As in pi, one also counts for the directories inside of it, and the closest one
-    wins. Raises a SettingsError if the file cannot be used, which is not a yes.
+    wins. If there are two for one directory, a no wins. Raises a SettingsError if the file cannot be used, which is not a yes.
     """
     decisions = _read_decisions()
     place = Path(os.path.realpath(path))
     for folder in (place, *place.parents):
-        if (decision := decisions.get(str(folder))) is not None:
-            return decision
+        if found := [
+            decision
+            for key, decision in decisions.items()
+            if decision is not None
+            and _is_same(key, folder)
+            and not (decision and _has_link(key))
+        ]:
+            return all(found)
     return None
+
+
+def _has_link(path: str) -> bool:
+    """Whether it leads to another directory now than to the one that got the yes."""
+    return os.path.realpath(path) != os.path.normpath(path)
 
 
 def save_project_trust(path: str | os.PathLike[str], trusted: bool) -> None:
@@ -149,8 +186,13 @@ def save_project_trust(path: str | os.PathLike[str], trusted: bool) -> None:
         file.parent.mkdir(mode=0o700, parents=True, exist_ok=True)
         with open(file.with_suffix(".lock"), "wb") as lock:
             fcntl.flock(lock, fcntl.LOCK_EX)
-            decisions = _read_decisions()
-            decisions[os.path.realpath(path)] = trusted
+            place = os.path.realpath(path)
+            decisions = {
+                key: decision
+                for key, decision in _read_decisions().items()
+                if not _is_same(key, place)
+            }
+            decisions[place] = trusted
             text = json.dumps(decisions, indent=2, sort_keys=True) + "\n"
             # Through a link, because the file may be kept somewhere else.
             target = file.resolve()

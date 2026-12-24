@@ -42,8 +42,8 @@ if TYPE_CHECKING:
 STUCK_SECONDS = 1.0
 """How long the event loop may not answer after a second signal before we are killed."""
 
-LISTED_FILES = 20
-"""How many files of a project are named, so that the question stays in view."""
+LISTED_FILES = 10
+"""How many files of a project are named, so that the question fits in a small window."""
 
 _FLAG = "flag "
 """What the names of extension flags begin with among the arguments."""
@@ -52,6 +52,11 @@ _CONTROL = re.compile(
     r"\x1b\[[0-9;:]*m|"
     r"[\x00-\x08\x0b-\x1f\x7f-\x9f\u061c\u200e\u200f\u2028-\u202e\u2066-\u2069]"
 )
+_INVISIBLE = re.compile(
+    "[\u00ad\u034f\u115f\u1160\u17b4\u17b5\u180b-\u180f\u200b\u2060-\u2065\u206a-\u206f"
+    "\u3164\ufe00-\ufe0d\ufeff\uffa0\ufff0-\ufffb\U0001d173-\U0001d17a\U000e0000-\U000e0fff]"
+)
+"""What nobody can see. Not the joiners and the emoji style, which text needs."""
 
 
 def main() -> int:
@@ -225,7 +230,7 @@ def _may_have_flags(args: argparse.Namespace) -> bool:
     if args.extensions or args.session or args.source or package_extensions():
         return True
     folders = (Path.home(), Path.cwd())
-    return any((folder / ".ppi" / "extensions").exists() for folder in folders)
+    return any(os.path.lexists(folder / ".ppi" / "extensions") for folder in folders)
 
 
 def _checked_prompt(
@@ -283,7 +288,7 @@ async def _help(
             on_extension_error=lambda error: _report(str(error)),
             flags=show,
             discover=True,
-            trust_project=approve or partial(_choose_trust, None),
+            trust_project=approve or partial(_choose_trust, None, set()),
             packages=package_extensions(),
         )
     except PpiError as error:
@@ -292,16 +297,23 @@ async def _help(
     return 0
 
 
-async def _choose_trust(dialogs: "Dialogs | None", project: ProjectInfo) -> bool:
-    """Whether the user approves the project. Without a user, nobody is asked."""
+async def _choose_trust(
+    dialogs: "Dialogs | None", approved: set[str], project: ProjectInfo
+) -> bool:
+    """Whether the user approves the project. Without a user, nobody is asked.
+
+    `approved` remembers a yes for the next reload.
+    """
 
     def tell(text: str) -> None:
         dialogs.notify(text, "warning") if dialogs else _report(text)
 
-    files = _list_files(project)
+    path, files = _quoted(project.path, 400), _list_files(project)
     decision = None
     try:
         decision = load_project_trust(project.path)
+        if decision is None and project.path in approved:
+            decision = True
     except PpiError as error:
         tell(str(error))
     how = "To be asked, start ppi in a terminal without a prompt."
@@ -309,25 +321,30 @@ async def _choose_trust(dialogs: "Dialogs | None", project: ProjectInfo) -> bool
         how = "To be asked again, remove the decision from ~/.ppi/trust.json."
     elif decision is None and dialogs:
         decision = await dialogs.confirm(
-            f"Do you trust the project {_one_line(project.path, 1000)}?",
-            f"It wants to load these files:\n{files}\n"
+            "This project wants to load these files:",
+            f"{files}\n"
             "Extensions run with all the rights of your user account, and can import "
             "more files. Settings can choose where your messages and API keys go. "
             "Read them first. The answer is remembered, also for later changes to the "
-            "project and for the directories inside of it.",
+            "project and for the directories inside of it.\n"
+            # Last, because this is what surely stays in view.
+            f"Do you trust the project {path}?",
         )
         how = "ppi will ask again."
         if decision is not None:
+            if decision:
+                approved.add(project.path)
             try:
                 save_project_trust(project.path, decision)
                 how = "To be asked again, remove the decision from ~/.ppi/trust.json."
             except PpiError as error:
-                tell(f"{error} So your answer only counts until ppi ends.")
+                tell(
+                    f"{error} So the answer is not remembered, and ppi will ask again."
+                )
     if decision is True:
         return True
     tell(
-        f"The project {_one_line(project.path, 1000)} is not trusted, so ppi does not "
-        f"load:\n{files}\nUse --approve to load them for one run. {how}"
+        f"The project {path} is not trusted, so ppi does not load:\n{files}\nUse --approve to load them for one run. {how}"
     )
     return False
 
@@ -336,11 +353,11 @@ def _list_files(project: ProjectInfo) -> str:
     """The files, each on a line of its own, whatever a hostile project calls them."""
     lines = []
     for path in project.resources[:LISTED_FILES]:
-        line = os.path.relpath(path, project.path)
-        target = os.path.realpath(path)
-        if target != str(path):
-            line += f" -> {target}"
-        lines.append(f"  {_one_line(line, 1000)}")
+        name, target = os.path.relpath(path, project.path), os.path.realpath(path)
+        if target == str(path):
+            lines.append(f"  {_quoted(name, 76)}")
+        else:
+            lines.append(f"  {_quoted(name, 36)} -> {_quoted(target, 36)}")
     if hidden := len(project.resources) - len(lines):
         lines.append(f"  and {hidden} more in {Path('.ppi', 'extensions')}")
     return "\n".join(lines)
@@ -464,19 +481,32 @@ def _title(info: SessionInfo) -> str:
     return f"{time}  {_one_line(info.id)[:8]}  {_one_line(title)}"
 
 
-def _one_line(text: str, length: int = 80) -> str:
+def _quoted(text: str, length: int) -> str:
+    """A name with nothing hidden in it. If it is long, its middle is left out."""
+    text = re.sub("[\u2800\ufe0e\ufe0f]", _escaped, repr(text))
+    half = length // 2
+    text = text if len(text) <= length else f"{text[:half]}…{text[1 - half :]}"
+    return printable(text)
+
+
+def _one_line(text: str) -> str:
     """A start of the text that cannot control the terminal, also if it was imported."""
-    return printable(" ".join(text[: length * 6].split())[:length])
+    return printable(" ".join(text[:500].split())[:80])
 
 
 def printable(text: str) -> str:
     """The text without anything that could control the terminal.
 
     Colours are dropped. All else becomes visible, also what would show the text in
-    another order than it has.
+    another order than it has, or not at all.
     """
     text = text.replace("\r\n", "\n").replace("\r", "\n")
-    return _CONTROL.sub(lambda match: "" if len(match[0]) > 1 else "?", text)
+    text = _CONTROL.sub(lambda match: "" if len(match[0]) > 1 else "?", text)
+    return _INVISIBLE.sub(_escaped, text)
+
+
+def _escaped(match: re.Match[str]) -> str:
+    return match[0].encode("unicode_escape").decode()
 
 
 def _report(text: str) -> None:
@@ -707,7 +737,7 @@ async def _run_prompt(
         ui=dialogs,
         flags=choose_flags,
         discover=True,
-        trust_project=approve or partial(_choose_trust, dialogs),
+        trust_project=approve or partial(_choose_trust, dialogs, set()),
         packages=package_extensions(),
     ) as session:
         is_started = True
