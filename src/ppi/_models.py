@@ -1,0 +1,466 @@
+"""Known models, with their limits and prices, and how a model is chosen."""
+
+import hashlib
+import json
+import math
+import re
+from collections.abc import Iterable, Mapping
+from dataclasses import dataclass, replace
+from pathlib import Path
+from typing import NotRequired, TypedDict
+from uuid import uuid4
+
+from ppi._http import check_address
+from ppi._types import (
+    Cost,
+    Message,
+    ModelNotFoundError,
+    SettingsError,
+    Usage,
+)
+
+
+class Rates(TypedDict):
+    """Prices in USD per million tokens."""
+
+    input: float
+    output: float
+    cacheRead: float
+    cacheWrite: float
+
+
+class PriceTier(Rates):
+    """Prices of a whole request whose input is longer than `inputTokensAbove`."""
+
+    inputTokensAbove: int
+
+
+class ModelCost(Rates):
+    tiers: NotRequired[list[PriceTier]]
+
+
+@dataclass(frozen=True)
+class Model:
+    """A model of one provider. What is not known about it is None."""
+
+    provider: str
+    id: str
+    base_url: str
+    key_variable: str | None = None
+    """The environment variable that holds the API key, if one is needed."""
+    context_window: int | None = None
+    max_tokens: int | None = None
+    cost: ModelCost | None = None
+
+    @property
+    def api(self) -> str:
+        if self.provider == "anthropic":
+            return "anthropic-messages"
+        return "openai-completions"
+
+    @property
+    def address_setting(self) -> str:
+        """What to check if the address does not work."""
+        built_in = _PROVIDERS.get(self.provider)
+        if built_in and built_in.base_url == self.base_url:
+            return f"the address {self.base_url}"
+        return f"providers.{self.provider}.baseUrl"
+
+
+def _rates(
+    input_: float, output: float, cache_read: float, cache_write: float
+) -> Rates:
+    return {
+        "input": input_,
+        "output": output,
+        "cacheRead": cache_read,
+        "cacheWrite": cache_write,
+    }
+
+
+def _tiered(above: int, base: Rates, long: Rates) -> ModelCost:
+    return {**base, "tiers": [{**long, "inputTokensAbove": above}]}
+
+
+type _Limits = tuple[int, int, Rates | ModelCost]
+
+
+def _gpt(
+    input_: float, output: float, cache_read: float, cache_write: float
+) -> _Limits:
+    base = _rates(input_, output, cache_read, cache_write)
+    long = _rates(input_ * 2, output * 1.5, cache_read * 2, cache_write * 2)
+    return 272_000, 128_000, _tiered(272_000, base, long)
+
+
+# Context window, output limit and prices, copied from the catalog in pi 1.11.0. Its
+# context window for GPT is the input that OpenAI bills at the normal price. The
+# models themselves accept more.
+_TABLE: dict[str, dict[str, _Limits]] = {
+    "anthropic": {
+        "claude-fable-5-2": (1_000_000, 128_000, _rates(8, 40, 0.2, 10)),
+        "claude-opus-5-6": (1_000_000, 128_000, _rates(4, 20, 0.2, 5)),
+        "claude-opus-5-5": (1_000_000, 128_000, _rates(4, 20, 0.2, 5)),
+        "claude-sonnet-5-6": (1_000_000, 128_000, _rates(2, 10, 0.1, 2.5)),
+        "claude-sonnet-5-5": (1_000_000, 128_000, _rates(2, 10, 0.1, 2.5)),
+        "claude-haiku-5-5": (
+            1_000_000,
+            128_000,
+            _tiered(
+                100_000, _rates(0.1, 0.5, 0.01, 0.125), _rates(0.5, 2.5, 0.05, 0.625)
+            ),
+        ),
+    },
+    "openai": {
+        "gpt-6.3-astra": _gpt(8, 40, 0.4, 10),
+        "gpt-6.2-sol": _gpt(2, 10, 0.1, 2.5),
+        "gpt-6.1-terra": _gpt(1, 5, 0.05, 1.25),
+        "gpt-6-luna": _gpt(0.1, 0.5, 0.01, 0.125),
+    },
+}
+
+# Each is also what a model of that provider is when nothing else is known about it.
+_PROVIDERS = {
+    "anthropic": Model(
+        "anthropic", "", "https://api.anthropic.com", "ANTHROPIC_API_KEY"
+    ),
+    "openai": Model("openai", "", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+}
+
+
+class Models:
+    """The built-in providers and models, with the settings applied to them."""
+
+    def __init__(self, settings: Mapping[str, object]) -> None:
+        self._settings = _object(settings, "The settings")
+        self._providers = dict(_PROVIDERS)
+        self._known: dict[tuple[str, str], Model] = {}
+        configured = _object(self._settings.get("providers", {}), "providers")
+        for name, value in configured.items():
+            self._providers[name] = _provider(name, value)
+        for name, provider in self._providers.items():
+            for id_, (window, limit, prices) in _TABLE.get(name, {}).items():
+                self._known[name, id_] = replace(
+                    provider,
+                    id=id_,
+                    context_window=window,
+                    max_tokens=limit,
+                    cost=prices,
+                )
+        for name, value in configured.items():
+            self._add_models(name, _object(value, f"providers.{name}"))
+
+    def _add_models(self, provider: str, settings: dict[str, object]) -> None:
+        where = f"providers.{provider}.models"
+        models = settings.get("models", [])
+        if not isinstance(models, list):
+            raise SettingsError(f"{where} must be a list.")
+        for index, value in enumerate(models):
+            entry = _object(value, f"{where}[{index}]")
+            id_ = entry.get("id")
+            if not (isinstance(id_, str) and id_):
+                raise SettingsError(f'{where}[{index}] needs an "id".')
+            model = self._model(provider, id_)
+            place = f"{where} {id_}"
+            if "contextWindow" in entry:
+                window = _count(entry["contextWindow"], f"{place}: contextWindow")
+                model = replace(model, context_window=window)
+            if "maxTokens" in entry:
+                limit = _count(entry["maxTokens"], f"{place}: maxTokens")
+                model = replace(model, max_tokens=limit)
+            if "cost" in entry:
+                model = replace(model, cost=_cost(entry["cost"], f"{place}: cost"))
+            self._known[provider, id_] = model
+
+    def _model(self, provider: str, id_: str) -> Model:
+        known = self._known.get((provider, id_))
+        return known or replace(self._providers[provider], id=id_)
+
+    def default(self) -> Model:
+        provider = _text(self._settings, "defaultProvider")
+        model = _text(self._settings, "defaultModel")
+        if provider and not model:
+            raise SettingsError("defaultProvider is set, so defaultModel must be too.")
+        if not model:
+            return self.find("anthropic/claude-opus-5-6")
+        try:
+            return self.find(f"{provider}/{model}" if provider else model)
+        except ModelNotFoundError as error:
+            raise SettingsError(
+                f"The default model in the settings cannot be used. {error}"
+            ) from None
+
+    def find(self, name: str) -> Model:
+        """Find `provider/id`, or the ID alone of a model that is known.
+
+        A provider may have models that are not known, so there any ID is accepted.
+        """
+        if exact := [m for m in self._known.values() if f"{m.provider}/{m.id}" == name]:
+            return exact[0]
+        matches = [model for model in self._known.values() if model.id == name]
+        if len(matches) == 1:
+            return matches[0]
+        if matches:
+            options = " or ".join(f"{model.provider}/{name}" for model in matches)
+            raise ModelNotFoundError(
+                f"Several providers have a model {name}. Use {options}."
+            )
+        # The name of a provider and the ID of a model can both contain a slash.
+        providers = [p for p in self._providers if name.startswith(f"{p}/")]
+        provider = max(providers, key=len, default="")
+        if id_ := name.removeprefix(f"{provider}/") if provider else "":
+            return self._model(provider, id_)
+        raise ModelNotFoundError(
+            f"Model {name!r} is not known. Write it as provider/model, where the "
+            f"provider is one of: {', '.join(self._providers)}. Other providers can "
+            "be added in the settings."
+        )
+
+
+def load_settings() -> dict[str, object]:
+    """Read the user's settings, `~/.ppi/settings.json`. Without a file they are empty."""
+    path = Path.home() / ".ppi" / "settings.json"
+    try:
+        settings = json.loads(path.read_text(encoding="utf-8"))
+        Models(settings)
+    except (FileNotFoundError, NotADirectoryError):
+        return {}
+    except RecursionError:
+        raise SettingsError(f"Could not use {path}: it is nested too deeply.") from None
+    except (OSError, ValueError, SettingsError) as error:
+        raise SettingsError(f"Could not use {path}: {error}") from error
+    return settings
+
+
+def _provider(name: str, value: object) -> Model:
+    where = f"providers.{name}"
+    settings = _object(value, where)
+    provider = _PROVIDERS.get(name) or Model(name, "", "")
+    api = settings.get("api", provider.api)
+    if api != provider.api:
+        raise SettingsError(
+            f'{where}.api must be "{provider.api}", the only one that works here.'
+        )
+    base_url = settings.get("baseUrl", provider.base_url)
+    if not isinstance(base_url, str):
+        raise SettingsError(f"{where}.baseUrl must be text.")
+    check_address(base_url, f"{where}.baseUrl")
+    provider = replace(provider, base_url=base_url.rstrip("/"))
+    if "apiKey" in settings:
+        key = settings["apiKey"]
+        # Never quote the value: it may be a key.
+        if not (isinstance(key, str) and re.fullmatch(r"\$[A-Za-z_]\w*", key)):
+            raise SettingsError(
+                f"{where}.apiKey must name an environment variable that holds the "
+                'key, such as "$MY_API_KEY". Leave it out if no key is needed.'
+            )
+        provider = replace(provider, key_variable=key[1:])
+    return provider
+
+
+def _object(value: object, where: str) -> dict[str, object]:
+    if not isinstance(value, Mapping):
+        raise SettingsError(f"{where} must be a JSON object.")
+    return {str(key): item for key, item in value.items()}
+
+
+def _text(settings: dict[str, object], name: str) -> str | None:
+    value = settings.get(name)
+    if value is None or isinstance(value, str):
+        return value
+    raise SettingsError(f"{name} must be text.")
+
+
+def _count(value: object, where: str) -> int:
+    if isinstance(value, int) and not isinstance(value, bool) and value > 0:
+        return value
+    raise SettingsError(f"{where} must be a whole number of tokens above zero.")
+
+
+def _cost(value: object, where: str) -> ModelCost:
+    settings = _object(value, where)
+    result: ModelCost = {**_prices(settings, where)}
+    if "tiers" in settings:
+        tiers = settings["tiers"]
+        if not isinstance(tiers, list):
+            raise SettingsError(f"{where}.tiers must be a list.")
+        result["tiers"] = []
+        for index, item in enumerate(tiers):
+            place = f"{where}.tiers[{index}]"
+            tier = _object(item, place)
+            above = _count(tier.get("inputTokensAbove"), f"{place}.inputTokensAbove")
+            prices = _prices(tier, place)
+            result["tiers"].append({**prices, "inputTokensAbove": above})
+    return result
+
+
+def _prices(settings: dict[str, object], where: str) -> Rates:
+    prices = []
+    for name in ("input", "output", "cacheRead", "cacheWrite"):
+        price = settings.get(name)
+        if isinstance(price, bool) or not (
+            isinstance(price, int | float) and 0 <= price <= 1_000_000
+        ):
+            raise SettingsError(
+                f"{where}.{name} must be a price in USD per million tokens, "
+                "from 0 to 1,000,000."
+            )
+        prices.append(price)
+    return _rates(*prices)
+
+
+def cost(
+    model: Model, input_: int, output: int, cache_read: int, cache_write: int
+) -> Cost:
+    """What a request cost in USD, or zero if the prices are not known."""
+    if model.cost is None:
+        return {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0}
+    rates: Rates = model.cost
+    reached = -1
+    for tier in model.cost.get("tiers", []):
+        if input_ + cache_read + cache_write > tier["inputTokensAbove"] > reached:
+            rates, reached = tier, tier["inputTokensAbove"]
+    # In pi's order of operations, so that both write the same number.
+    parts = {
+        "input": rates["input"] / 1e6 * input_,
+        "output": rates["output"] * output / 1e6,
+        "cacheRead": rates["cacheRead"] / 1e6 * cache_read,
+        "cacheWrite": rates["cacheWrite"] * cache_write / 1e6,
+    }
+    return {
+        "input": parts["input"],
+        "output": parts["output"],
+        "cacheRead": parts["cacheRead"],
+        "cacheWrite": parts["cacheWrite"],
+        "total": sum(parts.values()),
+    }
+
+
+def total_usage(usages: Iterable[Usage]) -> Usage:
+    total: Usage = {
+        "input": 0,
+        "output": 0,
+        "cacheRead": 0,
+        "cacheWrite": 0,
+        "totalTokens": 0,
+        "cost": {"input": 0, "output": 0, "cacheRead": 0, "cacheWrite": 0, "total": 0},
+    }
+    for usage in usages:
+        for name in ("input", "output", "cacheRead", "cacheWrite", "totalTokens"):
+            total[name] += usage[name]
+        for name in ("input", "output", "cacheRead", "cacheWrite", "total"):
+            total["cost"][name] += usage["cost"][name]
+    return total
+
+
+def for_model(messages: list[Message], model: Model) -> list[Message]:
+    """The conversation as this model can take it, where others wrote parts of it.
+
+    As in pi, only its author gets thinking back, and the IDs of tool calls are changed
+    if the API would refuse them. Unlike in pi, so are the names that a model made up.
+    """
+    declared = {
+        tool["name"]
+        for message in messages
+        if message["role"] == "system"
+        for tool in message.get("toolsAdded", [])
+    }
+    result: list[Message] = []
+    is_foreign = False
+    for message in messages:
+        if message["role"] == "assistant":
+            author = (message["api"], message["provider"], message["model"])
+            is_foreign = author != (model.api, model.provider, model.id)
+            message = message.copy()
+            content = message["content"]
+            message["content"] = []
+            for block in content:
+                if block["type"] == "toolCall":
+                    block = block.copy()
+                    if is_foreign:
+                        block["id"] = _call_id(block["id"], model)
+                    if block["name"] not in declared:
+                        name = re.sub("[^a-zA-Z0-9_-]", "_", block["name"])[:64]
+                        block["name"] = name or "unnamed"
+                if block["type"] != "thinking" or not is_foreign:
+                    message["content"].append(block)
+        elif message["role"] == "toolResult" and is_foreign:
+            # Results follow the answer that asked for them.
+            message = message.copy()
+            message["toolCallId"] = _call_id(message["toolCallId"], model)
+        result.append(message)
+    return result
+
+
+def _call_id(id_: str, model: Model) -> str:
+    is_anthropic = model.api == "anthropic-messages"
+    if re.fullmatch("[a-zA-Z0-9_-]{1,64}" if is_anthropic else "[^|]{1,40}", id_):
+        return id_
+    return _short_id(id_)
+
+
+def _short_id(id_: str) -> str:
+    # Unlike pi's, it always ends in a hash, so that two IDs never become the same one.
+    digest = hashlib.sha256(id_.encode(errors="surrogatepass")).hexdigest()[:8]
+    return re.sub("[^a-zA-Z0-9_-]", "_", id_)[:31] + "_" + digest
+
+
+def with_unique_ids(answer: Message, earlier: list[Message]) -> Message:
+    """Give each tool call an ID that no other call has, here or in any request."""
+    if answer["role"] != "assistant":
+        return answer
+    used: set[str] = set()
+    for message in earlier:
+        if message["role"] == "assistant":
+            for block in message["content"]:
+                if block["type"] == "toolCall":
+                    used |= {block["id"], _short_id(block["id"])}
+    answer = answer.copy()
+    content = answer["content"]
+    answer["content"] = []
+    for block in content:
+        if block["type"] == "toolCall":
+            block = block.copy()
+            if not block["id"] or block["id"] in used:
+                block["id"] = f"call_{uuid4().hex[:24]}"
+            used |= {block["id"], _short_id(block["id"])}
+        answer["content"].append(block)
+    return answer
+
+
+def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
+    """Lower the limit to the room that the input leaves, by pi's rule."""
+    if window is None:
+        return limit
+    input_ = 0
+    for message in messages:
+        if message["role"] == "system":
+            texts = list(message["sections"].values())
+            if tools := message.get("toolsAdded"):
+                # Rounded up on its own, as in pi.
+                input_ += (len(_compact(tools)) + 3) // 4
+        elif message["role"] == "assistant":
+            # What the provider counted last includes everything before it.
+            if message["usage"]["totalTokens"]:
+                input_ = message["usage"]["totalTokens"]
+                continue
+            texts = [
+                block["name"] + _compact(block["arguments"])
+                if block["type"] == "toolCall"
+                else block["thinking"]
+                if block["type"] == "thinking"
+                else block["text"]
+                for block in message["content"]
+            ]
+        else:
+            texts = [block["text"] for block in message["content"]]
+        # An estimate: four characters are about one token.
+        input_ += (sum(map(len, texts)) + 3) // 4
+    room = window - input_ - max(4096, math.ceil(input_ * 0.15))
+    if room < 32_768:
+        room = min(32_768, window - input_ - 4096)
+    return min(limit, max(1, room))
+
+
+def _compact(value: object) -> str:
+    return json.dumps(value, ensure_ascii=False, separators=(",", ":"))

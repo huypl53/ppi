@@ -250,7 +250,8 @@ async def test_input_of_an_unknown_block_does_not_touch_the_call_before_it(
 
 async def test_reply_too_deep_to_read_is_a_failed_answer(server: FakeServer) -> None:
     block = {"type": "tool_use", "id": "toolu_0", "name": "read", "input": {}}
-    deep = f'"input": {{"path": {"[" * 20_000}{"]" * 20_000}}}'
+    # Python 3.15 on Linux can read 20,000 levels, so go far beyond any stack.
+    deep = f'"input": {{"path": {"[" * 200_000}{"]" * 200_000}}}'
     parts = [str(p).replace('"input": {}', deep) for p in anthropic_block(0, block)]
     server.reply(MESSAGE_START, *parts, *anthropic_stop("tool_use"))
     async with await create_agent_session() as session:

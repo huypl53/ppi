@@ -7,7 +7,7 @@ import sys
 import threading
 from importlib.metadata import version
 
-from ppi import AgentEvent, PpiError, create_agent_session
+from ppi import AgentEvent, PpiError, Usage, create_agent_session, load_settings
 
 
 def main() -> int:
@@ -23,6 +23,14 @@ def main() -> int:
     parser.add_argument(
         "--no-session", action="store_true", help="do not save the conversation"
     )
+    parser.add_argument(
+        "--model",
+        metavar="PROVIDER/MODEL",
+        help="use this model instead of the default from ~/.ppi/settings.json",
+    )
+    parser.add_argument(
+        "--usage", action="store_true", help="show the tokens and cost on stderr"
+    )
     parser.add_argument("prompt", nargs="?")
     args = parser.parse_args()
     if not args.print and args.prompt is None:
@@ -34,7 +42,14 @@ def main() -> int:
     if isinstance(sys.stdout, io.TextIOWrapper):
         sys.stdout.reconfigure(errors="backslashreplace")
     try:
-        return asyncio.run(_print_answer(args.prompt, persist=not args.no_session))
+        return asyncio.run(
+            _print_answer(
+                args.prompt,
+                model=args.model,
+                persist=not args.no_session,
+                show_usage=args.usage,
+            )
+        )
     except PpiError as error:
         print(error, file=sys.stderr)
     except BrokenPipeError:
@@ -43,7 +58,9 @@ def main() -> int:
     return 1
 
 
-async def _print_answer(prompt: str, *, persist: bool) -> int:
+async def _print_answer(
+    prompt: str, *, model: str | None, persist: bool, show_usage: bool
+) -> int:
     # Dying at once would leave the shell commands of the agent running, and the end of
     # the conversation unsaved.
     received: list[int] = []
@@ -70,7 +87,9 @@ async def _print_answer(prompt: str, *, persist: bool) -> int:
     for number in numbers:
         signal.signal(number, stop)
     try:
-        return await _run_prompt(prompt, persist=persist)
+        return await _run_prompt(
+            prompt, model=model, persist=persist, show_usage=show_usage
+        )
     except asyncio.CancelledError:
         if not received:
             raise
@@ -84,11 +103,27 @@ async def _print_answer(prompt: str, *, persist: bool) -> int:
     os._exit(128 + received[0])
 
 
-async def _run_prompt(prompt: str, *, persist: bool) -> int:
-    async with await create_agent_session(persist=persist) as session:
+async def _run_prompt(
+    prompt: str, *, model: str | None, persist: bool, show_usage: bool
+) -> int:
+    async with await create_agent_session(
+        model=model, settings=load_settings(), persist=persist
+    ) as session:
+        if session.model.cost is None:
+            print(
+                f"Warning: the prices of {session.model.provider}/{session.model.id} "
+                "are not known, so its cost is recorded as zero. Set them in "
+                "~/.ppi/settings.json.",
+                file=sys.stderr,
+            )
         session.subscribe(_print_event)
         await session.prompt(prompt)
         answer = session.messages[-1]
+        if show_usage:
+            print(
+                _describe(session.usage, session.model.cost is not None),
+                file=sys.stderr,
+            )
     if answer["role"] == "assistant":
         if answer["stopReason"] in ("error", "aborted"):
             print(answer.get("errorMessage"), file=sys.stderr)
@@ -114,3 +149,20 @@ def _print_event(event: AgentEvent) -> None:
             block["type"] == "text" for block in message["content"]
         ):
             print(flush=True)
+
+
+def _describe(usage: Usage, prices_known: bool) -> str:
+    if not usage["totalTokens"]:
+        return "Tokens and cost: unknown, because the provider did not report them."
+    total = usage["cost"]["total"]
+    if not prices_known:
+        cost = "unknown"
+    elif 0 < total < 0.0001:
+        cost = "less than $0.0001"
+    else:
+        cost = f"${total:.4f}"
+    read = usage["input"] + usage["cacheRead"] + usage["cacheWrite"]
+    return (
+        f"Tokens: {read:,} input ({usage['cacheRead']:,} cached), "
+        f"{usage['output']:,} output. Cost: {cost}"
+    )

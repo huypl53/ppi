@@ -1,14 +1,16 @@
 import asyncio
 import os
 import time
-from collections.abc import Callable, Generator
+from collections.abc import Callable, Generator, Mapping
 from contextlib import aclosing, contextmanager
 from pathlib import Path
 from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _tools
+from ppi import _anthropic, _openai, _tools
+from ppi._http import api_key
+from ppi._models import Model, Models, for_model, total_usage, with_unique_ids
 from ppi._session_file import SessionFile
 from ppi._signal import CancelSignal
 from ppi._types import (
@@ -21,6 +23,7 @@ from ppi._types import (
     SystemMessage,
     ToolExecutionEnd,
     ToolResultMessage,
+    Usage,
     UserMessage,
 )
 
@@ -34,33 +37,49 @@ HURRY_SECONDS = 0.1
 
 
 async def create_agent_session(
-    *, model: str = "claude-opus-5-6", persist: bool = True
+    *,
+    model: str | None = None,
+    settings: Mapping[str, object] | None = None,
+    persist: bool = True,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
-    With `persist=False` it is kept in memory only. Nothing is discovered or trusted
-    unless you ask for it.
+    With `persist=False` it is kept in memory only. `model` is written `provider/id`, or
+    as the ID alone if it is a known one, and overrides the default in `settings`.
+    Nothing is discovered or trusted unless you ask for it: pass `load_settings()` to
+    use the settings file of the user.
     """
+    models = Models(settings or {})
+    chosen = models.default() if model is None else models.find(model)
     try:
         cwd = os.getcwd()
     except FileNotFoundError:
         raise PpiError(
             "The current directory no longer exists. Change to another one."
         ) from None
-    return AgentSession(model, cwd, SessionFile(cwd) if persist else None)
+    return AgentSession(chosen, models, cwd, SessionFile(cwd) if persist else None)
 
 
 class AgentSession:
     """One conversation. Get one from `create_agent_session`, and close it after use."""
 
-    def __init__(self, model: str, cwd: str, file: SessionFile | None) -> None:
+    def __init__(
+        self, model: Model, models: Models, cwd: str, file: SessionFile | None
+    ) -> None:
         self._model = model
+        self._models = models
+        self._key = ""
         self._cwd = cwd
         self._file = file
         if file:
-            file.append("model_change", save=False, provider="anthropic", modelId=model)
+            file.append(
+                "model_change",
+                save=False,
+                provider=model.provider,
+                modelId=model.id,
+            )
             # shortcut: requests leave the level out, and "medium" is what the default
-            # model then uses, but not every older one. Record the level that is sent
+            # model then uses, but not every other one. Record the level that is sent
             # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._messages: list[Message] = []
@@ -76,6 +95,24 @@ class AgentSession:
 
     async def __aexit__(self, *_: object) -> None:
         await self.close()
+
+    @property
+    def model(self) -> Model:
+        """The model that the next turn uses.
+
+        If its `cost` is None, its prices are not known and zero is recorded. Warn your
+        users about that, also after `set_model`.
+        """
+        return self._model
+
+    @property
+    def usage(self) -> Usage:
+        """Tokens and cost of the whole session, in USD."""
+        return total_usage(
+            message["usage"]
+            for message in self._messages
+            if message["role"] == "assistant"
+        )
 
     @property
     def messages(self) -> list[Message]:
@@ -132,10 +169,10 @@ class AgentSession:
             raise SessionBusyError(
                 "The session is still answering another prompt. Wait for that one first."
             )
-        key = _anthropic.api_key()
+        self._key = _key(self._model)
         signal = self._signal = CancelSignal()
         # Its own task, so that the run can record how it ended before the caller goes on.
-        run = self._run = asyncio.create_task(self._answer(text, key, signal))
+        run = self._run = asyncio.create_task(self._answer(text, signal))
         cancelled = None
         while not run.done():
             try:
@@ -163,6 +200,28 @@ class AgentSession:
         if self._run:
             await asyncio.wait([self._run])
 
+    def set_model(self, name: str) -> None:
+        """Switch to another model, named as in `create_agent_session`.
+
+        As in pi, this is recorded at once, and a running prompt uses the new model from
+        its next turn on.
+        """
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to choose a model."
+            )
+        model = self._models.find(name)
+        key = _key(model)
+        if self._file:
+            self._file.append(
+                "model_change",
+                # The file starts with the first user message.
+                save=any(message["role"] == "user" for message in self._messages),
+                provider=model.provider,
+                modelId=model.id,
+            )
+        self._model, self._key = model, key
+
     async def close(self) -> None:
         """Stop a running prompt and release the connections. Safe to repeat."""
         self._closed = True
@@ -189,7 +248,7 @@ class AgentSession:
         self._messages.append(message)
         self._emit({"type": "message_end", "message": message})
 
-    async def _answer(self, text: str, key: str, signal: CancelSignal) -> None:
+    async def _answer(self, text: str, signal: CancelSignal) -> None:
         start = len(self._messages)
         user: UserMessage = {
             "role": "user",
@@ -209,12 +268,15 @@ class AgentSession:
                 # As in pi, a run that ends during its tools ends with an empty answer.
                 # The provider gives up at its first wait, before it sends anything.
                 run.cancel()
-            messages = _tools.with_missing_results(self._messages)
-            stream = _anthropic.stream(self._client, key, self._model, messages)
+            # Read together, so that no other provider gets the key after a switch.
+            model, key = self._model, self._key
+            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            messages = for_model(_tools.with_missing_results(self._messages), model)
+            stream = provider.stream(self._client, key, model, messages)
             async with aclosing(stream):
                 async for event in stream:
                     if event["type"] == "message_end":
-                        self._record(event["message"])
+                        self._record(with_unique_ids(event["message"], self._messages))
                     else:
                         self._emit(event)
             answer = self._messages[-1]
@@ -347,6 +409,13 @@ class AgentSession:
         if failures:
             raise failures[0]
         return ordered
+
+
+def _key(model: Model) -> str:
+    """Get the API key, after checking all else that a request needs."""
+    if model.api == "anthropic-messages":
+        _anthropic.address(model)
+    return api_key(model.provider, model.key_variable) if model.key_variable else ""
 
 
 def _system_message(cwd: str) -> SystemMessage:
