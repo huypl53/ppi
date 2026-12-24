@@ -49,8 +49,9 @@ class AgentSession:
         self._file = file
         if file:
             file.append("model_change", save=False, provider="anthropic", modelId=model)
-            # shortcut: requests leave the level out, and "medium" is what the current
-            # models then use. Record the real one when it can be chosen (ticket 21).
+            # shortcut: requests leave the level out, and "medium" is what the default
+            # model then uses, but not every older one. Record the level that is sent
+            # when it can be chosen (ticket 21).
             file.append("thinking_level_change", save=False, thinkingLevel="medium")
         self._messages: list[Message] = []
         self._listeners: list[Listener] = []

@@ -71,7 +71,7 @@ class SessionFile:
             for folder in reversed(self.path.parents[:3]):
                 folder.mkdir(mode=0o700, exist_ok=True)
         # Opened every time and never created again, so that a file that was deleted
-        # or moved is an error instead of a transcript that goes nowhere.
+        # or moved is an error instead of a session that goes nowhere.
         descriptor = os.open(self.path, flags, 0o600)
         try:
             size = os.fstat(descriptor).st_size

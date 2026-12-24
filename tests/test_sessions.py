@@ -18,7 +18,7 @@ from fake_server import (
 from real_pi import FIXTURES, VERSION, run_pi
 from test_cli import PPI, run
 
-from ppi import SessionFileError, create_agent_session
+from ppi import PpiError, SessionFileError, create_agent_session
 
 type Entry = dict[str, Any]
 
@@ -247,6 +247,12 @@ def test_command_explains_an_unwritable_session(
     assert "Could not save" in result.stderr
     assert "--no-session" in result.stderr
     assert "Traceback" not in result.stderr
+
+
+async def test_missing_working_directory_is_explained(tmp_path: Path) -> None:
+    (tmp_path / "project").rmdir()
+    with pytest.raises(PpiError, match="directory no longer exists"):
+        await create_agent_session()
 
 
 async def test_deleted_file_is_reported_not_recreated(server: FakeServer) -> None:
