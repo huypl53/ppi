@@ -20,6 +20,8 @@ from fake_server import (
     openai_chunk,
     openai_reply,
     openai_tools,
+    responses_message,
+    responses_reply,
     sse,
 )
 from test_cli import run
@@ -122,7 +124,7 @@ async def test_openai_compatible_endpoint_streams_an_answer(
         {"role": "assistant", "content": "Hello"},
         {"role": "user", "content": [{"type": "text", "text": "Leave"}]},
     ]
-    read, bash = request.body.pop("tools")
+    read, bash, *_ = request.body.pop("tools")
     assert bash["function"]["name"] == "bash"
     assert read["type"] == "function"
     assert read["function"].keys() == {"name", "description", "parameters"}
@@ -158,11 +160,11 @@ async def test_openai_itself_is_built_in(
 ) -> None:
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
     settings = {"providers": {"openai": {"baseUrl": f"{server.url}/v1"}}}
-    server.reply(*openai_reply("Hello"))
+    server.reply(*responses_reply(responses_message("msg_1", "Hello")))
     answer = await ask(settings, "gpt-6.2-sol")
     assert (answer["provider"], answer["model"]) == ("openai", "gpt-6.2-sol")
     assert server.requests[0].headers["authorization"] == "Bearer openai-secret"
-    assert server.requests[0].body["max_completion_tokens"] == 128000
+    assert server.requests[0].body["max_output_tokens"] == 128000
 
 
 async def test_reasoning_and_the_model_that_answered_are_recorded(
@@ -473,7 +475,7 @@ PRICES = {"input": 1, "output": 1, "cacheRead": 1, "cacheWrite": 1}
         (("providers", "local", "models", 0, "cost", "input"), 1e300, "cost.input"),
         (("providers", "local"), {}, "providers.local.baseUrl"),
         (("providers", "local", "baseUrl"), "localhost", "http://localhost"),
-        (("providers", "local", "api"), "openai-responses", '"openai-completions"'),
+        (("providers", "local", "api"), "anthropic-messages", '"openai-completions"'),
         (("providers", "local", "apiKey"), "sk-secret", "environment variable"),
         (("providers", "local", "models"), {}, "models must be a list"),
         (("providers", "local", "models", 0), {}, 'models[0] needs an "id"'),
@@ -672,7 +674,7 @@ async def test_output_limit_leaves_room_for_the_input(
     )
     # The system prompt and the tools take some of the room.
     for limit in sent:
-        assert expected - 600 <= limit <= expected
+        assert expected - 1200 <= limit <= expected
 
 
 async def test_output_limit_counts_what_the_last_answer_reported(

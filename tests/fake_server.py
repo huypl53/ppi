@@ -5,6 +5,7 @@ program can all talk to it.
 """
 
 import json
+import re
 import threading
 from dataclasses import dataclass
 from http.server import BaseHTTPRequestHandler, ThreadingHTTPServer
@@ -42,12 +43,148 @@ class Reply:
     content_type: str
 
 
+REQUIRED = {
+    "message": {"role", "content"},
+    "reasoning": {"id", "summary"},
+    "function_call": {"call_id", "name", "arguments"},
+    "function_call_output": {"call_id", "output"},
+    # Pi 1.11.0 also sends these two.
+    "additional_tools": {"tools"},
+    "configuration_update": {"reasoning"},
+}
+"""What each input item of the Responses API needs."""
+
+
+class ResponsesHistory:
+    """What OpenAI's Responses API refuses, given what it answered before.
+
+    From its documentation and published types, and from the errors that people report.
+    """
+
+    def __init__(self) -> None:
+        self._reasoning: dict[str, tuple[str, dict[str, Any]]] = {}
+        """The model and the item, by ID."""
+        self._needs: dict[str, str] = {}
+        """The reasoning that came right before an item, by the ID of the item."""
+
+    def learn(self, model: str, reply: Reply) -> None:
+        text = "".join(part for part in reply.parts if isinstance(part, str))
+        previous: dict[str, Any] = {}
+        for line in text.splitlines():
+            if not line.startswith('data: {"type": "response.'):
+                continue
+            event = json.loads(line.removeprefix("data: "))
+            if event["type"] == "response.output_item.done":
+                item = event["item"]
+                if item["type"] == "reasoning":
+                    self._reasoning[item["id"]] = (model, item)
+                elif previous.get("type") == "reasoning" and "id" in item:
+                    self._needs[item["id"]] = previous["id"]
+                previous = item
+            # The last event has the encrypted content too, and some servers send it
+            # only there.
+            for item in event.get("response", {}).get("output", []):
+                if item["type"] == "reasoning":
+                    self._reasoning[item["id"]] = (model, item)
+
+    def refuse(self, body: dict[str, Any]) -> str | None:
+        if body.get("max_output_tokens", 16) < 16:
+            return "Invalid 'max_output_tokens': expected a value >= 16."
+        for tool in body.get("tools", []):
+            if not {"name", "parameters", "strict"} <= tool.keys():
+                return "Missing required parameter in 'tools'."
+        ids: set[str] = set()
+        calls: set[str] = set()
+        waiting: set[str] = set()
+        reasoning = ""
+        for item in body["input"]:
+            kind = item.get("type", "message" if "role" in item else None)
+            if kind not in REQUIRED:
+                return f"Invalid 'type': {kind!r}."
+            if missing := REQUIRED[kind] - item.keys():
+                return f"Missing required parameter {min(missing)!r} of a {kind}."
+            if error := self._refuse_id(kind, item.get("id"), ids):
+                return error
+            follows = kind in ("reasoning", "function_call")
+            if reasoning and not (follows or item.get("role") == "assistant"):
+                break
+            if kind == "reasoning":
+                reasoning = item["id"]
+                # Nothing is stored, so it cannot be looked up by its ID.
+                is_known = self._reasoning.get(reasoning) == (body["model"], item)
+                if not (is_known and item.get("encrypted_content")):
+                    return f"The encrypted content for item {reasoning} is not valid."
+                continue
+            reasoning = ""
+            if kind == "message":
+                if error := self._refuse_message(item):
+                    return error
+            elif kind == "function_call":
+                call = item["call_id"]
+                if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", call) or call in calls:
+                    return f"Invalid 'call_id': {call!r}."
+                if not re.fullmatch("[a-zA-Z0-9_-]{1,64}", item["name"]):
+                    return f"Invalid 'name': {item['name']!r}."
+                json.loads(item["arguments"])
+                calls.add(call)
+                waiting.add(call)
+            elif kind == "function_call_output":
+                call = item["call_id"]
+                if call not in waiting:
+                    return f"No tool call found for function call output {call}."
+                if not isinstance(item["output"], str):
+                    return "Invalid 'output'."
+                waiting.remove(call)
+            if waiting and item.get("role") == "user":
+                break
+        if reasoning:
+            return (
+                f"Item '{reasoning}' of type 'reasoning' was provided without its "
+                "required following item."
+            )
+        if waiting:
+            return f"No tool output found for function call {min(waiting)}."
+        return None
+
+    def _refuse_id(self, kind: str, id_: str | None, ids: set[str]) -> str | None:
+        if id_ is None:
+            return None
+        prefix = {"message": "msg_", "reasoning": "rs_", "function_call": "fc_"}
+        # Only the length of a call_id is documented. Pi keeps to the same one here.
+        if not (
+            id_.startswith(prefix.get(kind, ""))
+            and re.fullmatch("[a-zA-Z0-9_-]{1,64}", id_)
+        ):
+            return f"Invalid 'id': {id_!r}."
+        if id_ in ids:
+            return f"Duplicate item found with id {id_}."
+        ids.add(id_)
+        if (needed := self._needs.get(id_)) and needed not in ids:
+            return (
+                f"Item '{id_}' of type '{kind}' was provided without its required "
+                f"'reasoning' item: '{needed}'."
+            )
+        return None
+
+    def _refuse_message(self, item: dict[str, Any]) -> str | None:
+        if isinstance(item["content"], str):
+            return None
+        is_assistant = item["role"] == "assistant"
+        expected = "output_text" if is_assistant else "input_text"
+        if any(part["type"] != expected for part in item["content"]):
+            return f"Invalid 'content': supported values are {expected!r}."
+        if is_assistant and not {"id", "status"} <= item.keys():
+            return "Missing required parameter of an output message."
+        return None
+
+
 class FakeServer:
     def __init__(self) -> None:
         self.requests: list[Request] = []
         self.disconnected = threading.Event()
         """Set once a client has closed a connection."""
         self._replies: list[Reply] = []
+        self._responses = ResponsesHistory()
         self._barriers: list[Barrier] = []
 
         fake = self
@@ -59,10 +196,16 @@ class FakeServer:
                 body = json.loads(self.rfile.read(int(self.headers["Content-Length"])))
                 headers = {name.lower(): value for name, value in self.headers.items()}
                 fake.requests.append(Request(self.path, headers, body))
-                if fake._replies:
+                is_responses = self.path.endswith("/responses")
+                if is_responses and (error := fake._responses.refuse(body)):
+                    refusal = {"error": {"message": error, "code": None}}
+                    reply = Reply((json.dumps(refusal),), 400, "application/json")
+                elif fake._replies:
                     reply = fake._replies.pop(0)
                 else:
                     reply = Reply(("No reply scripted",), 500, "text/plain")
+                if is_responses:
+                    fake._responses.learn(body["model"], reply)
                 try:
                     self._send(reply)
                 except ConnectionError:
@@ -283,3 +426,95 @@ def anthropic_tools(
             {"type": "input_json_delta", "partial_json": text[half:]},
         )
     return [*parts, *anthropic_stop(stop_reason)]
+
+
+RESPONSES_USAGE = {
+    "input_tokens": 1000,
+    "input_tokens_details": {"cached_tokens": 600, "cache_write_tokens": 100},
+    "output_tokens": 200,
+    "output_tokens_details": {"reasoning_tokens": 50},
+    "total_tokens": 1200,
+}
+
+
+def responses_message(id_: str, text: str, **more: Any) -> dict[str, Any]:
+    content = [{"type": "output_text", "text": text, "annotations": []}]
+    return {
+        **{"type": "message", "id": id_, "role": "assistant", "status": "completed"},
+        "content": content,
+        **more,
+    }
+
+
+def responses_reasoning(id_: str, summary: str = "") -> dict[str, Any]:
+    texts = [{"type": "summary_text", "text": summary}] if summary else []
+    return {
+        **{"type": "reasoning", "id": id_, "summary": texts},
+        "encrypted_content": f"encrypted-{id_}",
+    }
+
+
+def responses_call(id_: str, call_id: str, name: str, arguments: str) -> dict[str, Any]:
+    return {
+        **{"type": "function_call", "id": id_, "call_id": call_id, "name": name},
+        **{"arguments": arguments, "status": "completed"},
+    }
+
+
+def responses_item(
+    index: int, item: dict[str, Any], barrier: Barrier | None = None
+) -> list[str | Barrier]:
+    """The events of one output item, whose text comes in two halves.
+
+    https://developers.openai.com/api/docs/guides/streaming-responses
+    """
+    place = {"output_index": index, "item_id": item.get("id")}
+    if item["type"] == "message":
+        name, start, text = "output_text", {"content": []}, item["content"][0]["text"]
+    elif item["type"] == "reasoning":
+        name, start = (
+            "reasoning_summary_text",
+            {"summary": [], "encrypted_content": "x"},
+        )
+        text = "".join(part["text"] for part in item["summary"])
+    else:
+        name, start = "function_call_arguments", {"arguments": ""}
+        text = item["arguments"]
+    half = len(text) // 2
+    if "encrypted_content" not in item:
+        start.pop("encrypted_content", None)
+    started = item | start | {"status": "in_progress"}
+    first, second = (
+        sse({"type": f"response.{name}.delta", **place, "delta": part})
+        for part in (text[:half], text[half:])
+    )
+    added = {
+        "type": "response.output_item.added",
+        "output_index": index,
+        "item": started,
+    }
+    done = {"type": "response.output_item.done", "output_index": index, "item": item}
+    middle = [barrier] if barrier else []
+    return [sse(added), first, *middle, second, sse(done)]
+
+
+def responses_start() -> str:
+    response = {"id": "resp_1", "status": "in_progress", "usage": None}
+    return sse({"type": "response.created", "response": response})
+
+
+def responses_end(status: str = "completed", **more: Any) -> str:
+    response = {"id": "resp_1", "status": status, "usage": RESPONSES_USAGE} | more
+    return sse({"type": f"response.{status}", "response": response})
+
+
+def responses_reply(
+    *items: dict[str, Any], barrier: Barrier | None = None
+) -> list[str | Barrier]:
+    """A complete answer of the Responses API."""
+    parts = [
+        part
+        for index, item in enumerate(items)
+        for part in responses_item(index, item, barrier)
+    ]
+    return [responses_start(), *parts, responses_end()]

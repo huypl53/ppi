@@ -6,6 +6,8 @@ from typing import Any, Literal, NotRequired, TypedDict
 class TextContent(TypedDict):
     type: Literal["text"]
     text: str
+    textSignature: NotRequired[str]
+    """What OpenAI's Responses API needs back with the text, as JSON."""
 
 
 class ThinkingContent(TypedDict):
@@ -45,6 +47,8 @@ class Usage(TypedDict):
     output: int
     cacheRead: int
     cacheWrite: int
+    reasoning: NotRequired[int]
+    """The part of the output that was reasoning, if the API is OpenAI's Responses."""
     totalTokens: int
     cost: Cost
 

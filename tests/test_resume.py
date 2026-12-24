@@ -31,6 +31,7 @@ from ppi import (
     session_info,
 )
 
+TOOLS = ["read", "bash", "edit", "write"]
 USAGE = {
     **{"input": 1, "output": 2, "cacheRead": 0, "cacheWrite": 0, "totalTokens": 3},
     "cost": {"input": 1, "output": 1, "cacheRead": 0, "cacheWrite": 0, "total": 2},
@@ -521,13 +522,13 @@ async def test_context_follows_pis_rules(server: FakeServer, tmp_path: Path) -> 
     body = server.requests[-1].body
     assert body["system"].startswith("Be kind.\n\nYou are a coding assistant")
     assert "Old" not in body["system"]
-    assert [tool["name"] for tool in body["tools"]] == ["read", "bash"]
+    assert [tool["name"] for tool in body["tools"]] == TOOLS
     # What was sent is also what the file says, as a change of what it said before.
     (info,) = list_sessions()
     change = read(info.path)[-3]["message"]
     assert change["sections"]["old"] is None
     assert change["toolsRemoved"] == [{"name": "grep"}]
-    assert [tool["name"] for tool in change["toolsAdded"]] == ["read", "bash"]
+    assert [tool["name"] for tool in change["toolsAdded"]] == TOOLS
 
 
 async def test_kept_answers_do_not_shrink_the_next_one(

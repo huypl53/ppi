@@ -17,6 +17,7 @@ from ppi._types import (
     Message,
     ModelNotFoundError,
     SettingsError,
+    TextContent,
     Usage,
 )
 
@@ -52,12 +53,13 @@ class Model:
     context_window: int | None = None
     max_tokens: int | None = None
     cost: ModelCost | None = None
+    api: str = "openai-completions"
+    """Or "openai-responses" or "anthropic-messages"."""
 
     @property
-    def api(self) -> str:
-        if self.provider == "anthropic":
-            return "anthropic-messages"
-        return "openai-completions"
+    def has_reasoning_summary(self) -> bool:
+        """Whether it can be asked for one, which other models may answer with an error."""
+        return self.provider == "openai" and self.id in _TABLE["openai"]
 
     @property
     def address_setting(self) -> str:
@@ -123,9 +125,13 @@ _TABLE: dict[str, dict[str, _Limits]] = {
 # Each is also what a model of that provider is when nothing else is known about it.
 _PROVIDERS = {
     "anthropic": Model(
-        "anthropic", "", "https://api.anthropic.com", "ANTHROPIC_API_KEY"
+        *("anthropic", "", "https://api.anthropic.com", "ANTHROPIC_API_KEY"),
+        api="anthropic-messages",
     ),
-    "openai": Model("openai", "", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+    "openai": Model(
+        *("openai", "", "https://api.openai.com/v1", "OPENAI_API_KEY"),
+        api="openai-responses",
+    ),
 }
 
 
@@ -238,15 +244,17 @@ def _provider(name: str, value: object) -> Model:
     settings = _object(value, where)
     provider = _PROVIDERS.get(name) or Model(name, "", "")
     api = settings.get("api", provider.api)
-    if api != provider.api:
-        raise SettingsError(
-            f'{where}.api must be "{provider.api}", the only one that works here.'
-        )
+    accepted = ["openai-completions", "openai-responses"]
+    if name == "anthropic":
+        accepted = ["anthropic-messages"]
+    if not (isinstance(api, str) and api in accepted):
+        options = " or ".join(f'"{option}"' for option in accepted)
+        raise SettingsError(f"{where}.api must be {options}.")
     base_url = settings.get("baseUrl", provider.base_url)
     if not isinstance(base_url, str):
         raise SettingsError(f"{where}.baseUrl must be text.")
     check_address(base_url, f"{where}.baseUrl")
-    provider = replace(provider, base_url=base_url.rstrip("/"))
+    provider = replace(provider, base_url=base_url.rstrip("/"), api=api)
     if "apiKey" in settings:
         key = settings["apiKey"]
         # Never quote the value: it may be a key.
@@ -368,10 +376,12 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
     }
     result: list[Message] = []
     is_foreign = False
+    api = ""
     for message in messages:
         if message["role"] == "assistant":
             author = (message["api"], message["provider"], message["model"])
             is_foreign = author != (model.api, model.provider, model.id)
+            api = message["api"]
             message = message.copy()
             content = message["content"]
             message["content"] = []
@@ -379,23 +389,31 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
                 if block["type"] == "toolCall":
                     block = block.copy()
                     if is_foreign:
-                        block["id"] = _call_id(block["id"], model)
+                        block["id"] = _call_id(_own_id(block["id"], api), model)
                     if block["name"] not in declared:
                         name = re.sub("[^a-zA-Z0-9_-]", "_", block["name"])[:64]
                         block["name"] = name or "unnamed"
+                if block["type"] == "text" and is_foreign:
+                    block: TextContent = {"type": "text", "text": block["text"]}
                 if block["type"] != "thinking" or not is_foreign:
                     message["content"].append(block)
         elif message["role"] == "toolResult" and is_foreign:
             # Results follow the answer that asked for them.
             message = message.copy()
-            message["toolCallId"] = _call_id(message["toolCallId"], model)
+            own = _own_id(message["toolCallId"], api)
+            message["toolCallId"] = _call_id(own, model)
         result.append(message)
     return result
 
 
+def _own_id(id_: str, api: str) -> str:
+    """The ID of the call, without that of its item, which the Responses API adds."""
+    return id_.split("|")[0] if api == "openai-responses" else id_
+
+
 def _call_id(id_: str, model: Model) -> str:
-    is_anthropic = model.api == "anthropic-messages"
-    if re.fullmatch("[a-zA-Z0-9_-]{1,64}" if is_anthropic else "[^|]{1,40}", id_):
+    is_chat = model.api == "openai-completions"
+    if re.fullmatch("[^|]{1,40}" if is_chat else "[a-zA-Z0-9_-]{1,64}", id_):
         return id_
     return _short_id(id_)
 
@@ -415,7 +433,8 @@ def with_unique_ids(answer: Message, earlier: list[Message]) -> Message:
         if message["role"] == "assistant":
             for block in message["content"]:
                 if block["type"] == "toolCall":
-                    used |= {block["id"], _short_id(block["id"])}
+                    own = _own_id(block["id"], message["api"])
+                    used |= {own, _short_id(own)}
     return unique_ids(answer, used)
 
 
@@ -427,9 +446,10 @@ def unique_ids(answer: AssistantMessage, used: set[str]) -> AssistantMessage:
     for block in content:
         if block["type"] == "toolCall":
             block = block.copy()
-            if not block["id"] or block["id"] in used:
-                block["id"] = f"call_{uuid4().hex[:24]}"
-            used |= {block["id"], _short_id(block["id"])}
+            own = _own_id(block["id"], answer["api"])
+            if not own or own in used:
+                own = block["id"] = f"call_{uuid4().hex[:24]}"
+            used |= {own, _short_id(own)}
         answer["content"].append(block)
     return answer
 

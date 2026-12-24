@@ -9,7 +9,7 @@ from typing import Self
 
 import httpx
 
-from ppi import _anthropic, _openai, _tools
+from ppi import _anthropic, _openai, _responses, _tools
 from ppi._context import (
     Restored,
     restore,
@@ -33,6 +33,12 @@ from ppi._types import (
     Usage,
     UserMessage,
 )
+
+PROVIDERS = {
+    "anthropic-messages": _anthropic,
+    "openai-completions": _openai,
+    "openai-responses": _responses,
+}
 
 type Listener = Callable[[AgentEvent], None]
 
@@ -290,7 +296,7 @@ class AgentSession:
         while True:
             # Read together, so that no other provider gets the key after a switch.
             model, key = self._model, self._key
-            provider = _anthropic if model.api == "anthropic-messages" else _openai
+            provider = PROVIDERS[model.api]
             messages = with_one_system_message(self._messages)
             messages = for_model(_tools.with_missing_results(messages), model)
             stream = provider.stream(self._client, key, model, messages)
@@ -408,6 +414,12 @@ def _system_message(cwd: str) -> SystemMessage:
             "tools": f"<tools>\n{snippets}\n</tools>",
             "rules": "<rules>\n- Use bash for file operations like ls, rg, find\n"
             "- Use read to examine files instead of cat or sed.\n"
+            "- Use edit for targeted changes. Batch changes to one file in a single "
+            "call.\n"
+            "- Each edits[].oldText must exactly and uniquely match the original file. "
+            "Keep matches short and non-overlapping; merge nearby changes without "
+            "including large unchanged regions.\n"
+            "- Use write only for new files or complete rewrites.\n"
             "- Be concise in your responses\n"
             "- Show file paths clearly when working with files\n</rules>",
             "cwd": f"<cwd>\n{cwd}\n</cwd>",
