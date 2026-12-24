@@ -603,9 +603,9 @@ def give(decision: object) -> Extension:
         (KeyError("secret"), "failed while it checked the call (KeyError)", True),
         (SystemExit(1), "(RuntimeError)", True),
         # A gate with a mistake in it must not let the call through.
-        ({"blok": True}, "(ValidationError)", True),
-        ({"reason": "No"}, "(ValidationError)", True),
-        (True, "(ValidationError)", True),
+        ({"blok": True}, "(TypeError)", True),
+        ({"reason": "No"}, "(TypeError)", True),
+        (True, "(TypeError)", True),
         (lambda event: event["input"].update(command=5), "(ToolError)", True),
         (lambda event: event["input"].update(more=Path()), "(ToolError)", True),
         (lambda event: event["input"].clear(), "(ToolError)", True),
@@ -710,7 +710,7 @@ async def test_failing_observer_changes_nothing(server: FakeServer) -> None:
         ("raise SystemExit(2)", "it tried to exit with status 2"),
         (
             "pi.on('tool_cal')",
-            'There is no event "tool_cal". The events are: tool_call',
+            'There is no event "tool_cal". The events are: session_start',
         ),
         (
             "pi.register_tool(lambda: 1, description='x')",

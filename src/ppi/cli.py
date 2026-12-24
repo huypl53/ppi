@@ -4,7 +4,8 @@ import io
 import os
 import signal
 import sys
-from collections.abc import Callable
+import traceback
+from collections.abc import Callable, Coroutine
 from contextlib import suppress
 from functools import partial
 from importlib.metadata import EntryPoint, version
@@ -13,6 +14,7 @@ from typing import NoReturn, TextIO
 
 from ppi import (
     AgentEvent,
+    AssistantMessage,
     ExtensionError,
     PpiError,
     SessionInfo,
@@ -110,11 +112,19 @@ def main() -> int:
         sys.stdout.reconfigure(errors="backslashreplace")
     answer = _reserve_stdout()
     try:
-        return asyncio.run(
+        source = _session(args)
+    except PpiError as error:
+        _report(str(error))
+        return 1
+    except BrokenPipeError:
+        # Nobody can read what there is to choose from.
+        return 1
+    asyncio.run(
+        _answer_and_exit(
             _print_answer(
                 args.prompt,
                 answer,
-                source=_session(args),
+                source=source,
                 name=args.name,
                 model=args.model,
                 persist=not args.no_session,
@@ -122,13 +132,30 @@ def main() -> int:
                 extensions=[*args.extensions, *package_extensions()],
             )
         )
+    )
+
+
+async def _answer_and_exit(work: Coroutine[None, None, int]) -> NoReturn:
+    """Exit at once when the work is done, and not when its extensions let go of us.
+
+    `asyncio.run` and Python would wait for their threads, and for tasks that swallow
+    being cancelled.
+    """
+    status = 1
+    try:
+        status = await work
     except PpiError as error:
         _report(str(error))
     except BrokenPipeError:
-        # The reader has gone. Python would fail again when it flushes stdout at exit.
-        if answer:
-            os.dup2(os.open(os.devnull, os.O_WRONLY), answer.fileno())
-    return 1
+        # The reader has gone.
+        pass
+    except Exception:  # noqa: BLE001, a bug, which Python would show like this
+        traceback.print_exc()
+    # The answer is flushed as it is printed.
+    for stream in (sys.stdout, sys.stderr):
+        with suppress(OSError, ValueError):
+            stream.flush()
+    os._exit(status)
 
 
 def _reserve_stdout() -> TextIO | None:
@@ -320,7 +347,6 @@ async def _print_answer(
         for number in numbers:
             loop.remove_signal_handler(number)
             signal.signal(number, signal.SIG_DFL)
-    # Returning would first wait for the threads of tools that hang.
     _die(received[0])
 
 
@@ -345,15 +371,19 @@ async def _run_prompt(
     extensions: list[str | EntryPoint],
 ) -> int:
     unloaded: list[ExtensionError] = []
+    answers: list[AssistantMessage] = []
 
     def report(error: ExtensionError) -> None:
         _report(str(error))
         if error.event is None:
             unloaded.append(error)
 
-    def note_start(event: AgentEvent) -> None:
-        if event["type"] == "message_end" and event["message"]["role"] == "user":
-            unused.clear()
+    def note(event: AgentEvent) -> None:
+        if event["type"] == "message_end":
+            if event["message"]["role"] in ("user", "assistant"):
+                unused.clear()
+            if event["message"]["role"] == "assistant":
+                answers.append(event["message"])
 
     if isinstance(source, Path | None):
         session_file = source
@@ -387,12 +417,15 @@ async def _run_prompt(
                 "conversation goes on without them."
             )
         session.subscribe(partial(_print_event, answer))
-        session.subscribe(note_start)
+        session.subscribe(note)
+        # An extension may have started one of its own.
+        await session.wait_for_idle()
         await session.prompt(prompt)
-        last = session.messages[-1]
         if show_usage:
             _report(_describe(session.usage, session.model.cost is not None))
-    if last["role"] == "assistant":
+    # There is none if an extension took care of the prompt.
+    if answers:
+        last = answers[-1]
         if last["stopReason"] in ("error", "aborted"):
             _report(last.get("errorMessage", ""))
             return 1

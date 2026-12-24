@@ -1,11 +1,16 @@
 """Messages and events in pi's own shape, which is also what a session file stores."""
 
 import traceback
-from typing import Any, Literal, NotRequired, TypedDict
+from typing import Annotated, Any, Literal, NotRequired, TypedDict
 
-from pydantic import ConfigDict, with_config
+from pydantic import ConfigDict, Field, with_config
+
+# A session of pi, or of a later version, has fields that we do not know. Without this,
+# messages would be as strict as what an extension returns them in, and be refused there.
+_open = with_config(ConfigDict(extra="allow"))
 
 
+@_open
 class TextContent(TypedDict):
     type: Literal["text"]
     text: str
@@ -13,6 +18,7 @@ class TextContent(TypedDict):
     """What OpenAI's Responses API needs back with the text, as JSON."""
 
 
+@_open
 class ThinkingContent(TypedDict):
     type: Literal["thinking"]
     thinking: str
@@ -20,6 +26,7 @@ class ThinkingContent(TypedDict):
     redacted: NotRequired[bool]
 
 
+@_open
 class ToolCall(TypedDict):
     type: Literal["toolCall"]
     id: str
@@ -29,6 +36,7 @@ class ToolCall(TypedDict):
     """Why the model's arguments could not be read, with the text it sent."""
 
 
+@_open
 class Tool(TypedDict):
     """What the model is told about a tool. The parameters are a JSON Schema."""
 
@@ -37,6 +45,7 @@ class Tool(TypedDict):
     parameters: dict[str, Any]
 
 
+@_open
 class Cost(TypedDict):
     input: float
     output: float
@@ -45,6 +54,7 @@ class Cost(TypedDict):
     total: float
 
 
+@_open
 class Usage(TypedDict):
     input: int
     output: int
@@ -56,10 +66,12 @@ class Usage(TypedDict):
     cost: Cost
 
 
+@_open
 class ToolReference(TypedDict):
     name: str
 
 
+@_open
 class SystemMessage(TypedDict):
     """The system prompt, in named sections that together are what the model gets.
 
@@ -74,12 +86,14 @@ class SystemMessage(TypedDict):
     timestamp: int
 
 
+@_open
 class UserMessage(TypedDict):
     role: Literal["user"]
     content: list[TextContent]
     timestamp: int
 
 
+@_open
 class AssistantMessage(TypedDict):
     role: Literal["assistant"]
     content: list[TextContent | ThinkingContent | ToolCall]
@@ -95,6 +109,7 @@ class AssistantMessage(TypedDict):
     timestamp: int
 
 
+@_open
 class ToolResultMessage(TypedDict):
     role: Literal["toolResult"]
     toolCallId: str
@@ -109,6 +124,39 @@ class ToolResultMessage(TypedDict):
 
 
 type Message = SystemMessage | UserMessage | AssistantMessage | ToolResultMessage
+
+
+@_open
+class CustomMessage(TypedDict):
+    """A message from an extension. The model reads it as if the user had sent it."""
+
+    role: Literal["custom"]
+    customType: str
+    content: list[TextContent]
+    display: bool
+    """Whether a user interface should show it."""
+    details: NotRequired[object]
+    """Data for extensions and applications, which the model does not see."""
+    timestamp: int
+
+
+type AgentMessage = Annotated[
+    SystemMessage | UserMessage | AssistantMessage | ToolResultMessage | CustomMessage,
+    Field(discriminator="role"),
+]
+
+
+# A misspelt field must be an error: ignoring it could let through what it should stop.
+@with_config(ConfigDict(extra="forbid"))
+class NewCustomMessage(TypedDict):
+    """What an extension passes to add a `CustomMessage`."""
+
+    customType: str
+    """Names the kind of message, so that the extension finds its own again."""
+    content: str | list[TextContent]
+    display: bool
+    details: NotRequired[object]
+    """Must fit in JSON."""
 
 
 class TextDelta(TypedDict):
@@ -127,7 +175,7 @@ class TurnStart(TypedDict):
 
 class MessageStart(TypedDict):
     type: Literal["message_start"]
-    message: Message
+    message: AgentMessage
 
 
 class MessageUpdate(TypedDict):
@@ -138,7 +186,7 @@ class MessageUpdate(TypedDict):
 
 class MessageEnd(TypedDict):
     type: Literal["message_end"]
-    message: Message
+    message: AgentMessage
 
 
 class ToolExecutionStart(TypedDict):
@@ -148,7 +196,6 @@ class ToolExecutionStart(TypedDict):
     args: dict[str, object]
 
 
-# A misspelt field must be an error: ignoring it could let through what it should stop.
 @with_config(ConfigDict(extra="forbid"))
 class ToolResult(TypedDict):
     """What a tool returns if it has more to say than plain text."""
@@ -184,9 +231,16 @@ class TurnEnd(TypedDict):
     toolResults: list[ToolResultMessage]
 
 
-class AgentEnd(TypedDict):
+class AgentEndEvent(TypedDict):
+    """`agent_end` as extensions get it."""
+
     type: Literal["agent_end"]
-    messages: list[Message]
+    messages: list[AgentMessage]
+
+
+class AgentEnd(AgentEndEvent):
+    """`agent_end` as subscribers get it."""
+
     willRetry: bool
     """Whether another run follows, because the provider failed only for now."""
 
@@ -213,6 +267,19 @@ class AgentSettled(TypedDict):
     aborted: bool
 
 
+class QueuedMessages(TypedDict):
+    """The texts of the user that wait to be sent, in order."""
+
+    steering: list[str]
+    followUp: list[str]
+
+
+class QueueUpdate(QueuedMessages):
+    """Only for subscribers: a message was queued, sent or cleared."""
+
+    type: Literal["queue_update"]
+
+
 type AgentEvent = (
     AgentStart
     | TurnStart
@@ -227,7 +294,104 @@ type AgentEvent = (
     | AutoRetryStart
     | AutoRetryEnd
     | AgentSettled
+    | QueueUpdate
 )
+
+
+class SessionStartEvent(TypedDict):
+    type: Literal["session_start"]
+    reason: Literal["startup"]
+
+
+class SessionShutdownEvent(TypedDict):
+    type: Literal["session_shutdown"]
+    reason: Literal["quit"]
+
+
+class InputEvent(TypedDict):
+    """Sent to extensions with what the user wrote, before the agent sees it."""
+
+    type: Literal["input"]
+    text: str
+    source: Literal["interactive", "extension"]
+    """`extension` if it comes from `send_user_message`."""
+    streamingBehavior: NotRequired[Literal["steer", "followUp"]]
+    """How it will be queued. Missing if the agent is not working."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class InputDecision(TypedDict):
+    """What an `input` handler returns."""
+
+    action: Literal["continue", "transform", "handled"]
+    """`transform` replaces the text. After `handled`, nothing is sent."""
+    text: NotRequired[str]
+    """The new text, for `transform`."""
+
+
+class BeforeAgentStartEvent(TypedDict):
+    """Sent to extensions before the agent starts to work on a message."""
+
+    type: Literal["before_agent_start"]
+    messageType: Literal["user", "custom"]
+    prompt: NotRequired[str]
+    """The text of the user, if the type is `user`."""
+    message: NotRequired[CustomMessage]
+    """The message of an extension that starts the agent, if the type is `custom`."""
+    systemPrompt: str
+    """With the changes of earlier handlers."""
+
+
+@with_config(ConfigDict(extra="forbid"))
+class BeforeAgentStartResult(TypedDict, total=False):
+    """What a `before_agent_start` handler returns."""
+
+    message: NewCustomMessage
+    """Added after the message that starts the agent, and saved."""
+    systemPrompt: str
+    """Sent instead of the whole system prompt until the agent settles. Not saved."""
+
+
+class TurnStartEvent(TypedDict):
+    """`turn_start` as extensions get it."""
+
+    type: Literal["turn_start"]
+    turnIndex: int
+    timestamp: int
+
+
+class TurnEndEvent(TurnEnd):
+    """`turn_end` as extensions get it."""
+
+    turnIndex: int
+
+
+@with_config(ConfigDict(extra="forbid"))
+class MessageReplacement(TypedDict):
+    """What a `message_end` handler returns to replace the message."""
+
+    message: AgentMessage
+
+
+class ContextEvent(TypedDict):
+    """Sent to extensions before each request, without the system messages."""
+
+    type: Literal["context"]
+    messages: list[AgentMessage]
+
+
+@with_config(ConfigDict(extra="forbid"))
+class ContextReplacement(TypedDict):
+    """What a `context` handler returns to send other messages in this request."""
+
+    messages: list[AgentMessage]
+
+
+class BeforeProviderRequestEvent(TypedDict):
+    """Sent to extensions with the body of a request, in the format of its API."""
+
+    type: Literal["before_provider_request"]
+    payload: dict[str, Any]
 
 
 class ToolCallEvent(TypedDict):

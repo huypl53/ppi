@@ -4,7 +4,7 @@ import json
 import math
 import os
 import re
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Awaitable, Callable
 from contextlib import suppress
 from typing import Any, Literal
 
@@ -13,6 +13,9 @@ import httpx
 from ppi._types import APIKeyError, MessageEnd, SettingsError, ToolCall
 
 type FailureKind = Literal["transient", "quota", "overflow", "key", "proxy", "refused"]
+
+type Prepare = Callable[[dict[str, Any]], Awaitable[dict[str, Any]]]
+"""Gets the body of a request, and returns the one to send."""
 
 
 class ProviderError(Exception):
@@ -137,10 +140,11 @@ async def events(
     key: str,
     url: str,
     headers: dict[str, str],
-    request: dict[str, object],
+    request: dict[str, Any],
+    prepare: Prepare,
 ) -> AsyncGenerator[dict[str, Any]]:
     """Send a request and yield the data of each server-sent event."""
-    body = json.dumps(request, ensure_ascii=False)
+    body = json.dumps(await prepare(request), ensure_ascii=False)
     # As in pi, half a surrogate pair is left out, because it cannot be sent.
     body = body.encode("utf-16", "surrogatepass").decode("utf-16", "ignore")
     async with client.stream(
