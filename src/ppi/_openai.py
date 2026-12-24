@@ -19,6 +19,7 @@ from ppi._http import (
     explain,
     failure_kind,
     is_transient,
+    stream_error,
     with_arguments,
 )
 from ppi._models import Model, cost, output_limit
@@ -86,12 +87,7 @@ async def stream(
             # Read past the finish reason to the end: the usage comes after it.
             async for chunk in chunks:
                 if error := chunk.get("error"):
-                    detail = error.get("message") if isinstance(error, dict) else error
-                    raise ProviderError(
-                        f"{model.provider} error: ",
-                        detail or error,
-                        failure_kind(error),
-                    )
+                    raise stream_error(model.provider, error)
                 if chunk.get("id") and "responseId" not in message:
                     message = {**message, "responseId": chunk["id"]}
                 answered = chunk.get("model") or model.id
@@ -308,7 +304,7 @@ def _stop_reason(reason: str, model: Model) -> Literal["stop", "length", "toolUs
         case "tool_calls" | "function_call":
             return "toolUse"
     # Such as "error" and "network_error", which some servers send.
-    kind = "transient" if "error" in str(reason) else None
+    kind = "transient" if "error" in str(reason) else failure_kind(reason)
     raise ProviderError(f"{model.provider} ended the reply with: ", reason, kind)
 
 

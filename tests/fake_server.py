@@ -188,6 +188,7 @@ class ResponsesHistory:
 class FakeServer:
     def __init__(self) -> None:
         self.requests: list[Request] = []
+        self.proxy_status = 502
         self.disconnected = threading.Event()
         """Set once a client has closed a connection."""
         self._replies: list[Reply] = []
@@ -221,7 +222,7 @@ class FakeServer:
             def do_CONNECT(self) -> None:
                 """Record what a client that uses this server as its proxy wanted."""
                 fake.requests.append(Request(self.path, dict(self.headers), None))
-                self.send_error(502)
+                self.send_error(fake.proxy_status)
 
             do_GET = do_CONNECT
 

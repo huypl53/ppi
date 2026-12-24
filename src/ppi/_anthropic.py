@@ -18,8 +18,8 @@ from ppi._http import (
     check_address,
     events,
     explain,
-    failure_kind,
     is_transient,
+    stream_error,
     with_arguments,
 )
 from ppi._models import Model, cost, output_limit
@@ -115,10 +115,7 @@ async def stream(
                         reason = _stop_reason(event["delta"])
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
-                    detail = event["error"]
-                    raise ProviderError(
-                        "Anthropic error: ", detail["message"], failure_kind(detail)
-                    )
+                    raise stream_error("Anthropic", event.get("error") or event)
         if message["stopReason"] == "pending":
             raise ProviderError(
                 "The Anthropic stream ended before the reply did.", kind="transient"

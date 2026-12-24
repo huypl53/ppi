@@ -125,6 +125,12 @@ def refusal(message: str, code: str | None = None) -> str:
         ((200, ("502", "Oops")), "Oops"),
         ((200, ("1302", "Rate limit reached")), "Rate limit reached"),
         ((200, ("server_error", "Oops")), "Oops"),
+        ((200, ("tokens", "The rate increased too quickly")), "too quickly"),
+        # The status and the name of the error count more than words in its text.
+        ((429, refusal("Slow down", "invalid_request_error")), "Slow down"),
+        ((400, refusal("Wait", "rate_limit_exceeded")), "error 400: Wait"),
+        ((403, refusal("Rate limit exceeded, retry later")), "error 403: Rate limit"),
+        ((503, "Busy. See the page about usage limits"), "error 503: Busy"),
         ((200, None), "stream ended before the reply did"),
         ((200, Drop()), "peer closed connection"),
     ],
@@ -244,7 +250,12 @@ async def test_unreachable_provider_is_retried(
         (501, "Not here", None, ""),
         (200, "Come back in May", "insufficient_quota", "plan and billing"),
         (200, "Too much", "context_length_exceeded", "Start a new one"),
-        (200, "At most 500 tools", "invalid_request_error", ""),
+        (200, "At most 500 tools", "invalid_request_error", "Check the model and"),
+        (200, "The rate limit timed out", "invalid_request_error", "Check the model"),
+        (200, "Session terminated", "authentication_error", "Check the key in {key}"),
+        (400, "Rate limit is not a field", "invalid_request_error", "Check the model"),
+        (429, "Monthly usage limit reached", None, "plan and billing"),
+        (407, "Who are you?", None, "Check the settings of your proxy"),
         (200, "Server error in your input", "400", "Check the model and"),
     ],
 )
@@ -280,6 +291,110 @@ async def test_failure_that_would_come_again_is_only_explained(
     if not advice:
         assert error.endswith(message)
     assert not [e for e in events if e["type"].startswith("auto_retry")]
+
+
+# From pi's own list.
+@EVERY_API
+@pytest.mark.parametrize(
+    "text",
+    [
+        *("fetch failed", "socket hang up", "read ECONNRESET", "getaddrinfo ENOTFOUND"),
+        *("other side closed", "socket connection was closed", "HTTP/2 stream failed"),
+        *("Throttling error: wait", "Upstream returned 502", "ended without a reply"),
+        *("model is at capacity", "Service is temporarily unavailable", "retry delay"),
+    ],
+)
+async def test_brief_failure_is_known_by_its_text(
+    server: FakeServer, settings: dict[str, Any], api: Api, text: str
+) -> None:
+    server.reply(*api.half, api.error("x", text))
+    server.reply(*api.answer("Fine"))
+    async with await create_agent_session(
+        model=api.model, settings=settings
+    ) as session:
+        await session.prompt("Hi")
+        assert outline(entries(session)) == ["error", "context_edit", "stop"]
+
+
+@pytest.mark.parametrize(
+    ("error", "expected"),
+    [
+        ({"type": "overloaded_error"}, "Anthropic error: {'type': 'overloaded_error'}"),
+        ("overloaded", "Anthropic error: overloaded"),
+    ],
+)
+async def test_anthropic_error_without_a_message_is_retried(
+    server: FakeServer, settings: dict[str, Any], error: object, expected: str
+) -> None:
+    server.reply(MESSAGE_START, sse({"type": "error", "error": error}))
+    server.reply(*anthropic_reply("Fine"))
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Hi")
+        found = entries(session)
+    assert outline(found) == ["error", "context_edit", "stop"]
+    assert found[0]["message"]["errorMessage"] == expected
+
+
+@pytest.mark.parametrize(("status", "retries"), [(407, 0), (403, 0), (503, 3)])
+async def test_only_a_brief_failure_of_a_proxy_is_retried(
+    server: FakeServer,
+    settings: dict[str, Any],
+    monkeypatch: pytest.MonkeyPatch,
+    status: int,
+    retries: int,
+) -> None:
+    server.proxy_status = status
+    monkeypatch.setenv("ANTHROPIC_BASE_URL", "https://provider.invalid")
+    monkeypatch.setenv("HTTPS_PROXY", server.url)
+    monkeypatch.setenv("NO_PROXY", "")
+    async with await create_agent_session(settings=settings) as session:
+        await session.prompt("Hi")
+        found = entries(session)
+    assert outline(found) == [*["error", "context_edit"] * retries, "error"]
+    assert len(server.requests) == retries + 1
+    error = found[-1]["message"]["errorMessage"]
+    assert str(status) in error
+    assert "Check the settings of your proxy" in error
+
+
+@EVERY_API
+@pytest.mark.parametrize("is_stream", [True, False])
+async def test_long_error_is_cut_after_the_key_is_removed(
+    server: FakeServer, settings: dict[str, Any], api: Api, is_stream: bool
+) -> None:
+    # The key is where the text is cut, and what tells the kind comes after it.
+    prefix = "x" * 995
+    text = f"{prefix}dummy-key{'y' * 3_000_000}"
+    if is_stream:
+        server.reply(*api.half, api.error("insufficient_quota", text))
+    else:
+        server.reply(refusal(text, "insufficient_quota"), status=429)
+    async with await create_agent_session(
+        model=api.model, settings=settings
+    ) as session:
+        await session.prompt("Hi")
+        (failed,) = entries(session)
+    error = failed["message"]["errorMessage"]
+    assert len(error) < 1300
+    assert "dummy" not in error
+    assert re.search(r"\.\.\. \[[\d,]+ more characters\]", error)
+    assert "plan and billing" in error
+
+
+@EVERY_API
+async def test_error_that_is_no_text_is_an_answer_too(
+    server: FakeServer, settings: dict[str, Any], api: Api
+) -> None:
+    type_ = "text/plain; charset=base64"
+    server.reply("Busy", status=503, content_type=type_)
+    server.reply(*api.answer("Fine"))
+    async with await create_agent_session(
+        model=api.model, settings=settings
+    ) as session:
+        await session.prompt("Hi")
+        found = entries(session)
+    assert outline(found) == ["error", "context_edit", "stop"]
+    assert found[0]["message"]["errorMessage"].endswith("error 503: Busy")
 
 
 async def test_endpoint_without_a_key_is_told_how_to_get_one(
@@ -423,6 +538,29 @@ def test_print_mode_tells_about_a_retry_on_stderr(server: FakeServer) -> None:
     incomplete, retry = result.stderr.splitlines()
     assert incomplete == "The text above is incomplete, because the request failed."
     assert re.match(r"Retrying in 2 s \(1 of 3\): The request to Anth.* failed:", retry)
+
+
+def test_print_mode_says_nothing_about_text_that_never_came(
+    server: FakeServer,
+) -> None:
+    server.reply(MESSAGE_START, *anthropic_text(0), Drop())
+    server.reply(*anthropic_reply("An answer"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "An answer\n")
+    assert "incomplete, because" not in result.stderr
+
+
+def test_run_goes_on_if_nobody_reads_its_notices(server: FakeServer) -> None:
+    server.reply(MESSAGE_START, *anthropic_text(0, "Half an"), Drop())
+    server.reply(*anthropic_reply("An answer"))
+    with subprocess.Popen(
+        [PPI, "-p", "Hi", "--usage"], stdout=subprocess.PIPE, stderr=subprocess.PIPE
+    ) as process:
+        assert process.stdout
+        assert process.stderr
+        process.stderr.close()
+        assert process.stdout.read() == b"Half an\nAn answer\n"
+    assert process.returncode == 0
 
 
 @pytest.mark.parametrize("number", [signal.SIGINT, signal.SIGTERM])
