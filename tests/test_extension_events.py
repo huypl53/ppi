@@ -612,6 +612,29 @@ async def test_an_extension_takes_back_only_its_own_messages(
     assert [content[0]["text"] for content in texts] == ["Hi", "stays"]
 
 
+async def test_an_extension_can_read_the_settings_and_its_name(
+    server: FakeServer,
+) -> None:
+    names: list[str] = []
+    found: list[object] = []
+
+    def curious(pi: ExtensionAPI) -> None:
+        names.append(pi.name)
+        given = pi.get_settings()
+        found.append(given["mine"])
+        given["mine"]["list"].append(2)
+
+        @pi.on("session_start")
+        def _(_: SessionStartEvent, __: ExtensionContext) -> None:
+            found.append(pi.get_settings()["mine"])
+
+    async with await create_agent_session(
+        extensions=[curious], settings={"mine": {"list": [1]}}
+    ) as session:
+        assert names == session.extensions
+    assert found == [{"list": [1, 2]}, {"list": [1]}]
+
+
 async def test_an_extension_can_tell_whose_tools_there_are(server: FakeServer) -> None:
     found: list[list[ToolInfo]] = []
 

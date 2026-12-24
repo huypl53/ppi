@@ -177,7 +177,7 @@ An extension can import the modules next to its file, with `from . import helper
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](#project-trust) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
-They use only the public API, so yours can do the same.
+They use only the public API, so yours can do the same. To change one, copy its file and load the copy with `-e`.
 
 #### todo
 
@@ -189,7 +189,11 @@ The agent is reminded, with a message that you see and that the session keeps un
 - twice for each prompt at most, after 12 such calls without an update of a list that is not finished.
 - three times for each prompt at most, when it stops and an item is `pending` or `in_progress`. It then goes on, and `ppi -p` prints each answer. That does not happen after an interrupt, an error or an answer that ends in a question mark, and not again once such a reminder has led to no tool call.
 
-What you send while the agent works belongs to the same prompt. `--no-todo-reminders` turns the reminders off for a run. The flag exists only while the extension is on.
+What you send while the agent works belongs to the same prompt, and so does what an extension sends. A reminder shows at most 20 items, and the beginning of a long one. `"todoReminders": false` in the settings turns the reminders off:
+
+```json
+{ "extensions": ["builtin:todo"], "todoReminders": false }
+```
 
 ### Project Trust
 
@@ -270,7 +274,8 @@ def extension(pi: ExtensionAPI) -> None:
 - After an interrupt, messages that still wait come with the next prompt. `clear_queue` takes back those of your extension, for example in `agent_settled`.
 - `append_entry` saves data that the model does not see, under any type but `ppi.audit`. It is part of the session file, also after you continue or fork the session.
 - `ctx.session.get_branch()` returns copies of all entries that lead to the present, so read your data back from it in `session_start`: it has the `type` "custom", your `customType` and the `data`. `ctx.session` also has the `id`, `file` and `name` of the session, and `ctx.model` is the model of the next request.
-- `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`. `get_all_tools` also has those that are not active, and tells which extension each one belongs to.
+- `get_active_tools` and `set_active_tools` choose what the model may call. This lasts until the session closes, so do it in `session_start`. `get_all_tools` also has those that are not active, and tells which extension each one belongs to. The name of your own is `pi.name`.
+- `get_settings` returns the settings that the session uses: yours, those of a trusted project on top, or what an application has passed. An extension can have keys of its own there.
 - `exec` runs a program, which ends with the session at the latest. `events` lets extensions talk to each other, and `events.on` returns a function that stops listening.
 - `ctx.compact()` has the older part of the conversation summarized. Like `session.compact()` in an application, it stops the run first, so use it in `agent_settled` and not in `turn_end`. `on_complete` and `on_error` tell how it ended. `session_before_compact` handlers can prevent any compaction, or bring their own summary, and `session_compact` tells that one is saved.
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.

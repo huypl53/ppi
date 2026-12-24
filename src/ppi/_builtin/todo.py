@@ -5,6 +5,7 @@ is told counts, so the list is read from the results as they were saved, and not
 tool runs: another extension may have changed or replaced them.
 """
 
+import re
 import unicodedata
 from collections.abc import Iterable
 from dataclasses import dataclass
@@ -18,16 +19,18 @@ from ppi import (
     BeforeAgentStartEvent,
     ExtensionAPI,
     ExtensionContext,
+    InputEvent,
     NewCustomMessage,
     SessionCompactEvent,
     SessionStartEvent,
+    SettingsError,
     ToolContext,
+    ToolExecutionEnd,
     ToolResult,
     TurnEndEvent,
 )
 
-NAME = "builtin:todo"
-FLAG = "no-todo-reminders"
+SETTING = "todoReminders"
 STATUSES = ("pending", "in_progress", "blocked", "done")
 WORK = ("bash", "edit", "write")
 
@@ -36,6 +39,10 @@ WORK_LIMIT = 12
 MAX_STALE = 2
 MAX_STOPS = 3
 """How often, for each prompt."""
+
+MAX_SHOWN = 20
+MAX_LENGTH = 200
+"""Of the items in a reminder, how many and how much of each. The list stays as it is."""
 
 SKIPPED = ("Ps", "Pe", "Pi", "Pf", "So", "Sk")
 """The Unicode categories of brackets, quotes and emoji."""
@@ -107,7 +114,7 @@ class Prompt:
     stale: int = 0
     stops: int = 0
     is_waiting: bool = False
-    """Whether the model has yet to answer a stop reminder."""
+    """Whether the last stop reminder has led to nothing yet."""
     is_ignored: bool = False
     """Whether a stop reminder led to no tool call."""
 
@@ -115,8 +122,12 @@ class Prompt:
 def extension(pi: ExtensionAPI) -> None:
     items: list[Item] = []
     prompt = Prompt()
-
-    pi.register_flag(FLAG, description="Do not remind the model of its todo list")
+    is_from_user = True
+    reminds = pi.get_settings().get(SETTING, True)
+    if not isinstance(reminds, bool):
+        raise SettingsError(
+            f'"{SETTING}" in the settings must be true or false, not {reminds!r}.'
+        )
 
     @pi.register_tool(
         name="todo",
@@ -141,6 +152,7 @@ def extension(pi: ExtensionAPI) -> None:
     @pi.register_command("todos")
     def _(_: str, ctx: ExtensionContext) -> None:
         """Show the todo list"""
+        restore(ctx)
         if not is_ours():
             ctx.ui.notify(
                 "There is no todo list, because the todo tool is that of another "
@@ -151,9 +163,10 @@ def extension(pi: ExtensionAPI) -> None:
         else:
             ctx.ui.notify("The todo list is empty.")
 
-    @pi.on("session_start")
-    def _(_: SessionStartEvent, ctx: ExtensionContext) -> None:
+    def restore(ctx: ExtensionContext) -> None:
+        """Read the list from the session, and show its progress."""
         nonlocal items
+        items = []
         for entry in reversed(ctx.session.get_branch()):
             match entry:
                 case {
@@ -169,23 +182,45 @@ def extension(pi: ExtensionAPI) -> None:
                     break
         show_status(ctx)
 
+    @pi.on("session_start")
+    def _(_: SessionStartEvent, ctx: ExtensionContext) -> None:
+        restore(ctx)
+
+    @pi.on("input")
+    def _(event: InputEvent, _: ExtensionContext) -> None:
+        nonlocal is_from_user
+        is_from_user = event["source"] == "interactive"
+
     @pi.on("before_agent_start")
-    def _(event: BeforeAgentStartEvent, _: ExtensionContext) -> None:
+    def _(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
         nonlocal prompt
-        # Work that an extension starts with a message of its own gets no new reminders,
-        # or two extensions could keep each other going for ever.
-        if event["messageType"] == "user":
+        # Work that an extension starts gets no new reminders, or two extensions could
+        # keep each other going for ever.
+        if event["messageType"] == "user" and is_from_user:
             prompt = Prompt()
+        # `turn_end` does not come if a handler before it is given up after an interrupt.
+        restore(ctx)
+
+    @pi.on("tool_execution_end")
+    def _(event: ToolExecutionEnd, ctx: ExtensionContext) -> None:
+        # Shown at once, and also if `turn_end` does not come.
+        nonlocal items
+        if event["toolName"] == "todo" and not event["isError"]:
+            items = read(event["result"].get("details")) or []
+            show_status(ctx)
 
     @pi.on("turn_end")
     def _(event: TurnEndEvent, ctx: ExtensionContext) -> None:
         nonlocal items
         results = event["toolResults"]
-        if pi.clear_queue():
+        if pi.clear_queue() and prompt.is_waiting:
             # The agent went on without the stop reminder, which may be out of date now.
+            # One that is left from an earlier prompt was not counted in this one.
             prompt.stops -= 1
             prompt.is_waiting = False
-        if prompt.is_waiting and has_answered(event["message"]):
+        # The request can be sent again after an answer that failed or was cut off.
+        is_complete = event["message"].get("stopReason") == "stop"
+        if prompt.is_waiting and (results or is_complete):
             prompt.is_waiting = False
             prompt.is_ignored = not results
         for result in results:
@@ -218,6 +253,7 @@ def extension(pi: ExtensionAPI) -> None:
             and has_answered(answers[-1])
             and not is_question(answers[-1])
             and prompt.stops < MAX_STOPS
+            and not prompt.is_waiting
             and not prompt.is_ignored
             and may_remind(ctx)
         ):
@@ -238,7 +274,7 @@ def extension(pi: ExtensionAPI) -> None:
 
     def is_ours() -> bool:
         return any(
-            tool.name == "todo" and tool.extension == NAME
+            tool.name == "todo" and tool.extension == pi.name
             for tool in pi.get_all_tools()
         )
 
@@ -246,11 +282,15 @@ def extension(pi: ExtensionAPI) -> None:
         return is_ours() and "todo" in pi.get_active_tools()
 
     def may_remind(ctx: ExtensionContext) -> bool:
-        return not (pi.get_flag(FLAG) or ctx.signal.cancelled) and is_usable()
+        return reminds and not ctx.signal.cancelled and is_usable()
 
     def add(text: str, about: Iterable[Item] = ()) -> None:
         """For the next request, without making the agent go on."""
         pi.send_message(message(text, about), trigger_turn=False)
+
+    def message(text: str, about: Iterable[Item]) -> NewCustomMessage:
+        content = text.format(items=shorten(list(about)))
+        return {"customType": pi.name, "content": content, "display": True}
 
     def show_status(ctx: ExtensionContext) -> None:
         text = f"Todo {progress(items)}" if items and is_ours() else None
@@ -271,7 +311,9 @@ def read(details: object) -> list[Item] | None:
     for item in given:
         match item:
             case {"text": str(text), "status": str(status)} if (
-                status in STATUSES and text.strip()
+                status in STATUSES
+                # A letter or sign, and not only white space or what is invisible.
+                and any(unicodedata.category(char)[0] not in "ZC" for char in text)
             ):
                 # On one line, so that a text cannot look like several items.
                 items.append({"text": " ".join(text.split()), "status": status})
@@ -296,12 +338,17 @@ def progress(items: list[Item]) -> str:
     return f"{done}/{len(items)} done{now}"
 
 
-def message(text: str, about: Iterable[Item]) -> NewCustomMessage:
-    return {
-        "customType": NAME,
-        "content": text.format(items="\n".join(map(describe, about))),
-        "display": True,
-    }
+def shorten(items: list[Item]) -> str:
+    """The items for a reminder. The whole list is still in the conversation or file."""
+    lines = []
+    for item in items[:MAX_SHOWN]:
+        text = item["text"]
+        if len(text) > MAX_LENGTH:
+            text = f"{text[: MAX_LENGTH - 1]}…"
+        lines.append(describe({**item, "text": text}))
+    if left := len(items) - len(lines):
+        lines.append(f"({left} more)")
+    return "\n".join(lines)
 
 
 def has_answered(message: AgentMessage) -> TypeGuard[AssistantMessage]:
@@ -313,13 +360,20 @@ def has_answered(message: AgentMessage) -> TypeGuard[AssistantMessage]:
 
 
 def is_question(answer: AssistantMessage) -> bool:
-    """Whether its text ends in a question mark, whatever quotes or Markdown follow."""
+    """Whether its text ends in a question mark, or in one and a note such as "(y/n)"."""
     text = "".join(b["text"] for b in answer["content"] if b["type"] == "text")
+    # Only the end, because the search is slow in a long text full of brackets.
+    without_note = re.sub(r"[(\[][^()\[\]]*[)\]]\W*$", "", text[-500:])
+    return ends_in_question_mark(text) or ends_in_question_mark(without_note)
+
+
+def ends_in_question_mark(text: str) -> bool:
+    """Whatever quotes or Markdown follow, or an exclamation mark."""
     for char in reversed(text):
         if char in "?？؟":  # noqa: RUF001, also the full-width and the Arabic one
             return True
         # White space and invisible characters are Z, C and M.
         kind = unicodedata.category(char)
-        if char not in "\"'*_~" and kind[0] not in "ZCM" and kind not in SKIPPED:
+        if char not in "\"'*_~!" and kind[0] not in "ZCM" and kind not in SKIPPED:
             return False
     return False

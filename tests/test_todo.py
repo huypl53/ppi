@@ -1,6 +1,7 @@
 """The built-in extension `todo`: the list, where it is kept, and the reminders."""
 
 import asyncio
+import itertools
 import json
 import signal
 from pathlib import Path
@@ -9,6 +10,7 @@ from typing import Any
 import pytest
 from fake_server import Barrier, FakeServer, anthropic_reply, anthropic_tools
 from test_abort import started as running
+from test_builtin import SHIPPED, entries, put, settings
 from test_cli import PPI, run
 from test_compaction import TOO_LONG, full, history
 from test_extension_ui import User
@@ -18,14 +20,20 @@ from test_resume import conversation
 from ppi import (
     AgentEvent,
     AgentSession,
+    AgentSettled,
     AgentStart,
     ExtensionAPI,
     ExtensionContext,
+    InputDecision,
+    InputEvent,
+    MessageEnd,
+    MessageReplacement,
     ToolCallDecision,
     ToolCallEvent,
     ToolResult,
     ToolResultEvent,
     ToolResultPatch,
+    TurnEndEvent,
     create_agent_session,
     fork_session,
     latest_session,
@@ -99,10 +107,11 @@ async def test_each_call_replaces_the_list(server: FakeServer) -> None:
             {"text": "Ask", "status": "blocked"},
         ]
     }
-    assert [item for item in user.seen if item != ("todo", None)] == [
+    # The status is set again and again.
+    seen = [item for item, _ in itertools.groupby(user.seen) if item != ("todo", None)]
+    assert seen == [
         ("info", "The todo list is empty."),
         ("todo", "Todo 1/3 done: Fix"),
-        ("todo", "Todo 1/2 done"),
         ("todo", "Todo 1/2 done"),
         ("info", text),
     ]
@@ -117,6 +126,7 @@ async def test_each_call_replaces_the_list(server: FakeServer) -> None:
         {"todos": [{"text": "A", "status": "started"}]},
         {"todos": [{"text": "", "status": "done"}]},
         {"todos": [{"text": " \n", "status": "done"}]},
+        {"todos": [{"text": "\u200b", "status": "done"}]},
         {"todos": [{"text": "A", "status": "done"}, {"text": 1, "status": "done"}]},
     ],
 )
@@ -384,6 +394,12 @@ async def test_a_reminder_that_leads_to_no_call_is_the_last_one(
         ("どれですか？", True),  # noqa: RUF001
         ("「どれですか？」\u3000", True),  # noqa: RUF001
         ("Shall I? 🙂", True),
+        ("Shall I go on? (y/n)", True),
+        ("**Shall I go on?** [y/N]\n", True),
+        ("Really?!", True),
+        ("Shall I (y/n)", False),
+        ("Is it? Yes!", False),
+        ("Why? Because (of that).", False),
         ("Why? Because.", False),
         ('It said "why?".', False),
         ("Ok", False),
@@ -430,6 +446,21 @@ async def test_a_retry_after_a_reminder_does_not_count_as_no_call(
     async with await started() as session:
         await session.prompt("Go")
         assert reminders(session.messages) == [STOPPED] * 2
+
+
+async def test_a_reminder_that_led_to_half_an_answer_is_the_last_one(
+    server: FakeServer,
+) -> None:
+    model = {"id": "claude-opus-5-6", "maxTokens": 10}
+    tools(server, OPEN)
+    says(server, "Ok")
+    server.reply(*anthropic_reply("Half", stop_reason="max_tokens"))
+    async with await started(
+        settings={"providers": {"anthropic": {"models": [model]}}}
+    ) as session:
+        await session.prompt("Go")
+        assert reminders(session.messages) == [STOPPED]
+    assert len(server.requests) == 3
 
 
 async def test_what_the_user_has_queued_comes_first(server: FakeServer) -> None:
@@ -487,14 +518,211 @@ async def test_an_abort_takes_back_a_reminder_that_waits(server: FakeServer) -> 
     assert len(server.requests) == 3
 
 
-async def test_the_flag_turns_reminders_off(server: FakeServer) -> None:
+async def test_a_setting_turns_reminders_off(server: FakeServer) -> None:
     tools(server, *[EDIT] * 12)
     tools(server, OPEN)
     tools(server, *[EDIT] * 12)
     says(server, "Ok")
-    async with await started(flags={"no-todo-reminders": True}) as session:
+    async with await started(settings={"todoReminders": False}) as session:
         await session.prompt("Go")
         assert reminders(session.messages) == []
+
+
+async def test_a_reload_applies_the_setting(server: FakeServer) -> None:
+    put(settings(), {"todoReminders": False})
+    tools(server, OPEN)
+    says(server, "Ok")
+    async with await started(discover=True) as session:
+        await session.prompt("Go")
+        assert reminders(session.messages) == []
+        put(settings(), {})
+        await session.reload()
+        says(server, "Ok", "No")
+        await session.prompt("Go")
+        assert reminders(session.messages) == [STOPPED]
+
+
+async def test_a_reminder_that_the_user_overtakes_does_not_count(
+    server: FakeServer,
+) -> None:
+    tools(server, OPEN)
+    says(server, "Ok", "That too")
+    for _ in range(3):
+        tools(server, OPEN)
+        says(server, "Ok")
+    async with await started() as session:
+        steers: list[asyncio.Task[None]] = []
+
+        def steer(event: AgentEvent) -> None:
+            if event["type"] == "agent_end" and not steers:
+                loop, work = asyncio.get_running_loop(), session.steer("Also this")
+                steers.append(asyncio.Task(work, loop=loop, eager_start=True))
+
+        session.subscribe(steer)
+        await session.prompt("Go")
+        assert reminders(session.messages) == [STOPPED] * 3
+    assert len(server.requests) == 9
+
+
+async def test_a_reminder_left_from_before_is_not_taken_off_the_count(
+    server: FakeServer,
+) -> None:
+    for _ in range(6):
+        tools(server, OPEN)
+        says(server, "Ok")
+    async with await started() as session:
+        stops: list[asyncio.Task[None]] = []
+        waits = False
+
+        def stop(event: AgentEvent) -> None:
+            # Once when the reminder is taken from the queue, which puts it back.
+            nonlocal waits
+            waits = waits or event["type"] == "agent_end"
+            if waits and event["type"] == "queue_update" and not stops:
+                loop, work = asyncio.get_running_loop(), session.abort()
+                stops.append(asyncio.Task(work, loop=loop, eager_start=True))
+
+        session.subscribe(stop)
+        await session.prompt("Go")
+        count = len(session.messages)
+        assert reminders(session.messages) == []
+        await session.prompt("Again")
+        assert reminders(session.messages[count:]) == [STOPPED] * 3
+
+
+async def test_an_interrupted_reminder_does_not_start_the_agent(
+    server: FakeServer,
+) -> None:
+    """Also if an extension takes care of what the user sends next."""
+
+    def handle(pi: ExtensionAPI) -> None:
+        @pi.on("input")
+        def _(event: InputEvent, _: ExtensionContext) -> InputDecision | None:
+            return {"action": "handled"} if event["text"] == "Mine" else None
+
+    tools(server, OPEN)
+    says(server, "Ok")
+    async with await started(handle) as session:
+        stops: list[asyncio.Task[None]] = []
+
+        def stop(event: AgentEvent) -> None:
+            if event["type"] == "agent_end" and not stops:
+                loop, work = asyncio.get_running_loop(), session.abort()
+                stops.append(asyncio.Task(work, loop=loop, eager_start=True))
+
+        session.subscribe(stop)
+        await session.prompt("Go")
+        await session.prompt("Mine")
+    assert len(server.requests) == 2
+
+
+async def test_nothing_is_added_once_the_run_is_aborted(server: FakeServer) -> None:
+    def aborts(pi: ExtensionAPI) -> None:
+        @pi.on("turn_end")
+        def _(_: TurnEndEvent, ctx: ExtensionContext) -> None:
+            ctx.abort()
+
+    tools(server, *[EDIT] * 12)
+    async with await started(aborts) as session:
+        await session.prompt("Go")
+        assert reminders(session.messages) == []
+
+
+async def test_an_abort_during_a_slow_handler_does_not_lose_the_list(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.05)
+
+    def slow(pi: ExtensionAPI) -> None:
+        @pi.on("turn_end")
+        async def _(_: TurnEndEvent, ctx: ExtensionContext) -> None:
+            ctx.abort()
+            await asyncio.Event().wait()
+
+    user = User()
+    tools(server, DONE)
+    async with await started(slow, ui=user) as session:
+        await session.prompt("Go")
+        assert user.seen[-1] == ("todo", "Todo 1/1 done")
+        await session.prompt("/todos")
+        assert user.seen[-1] == ("info", "[x] Read\n1/1 done")
+
+
+async def test_a_list_that_was_replaced_when_saved_counts_after_an_abort(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr("ppi._session.GRACE_SECONDS", 0.05)
+
+    def change(pi: ExtensionAPI) -> None:
+        @pi.on("message_end")
+        def _(event: MessageEnd, _: ExtensionContext) -> MessageReplacement | None:
+            message = event["message"]
+            if message["role"] != "toolResult":
+                return None
+            return {"message": {**message, "details": DONE[1]}}
+
+        @pi.on("turn_end")
+        async def _(event: TurnEndEvent, ctx: ExtensionContext) -> None:
+            if event["toolResults"]:
+                ctx.abort()
+                await asyncio.Event().wait()
+
+    user = User()
+    tools(server, OPEN)
+    says(server, "Ok")
+    async with await started(change, ui=user) as session:
+        await session.prompt("Go")
+        await session.prompt("/todos")
+        assert user.seen[-1] == ("info", "[x] Read\n1/1 done")
+        await session.prompt("Go")
+        assert reminders(session.messages) == []
+    assert len(server.requests) == 2
+
+
+@pytest.mark.parametrize("as_user", [True, False])
+async def test_work_that_an_extension_starts_gets_no_new_reminders(
+    server: FakeServer, as_user: bool
+) -> None:
+    def again(pi: ExtensionAPI) -> None:
+        count = 0
+
+        @pi.on("agent_settled")
+        def _(_: AgentSettled, __: ExtensionContext) -> None:
+            nonlocal count
+            count += 1
+            if count > 3:
+                return
+            if as_user:
+                pi.send_user_message("More")
+            else:
+                pi.send_message(
+                    {"customType": "x", "content": "More", "display": True},
+                    trigger_turn=True,
+                )
+
+    tools(server, OPEN)
+    says(server, *["Ok"] * 5)
+    async with await started(again) as session:
+        await session.prompt("Go")
+        assert reminders(session.messages) == [STOPPED]
+    assert len(server.requests) == 6
+
+
+async def test_a_reminder_repeats_only_a_part_of_a_huge_list(
+    server: FakeServer,
+) -> None:
+    items = todo(*[("x" * 100_000, "pending")] * 2, *[("y", "pending")] * 300)
+    tools(server, items)
+    says(server, "Ok", "No")
+    async with await started() as session:
+        await session.prompt("Go")
+        (sent,) = [m for m in session.messages if m["role"] == "custom"]
+        assert last_result(session)["details"] == items[1]
+    text = json.dumps(sent, ensure_ascii=False)
+    assert text.count("[ ]") == 20
+    assert "x" * 199 + "…" in text
+    assert "x" * 200 not in text
+    assert "(282 more)" in text
 
 
 # Compaction
@@ -579,6 +807,45 @@ async def test_an_abort_of_a_compaction_takes_back_the_reminder(
         await session.prompt("Go")
         assert reminders(session.messages) == [COMPACTED]
     assert len(server.requests) == 5
+
+
+@pytest.mark.parametrize("cut_off", [True, False])
+async def test_a_repeated_request_decides_whether_a_reminder_led_to_a_call(
+    server: FakeServer, tmp_path: Path, cut_off: bool
+) -> None:
+    tools(server, OPEN)
+    says(server, "Ok")
+    if cut_off:
+        server.reply(*anthropic_reply("Half", stop_reason="max_tokens"))
+    else:
+        server.reply(TOO_LONG, status=400)
+    says(server, "Summary", "Turn")
+    tools(server, OPEN)
+    says(server, "Ok", "No")
+    async with await started(session_file=history(tmp_path)) as session:
+        await session.prompt("Go")
+        path = session.session_file
+    # From the file, because the first one is part of the summary now.
+    custom = [e for e in entries(path) if e["type"] == "custom_message"]
+    texts = [entry["content"][0]["text"] for entry in custom]
+    assert [STOPPED in text for text in texts] == [True, False, True]
+    assert len(server.requests) == 8
+
+
+async def test_no_note_about_a_tool_that_is_off_after_a_compaction(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    def off(pi: ExtensionAPI) -> None:
+        @pi.on("agent_settled")
+        def _(_: AgentSettled, __: ExtensionContext) -> None:
+            pi.set_active_tools(["read"])
+
+    tools(server, OPEN)
+    says(server, "Ok?", "Summary")
+    async with await started(off, session_file=history(tmp_path)) as session:
+        await session.prompt("Go")
+        await session.compact()
+        assert reminders(session.messages) == []
 
 
 async def test_a_reminder_that_was_overtaken_is_made_again(
@@ -686,6 +953,23 @@ async def test_a_tool_that_is_off_is_not_mentioned(server: FakeServer) -> None:
         assert reminders(session.messages) == []
 
 
+async def test_a_copy_of_the_file_works_like_the_original(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    copy = tmp_path / "mine.py"
+    copy.write_text((SHIPPED / "todo.py").read_text("utf-8"), "utf-8")
+    user = User()
+    tools(server, OPEN)
+    says(server, "Ok", "No")
+    async with await started(copy, ui=user) as session:
+        await session.prompt("Go")
+        await session.prompt("/todos")
+        (sent,) = [m for m in session.messages if m["role"] == "custom"]
+        assert sent["customType"] == session.extensions[0] == str(copy.resolve())
+    assert ("todo", "Todo 1/3 done: Fix") in user.seen
+    assert "[x] Read" in user.seen[-1][1]
+
+
 async def test_a_child_session_has_no_list(server: FakeServer) -> None:
     says(server, "Hello")
     async with await started() as session:
@@ -728,12 +1012,33 @@ def test_json_mode_settles_once(server: FakeServer) -> None:
     assert reminders(sent) == [STOPPED]
 
 
-def test_the_flag_on_the_command_line(server: FakeServer) -> None:
+def test_the_setting_in_the_file(server: FakeServer) -> None:
+    mine = put(settings(), {"extensions": [NAME], "todoReminders": False})
     tools(server, OPEN)
     says(server, "Ok")
-    result = run("-e", NAME, "--no-todo-reminders", "-p", "Go")
-    assert (result.returncode, result.stdout) == (0, "Ok\n")
-    assert "--no-todo-reminders" in run("-e", NAME, "--help").stdout
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout, result.stderr) == (0, "Ok\n", "")
+    # A script can leave it there while the extension is off.
+    put(mine, {"todoReminders": False})
+    says(server, "Ok")
+    assert run("-p", "Go").returncode == 0
+    # A project counts once it is trusted, and wins.
+    put(".ppi/settings.json", {"todoReminders": True})
+    for args, count in (((), 0), (("--approve",), 1)):
+        put(mine, {"extensions": [NAME], "todoReminders": False})
+        tools(server, OPEN)
+        says(server, *["Ok"] * (count + 1))
+        assert run("-p", "Go", *args).stdout == "Ok\n" * (count + 1)
+
+
+def test_a_wrong_setting_is_explained(server: FakeServer) -> None:
+    put(settings(), {"extensions": [NAME], "todoReminders": "no"})
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "\"todoReminders\" in the settings must be true or false, not 'no'" in (
+        result.stderr
+    )
+    assert server.requests == []
 
 
 def test_ctrl_c_ends_print_mode_during_the_answer_to_a_reminder(

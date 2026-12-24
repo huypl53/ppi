@@ -15,6 +15,7 @@ from collections.abc import (
     Mapping,
     Sequence,
 )
+from copy import deepcopy
 from dataclasses import dataclass, field, replace
 from importlib.metadata import EntryPoint
 from types import ModuleType
@@ -242,6 +243,20 @@ class ExtensionAPI:
 
     events: EventBus
     """Shared by all extensions of the session."""
+
+    @property
+    def name(self) -> str:
+        """The name of this extension, as in `ExtensionError` and `ToolInfo`."""
+        return self._name
+
+    def get_settings(self) -> dict[str, Any]:
+        """A copy of the settings that the session uses, also while the extension loads.
+
+        They are those of the user, with those of a project that is trusted on top, or
+        what an application has passed. After a reload, the new instance gets the new ones.
+        """
+        self._check()
+        return deepcopy(self._host.models._settings)
 
     def __init__(self, host: "ExtensionHost", name: str) -> None:
         self.events = EventBus(self)
