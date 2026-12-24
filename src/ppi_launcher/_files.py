@@ -3,6 +3,7 @@
 import csv
 import json
 import os
+import re
 from collections.abc import Iterator
 from importlib.machinery import all_suffixes
 from importlib.metadata import Distribution, distributions
@@ -11,14 +12,16 @@ from typing import NamedTuple
 from urllib.parse import urlsplit
 from urllib.request import url2pathname
 
+from ppi_launcher import normal_name
+from ppi_launcher._contents import contents
+
 _BESIDE = {
-    *("__init__", "__main__", "setup", "conftest", "noxfile"),
+    *("__init__", "__main__", "setup", "conftest"),
     *("test", "tests", "doc", "docs", "example", "examples", "benchmarks"),
-    *("build", "dist", "venv", "node_modules"),
 }
 """What many projects have beside their modules, and also install by mistake.
 
-Nobody imports it from there, so a conflict about it would only be in the way.
+It counts only if an entry point for ppi names it.
 """
 
 
@@ -48,8 +51,13 @@ def hidden_code(environment: Path) -> str | None:
     site = site_of(environment)
     ignores_case = (site.parent / "SITE-PACKAGES").exists()
     parts: dict[str, list[_Part]] = {}
-    for package in sorted(distributions(path=[str(site)]), key=lambda one: one.name):
-        for found in (_installed(package, site), _linked(package, site)):
+    packages = sorted(distributions(path=[str(site)]), key=lambda one: one.name)
+    entries = [entry.value for package in packages for entry in contents(package)]
+    # A value can be wrong, which is explained later.
+    names = [re.match(r"\w+", value) for value in ("ppi", "ppi_launcher", *entries)]
+    vital = {name[0].casefold() for name in names if name}
+    for package in packages:
+        for found in (_installed(package, site, vital), _linked(package, site, vital)):
             for name, part in found:
                 key = name.casefold() if ignores_case else name
                 parts.setdefault(key, []).append(part)
@@ -107,7 +115,9 @@ def _listed(package: Distribution) -> Iterator[tuple[str, str]]:
         yield file, content
 
 
-def _installed(package: Distribution, site: Path) -> Iterator[tuple[str, _Part]]:
+def _installed(
+    package: Distribution, site: Path, vital: set[str]
+) -> Iterator[tuple[str, _Part]]:
     owner = package.name  # Each time, it reads all metadata.
     for file, content in _listed(package):
         *folders, name = file.split("/")
@@ -122,18 +132,23 @@ def _installed(package: Distribution, site: Path) -> Iterator[tuple[str, _Part]]
             path = folders
         else:
             path = [*folders, module or name]
-        if path[0] in _BESIDE:
+        # The module of pytest is made to give way to the distribution py.
+        is_spare = path[0] in _BESIDE or (owner, file) == ("pytest", "py.py")
+        if is_spare and path[0].casefold() not in vital:
             continue
         is_whole = module not in (None, "__init__")
         part = _Part(owner, str(site), file, content or None, is_whole)
         yield "/".join(path), part
 
 
-def _linked(package: Distribution, site: Path) -> Iterator[tuple[str, _Part]]:
+def _linked(
+    package: Distribution, site: Path, vital: set[str]
+) -> Iterator[tuple[str, _Part]]:
     """The modules of a working copy, which stay where they are.
 
-    shortcut: those of build tools that install code to find them, other than setuptools
-    with its usual layout, are not found. Ask that code when somebody uses such a tool.
+    shortcut: a line of a `.pth` file that runs code is not looked at. So the modules are
+    not found if a build tool installs code to find them, other than setuptools with its
+    usual layout. Ask that code when somebody uses such a tool.
     """
     folders: list[Path] = []
     for name, _ in _listed(package):
@@ -143,36 +158,48 @@ def _linked(package: Distribution, site: Path) -> Iterator[tuple[str, _Part]]:
                 if line.strip() and not line.startswith(("#", "import ", "import\t")):
                     folders.append(site / line.strip())
     origin = json.loads(package.read_text("direct_url.json") or "{}")
-    names: set[str] | None = None
+    declared: set[str] = set()
     if origin.get("dir_info", {}).get("editable"):
         # Only setuptools writes it. For a flat layout it has code instead of a path.
-        if declared := package.read_text("top_level.txt"):
-            names = set(declared.split())
-            folders = folders or [Path(url2pathname(urlsplit(origin["url"]).path))]
+        declared = set((package.read_text("top_level.txt") or "").split())
+        if declared and not folders:
+            folders = [Path(url2pathname(urlsplit(origin["url"]).path))]
+            vital = vital & {name.casefold() for name in declared}
     owner = package.name
     for folder in folders:
-        for name, file in _modules(folder):
-            if names is None or name.partition("/")[0] in names:
-                content = os.path.realpath(file)
-                part = _Part(owner, str(folder), str(file), content, True)
-                yield name, part
+        own = declared
+        if not own and (folder / "pyproject.toml").exists():
+            # The whole project, with scripts and other things that are not installed.
+            own = {normal_name(owner).replace("-", "_")}
+        for path in _entries(folder):
+            name = _name(path)
+            is_own = name not in _BESIDE and (not own or name in own)
+            if is_own or name.casefold() in vital:
+                for module, file in _modules(path, name):
+                    content = os.path.realpath(file)
+                    yield module, _Part(owner, str(folder), str(file), content, True)
 
 
-def _modules(folder: Path, above: str = "") -> Iterator[tuple[str, Path]]:
-    """The modules and packages, and those in directories that are no package."""
+def _entries(folder: Path) -> list[Path]:
     try:
-        entries = sorted(folder.iterdir())
+        return sorted(path for path in folder.iterdir() if _name(path).isidentifier())
     except OSError:
-        return  # Python ignores it too.
-    for path in entries:
-        name = path.name if path.is_dir() else _module(path.name)
-        if not name or not name.isidentifier() or path.suffix == ".pyc":
-            continue
-        if not above and name in _BESIDE:
-            continue
-        if not path.is_dir():
-            yield above + name, path
-        elif (path / "__init__.py").is_file():
-            yield above + name, path / "__init__.py"
-        elif not path.is_symlink():  # It could lead back.
-            yield from _modules(path, f"{above}{name}/")
+        return []  # Python ignores it too.
+
+
+def _name(path: Path) -> str:
+    """The name under which Python imports a file or a directory, or an empty one."""
+    if path.is_dir():
+        return path.name
+    return "" if path.suffix == ".pyc" else _module(path.name) or ""
+
+
+def _modules(path: Path, name: str) -> Iterator[tuple[str, Path]]:
+    """The module or package, or those in a directory that is no package."""
+    if not path.is_dir():
+        yield name, path
+    elif (path / "__init__.py").is_file():
+        yield name, path / "__init__.py"
+    elif not path.is_symlink():  # It could lead back.
+        for inner in _entries(path):
+            yield from _modules(inner, f"{name}/{_name(inner)}")

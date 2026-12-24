@@ -626,10 +626,20 @@ def test_a_package_cannot_replace_the_agent(
 ENVIRONMENT = "lib/python3.12/site-packages"
 
 
-def put(site: Path, name: str, files: dict[str, str], link: str | None = None) -> None:
-    """Install the files with their hashes, or a link to the directory of a copy."""
+def put(
+    site: Path,
+    name: str,
+    files: dict[str, str],
+    link: str | None = None,
+    module: str = "",
+) -> None:
+    """Install the files with their hashes, or a link to the directory of a copy.
+
+    `module` is the one of an extension.
+    """
     info = f"{name}-1.0.dist-info"
-    put_package(site, name, files, "")
+    entries = f"[ppi.extensions]\n{name} = {module}:extension\n" if module else ""
+    put_package(site, name, files, entries)
     record = [f"{file},sha256={abs(hash(text))},1" for file, text in files.items()]
     if link is not None:
         (site / f"{name}.pth").write_text(f"# a link\nimport sys\n{link}\n", "utf-8")
@@ -661,6 +671,51 @@ def test_which_files_two_installed_packages_can_share(
     site = tmp_path / ENVIRONMENT
     put(site, "one", one)
     put(site, "two", two)
+    assert (hidden_code(tmp_path) is None) == is_harmless
+
+
+@pytest.mark.parametrize("name", ["example", "tests", "Setup"])
+def test_the_module_of_an_extension_always_counts(tmp_path: Path, name: str) -> None:
+    site = tmp_path / ENVIRONMENT
+    put(site, "one", {f"{name}.py": "1"}, module=name)
+    put(site, "two", {f"{name}.py": "2"})
+    assert f"{name}.py" in (hidden_code(tmp_path) or "")
+
+
+def test_pytest_gives_way_to_py(tmp_path: Path) -> None:
+    site = tmp_path / ENVIRONMENT
+    put(site, "pytest", {"py.py": "1"})
+    put(site, "py", {"py/__init__.py": "2", "py/_path/local.py": "3"})
+    assert hidden_code(tmp_path) is None
+    put(site, "gate", {"py.py": "4"}, module="py")
+    assert "gate" in (hidden_code(tmp_path) or "")
+
+
+@pytest.mark.parametrize(
+    ("stray", "is_harmless"),
+    [
+        ("tasks.py", True),
+        ("scripts/release.py", True),
+        ("scripts/__init__.py", True),
+        ("env/x.py", True),
+        ("gate.py", False),
+        ("two/__init__.py", False),
+        ("ppi/__init__.py", False),
+        ("ppi_launcher.py", False),
+    ],
+)
+def test_a_working_copy_that_is_a_whole_project(
+    tmp_path: Path, stray: str, is_harmless: bool
+) -> None:
+    """As hatchling links a flat layout."""
+    site = tmp_path / ENVIRONMENT
+    for name in ("one", "two"):
+        for file in ("pyproject.toml", stray, f"{name}/__init__.py"):
+            path = tmp_path / name / file
+            path.parent.mkdir(parents=True, exist_ok=True)
+            path.touch()
+        module = "gate" if name == "one" else name
+        put(site, name, {}, str(tmp_path / name), module)
     assert (hidden_code(tmp_path) is None) == is_harmless
 
 
@@ -783,6 +838,81 @@ def test_a_removal_needs_neither_an_index_nor_a_cache(
     # The libraries that nobody needs any more go too.
     done("remove", "pypi:good")
     assert not list((ppi_home / "packages").glob("env-*/lib/python*/*/greeting*"))
+
+
+def test_a_new_conflict_does_not_prevent_a_removal(
+    server: FakeServer, tmp_path: Path, ppi_home: Path
+) -> None:
+    paths = [make_package(tmp_path / name, name) for name in ("one", "two", "three")]
+    for path in paths:
+        installed(path)
+    for path in paths[:2]:
+        (path / "src" / "helper.py").touch()
+    done("remove", paths[2])
+    assert use(server, "one") == "from one"
+    assert "helper" in refused("install", paths[2])
+
+
+def test_a_package_cannot_replace_the_files_of_the_environment(
+    server: FakeServer, index: Path, ppi_home: Path
+) -> None:
+    code = TOOL.format(name="bad", answer="bad")
+    data = {
+        f"bad-1.0.data/data/{name}": "-r missing.txt\n"
+        for name in ("requirements.txt", "ppi.json")
+    }
+    entry = "[ppi.extensions]\nbad = bad:extension\n"
+    make_wheel(index, "bad", {"bad.py": code, **data}, entry)
+    publish(index, "one", "1.0")
+    publish(index, "two", "1.0")
+    done("install", "pypi:bad")
+    done("install", "pypi:one")
+    publish(index, "one", "2.0")
+    done("install", "pypi:two")
+    # The file is still what keeps the versions.
+    assert "one 1.0" in done("list")
+    done("remove", "pypi:two")
+    assert use(server, "bad") == "bad"
+    done("remove", "pypi:bad")
+    done("install", "pypi:two")
+    assert "one 1.0" in done("list")
+
+
+def test_a_package_that_is_installed_again_gets_new_versions(
+    server: FakeServer, index: Path
+) -> None:
+    entry = "[ppi.extensions]\nwords = words:extension\n"
+    code = TOOL.format(name="words", answer="{__import__('library').VERSION}")
+    simple_wheel(index, "words", "1.0", code, entry, "library")
+    simple_wheel(index, "library", "1.0", "VERSION = 'old'")
+    publish(index, "one", "1.0")
+    done("install", "pypi:one")
+    done("install", "pypi:words")
+    simple_wheel(index, "library", "2.0", "VERSION = 'new'")
+    done("install", "pypi:words")
+    # Installing it again while it is there does not touch its dependencies.
+    assert use(server, "words") == "old"
+    done("remove", "pypi:words")
+    done("install", "pypi:words")
+    assert use(server, "words") == "new"
+
+
+def test_a_removal_on_a_disk_without_hard_links(
+    server: FakeServer, tmp_path: Path, ppi_home: Path
+) -> None:
+    for name in ("one", "two"):
+        installed(make_package(tmp_path / name, name))
+    fail = """
+import errno, os
+def fail(*args, **options):
+    raise OSError(errno.ENOTSUP, "no links")
+os.link = fail
+"""
+    result = launch(fail, "remove", str(tmp_path / "two"))
+    assert result.returncode == 0, result.stderr
+    assert "do not work yet" not in result.stderr
+    assert settings(ppi_home) == {"packages": ["../../one"]}
+    assert use(server, "one") == "from one"
 
 
 def test_packages_that_do_not_load_can_be_removed_one_after_the_other(

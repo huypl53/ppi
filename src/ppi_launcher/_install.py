@@ -386,18 +386,21 @@ def _new_environment(
             else:
                 venv = ["venv", "--quiet", "--relocatable", "--python", sys.executable]
                 _uv(*venv, str(environment))
-                resolved = environment / "requirements.txt"
+                resolved = Path(folder) / "requirements.txt"
                 options = ["--python", python]
                 # A package under development may name another place to get it from.
                 options += ["--no-sources-package", "ppi-agent"]
                 _check_target(options, Path(folder))
                 _resolve(packages, renewed, is_update, Path(folder), resolved, options)
                 _uv("pip", "sync", *options, str(resolved))
-            # Before any code in there runs, because it may not be ours any more.
-            if problem := hidden_code(environment):
-                raise PackageError(problem)
-            # A package could bring a file of this name.
+                # Before any code in there runs, because it may not be ours any more. In
+                # a copy, nothing is new.
+                if problem := hidden_code(environment):
+                    raise PackageError(problem)
+            # A package could bring files of these names, which can be links to a cache.
             (environment / "ppi.json").unlink(missing_ok=True)
+            (environment / "requirements.txt").unlink(missing_ok=True)
+            _save_versions(environment)
             _check(environment, packages, environment)
         # The rest takes no time, so it is too late to stop.
         with _on_signals(signal.SIG_IGN):
@@ -405,6 +408,16 @@ def _new_environment(
     except BaseException:
         shutil.rmtree(environment, ignore_errors=True)
         raise
+
+
+def _save_versions(environment: Path) -> None:
+    """Only as a wish for the next environment. The record has the commits."""
+    lines = [
+        f"{package.name}=={package.version}\n"
+        for package in distributions(path=[str(site_of(environment))])
+    ]
+    path = environment / "requirements.txt"
+    path.write_text("".join(sorted(lines)), encoding="utf-8")
 
 
 def _check(environment: Path, packages: list[Package], folder: Path) -> None:
@@ -429,6 +442,14 @@ def _has_all(packages: list[Package]) -> bool:
     )
 
 
+def _link(source: str, target: str) -> None:
+    try:
+        os.link(source, target)
+    except OSError:
+        # Not every file system has links.
+        shutil.copy2(source, target)
+
+
 def _copy_current(environment: Path, packages: list[Package]) -> None:
     """Copy the current environment without what these packages do not need.
 
@@ -448,7 +469,7 @@ def _copy_current(environment: Path, packages: list[Package]) -> None:
         *(old, environment),
         symlinks=True,
         ignore=skip_record,
-        copy_function=os.link,
+        copy_function=_link,
         dirs_exist_ok=True,
     )
     _, sources = wanted(packages)
@@ -480,7 +501,7 @@ def _copy_current(environment: Path, packages: list[Package]) -> None:
                 copy = environment / path.relative_to(old)
                 if not copy.exists():
                     copy.parent.mkdir(parents=True, exist_ok=True)
-                    os.link(path, copy)
+                    _link(str(path), str(copy))
 
 
 def _check_target(options: list[str], folder: Path) -> None:
