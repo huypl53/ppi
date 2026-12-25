@@ -30,7 +30,7 @@ How you use your tools is part of what the verifier judges.
 `ppi` cannot prevent these:
 
 - Write code into files, not into your thinking: begin with a small part that runs, and add to it with one edit per answer. An answer that takes more than three minutes is cut off, and everything in it is lost.
-- Write the text `data: [DONE]` in pieces, such as `"data: [DO" + "NE]"`. The server takes it for its own end and cuts the call off, which looks like an error in your quotes (#39).
+- The server ends your answer where you write the word DONE in square brackets right after `data: `, also in your thinking. Do not spell that text out or quote it. In code, join its pieces: `"data: [DO" + "NE]"`.
 
 ## Boundaries
 
