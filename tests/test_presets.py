@@ -297,3 +297,17 @@ def test_in_a_conversation_the_command_switches_for_the_next_message(
         ("model_change", "mighty"),
         ("thinking_level_change", "high"),
     ]
+
+
+def test_a_preset_whose_key_is_missing_names_it_and_sends_no_request(
+    server: FakeServer, settings: dict, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("OTHER_KEY")
+    server.reply(*openai_reply("Hello"))
+    result = run("-p", "Hi", "--preset", "strong")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert (
+        'The preset "strong" cannot be used: No API key found for other. Set the '
+        "OTHER_KEY environment variable."
+    ) in result.stderr
+    assert server.requests == []

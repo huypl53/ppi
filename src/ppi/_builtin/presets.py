@@ -12,6 +12,7 @@ from ppi import (
     ExtensionContext,
     ModelNotFoundError,
     ModelRegistry,
+    PpiError,
     SessionStartEvent,
     SettingsError,
     ThinkingLevel,
@@ -24,12 +25,11 @@ SETTING = "presets"
 KEYS = ("model", "thinking")
 
 
-class Preset(Exception):
+class Preset(PpiError):
     """A preset that cannot be used. The message names it and how to fix it."""
 
     def __init__(self, name: str, cause: str) -> None:
-        super().__init__(f'The preset "{name}" {cause}.')
-        self.name = name
+        super().__init__(f'The preset "{name}" {cause.rstrip(".")}.')
 
 
 def read(settings: dict[str, object]) -> dict[str, tuple[str, ThinkingLevel]]:
@@ -94,7 +94,11 @@ def extension(pi: ExtensionAPI) -> None:
         return model, level
 
     def apply(name: str, ctx: ExtensionContext) -> None:
-        """Switch to a preset. The session records it, with this extension."""
+        """Switch to a preset. The session records it, with this extension.
+
+        Raises a Preset if its model cannot be used, also for a missing API key. The
+        session keeps its model then.
+        """
         if name not in presets:
             raise Preset(
                 name,
@@ -102,7 +106,10 @@ def extension(pi: ExtensionAPI) -> None:
                 f"{', '.join(presets) or '(none)'}",
             )
         model, level = checked(name, ctx.models)
-        pi.set_model(model)
+        try:
+            pi.set_model(model)
+        except PpiError as error:
+            raise Preset(name, f"cannot be used: {error}") from None
         pi.set_thinking_level(level)
 
     broken: list[Preset] = []
@@ -121,7 +128,11 @@ def extension(pi: ExtensionAPI) -> None:
             ctx.ui.notify(str(error), "warning")
         chosen = pi.get_flag(FLAG)
         if chosen is not None and not broken:
-            apply(str(chosen), ctx)
+            try:
+                apply(str(chosen), ctx)
+            except Preset as error:
+                broken.append(error)
+                ctx.ui.notify(str(error), "warning")
 
     @pi.on("before_agent_start")
     def refuse(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
