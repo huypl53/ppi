@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has four extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:trace` and `builtin:loop_guard`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has six extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard` and `builtin:presets`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -57,6 +57,19 @@ Search widely first, then read only what matters. Answer with paths and line num
 
 You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
 
+## Background jobs
+
+With `background`, the model can start a command that runs on while the conversation does: a build, a long test, a server. Its tool `bash` gets one more input for it, `background`. So your permission gates for `bash` see such a command like any other, and so does the [audit](audit.md). Without that input, `bash` does what it always does.
+
+When a job ends, the model gets a message with its number, its exit code and its output, at the next chance if it works, and otherwise at once. It then goes on with that. Until then it can look at the output so far with `job_output`, and stop the job with `job_stop`. You see how many jobs run in the status line, and `/jobs` lists them all with the last line that each has written.
+
+- At most four jobs run at once. `"backgroundJobs": 2` in the settings changes that. One too many is refused, and the model is told why.
+- A job runs as long as anything that its command has started, so also a server that the command leaves behind with `&`. Stopping it ends all of that at once. Only what puts itself into a process group of its own gets away, as it does from `bash`.
+- Ctrl-C stops the agent, and no job. To end one, ask the model to.
+- **All jobs end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, because a server would never end.
+- The model gets the end of long output, at most as much as from `bash`, and the path of a file with all of it. It is in the temporary directory, only you can read it, and nobody deletes it.
+- If another extension has a `bash` of its own, there are no jobs, because they would go around it. [Child sessions](child-sessions.md), and so sub-agents, have none either.
+
 ## trace
 
 `/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. You can search in it, and show only the errors. What is saved while the page is open appears within about two seconds, and you keep your place: only at the end of the page does the view go along. _Auto refresh_ turns that off, and _Reload_ then shows what has come since.
@@ -74,3 +87,14 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 - A message appears once it is complete, because the file has it only then. A page that you cannot see asks for nothing until you come back to it.
 - It ends with `ppi` and at `/reload`. A page that is still open says so, and keeps what it shows. `/trace` gives you a new address.
 - Without a prompt there is nothing to show yet, and with `--no-session` there never is.
+
+## presets
+
+A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than these two, or a thinking level that does not exist, is an error that names the preset.
+
+- `/preset strong` switches to a preset from the next request on. The session records the model and the level as it does for `/model`, and names `builtin:presets` in the [audit](audit.md). `/preset` lists them and marks the one in use with a `*`.
+- `ppi --preset cheap` starts with one. The first request already has its model and level.
+- A name that is not in the settings is an error that lists the ones that are, and nothing changes.
+- A preset whose model is unknown is named in an error at the start, and **no request goes out** until you fix it, also when you did not choose that preset: repair the settings and `/reload`. A provider that takes any model name, such as an OpenAI-compatible endpoint, knows every model as far as `ppi` can tell, so the server's error tells you then.
+
+Nothing chooses a preset by itself. A new session starts with the default model, and a continued one with the model and level it had, unless you give `--preset`. A preset sets only the model and the level: tools and instructions are not part of it.
