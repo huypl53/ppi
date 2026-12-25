@@ -3,6 +3,8 @@
 import json
 import signal
 import subprocess
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
@@ -10,6 +12,7 @@ import pytest
 from fake_server import FakeServer, openai_call, openai_reply, openai_tools
 from test_builtin import put
 from test_cli import PPI, run
+from test_interactive import started as terminal
 from test_sessions import read
 
 NAME = "builtin:fallback"
@@ -357,4 +360,38 @@ def test_the_setting_as_the_guide_gives_it(
     ]
     assert [e["modelId"] for e in read(saved()) if e["type"] == "model_change"] == [
         m.split("/")[1] for m in models
+    ]
+
+
+def test_the_terminal_tells_of_the_switch_and_goes_on(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    overloads(server, 4)
+    server.reply(*openai_reply("Done by the second"))
+    with terminal(PPI) as window:
+
+        def read_until(is_there: Callable[[str], bool], seconds: float) -> str:
+            """`Window.wait` knows only the providers of other tests, so poll here."""
+            limit = time.monotonic() + seconds
+            while not is_there(window.text):
+                window._read(max(limit - time.monotonic(), 0.01))
+                assert time.monotonic() < limit, window.text
+            return window.text
+
+        # The three waits of the retries take 2, 4 and 8 seconds in a real ppi, and the
+        # status line is drawn last, after what moved up above the prompt.
+        read_until(lambda text: "local/first" in text.rpartition("\n")[2], 10)
+        window.send("Hi")
+        read_until(lambda text: "Going on with local/second" in text, 30)
+        text = read_until(lambda text: "Done by the second" in text, 30)
+        read_until(lambda text: "Ctrl-C to" not in text.rpartition("\n")[2], 30)
+        window.send("/quit")
+    assert "Done by the second" in text, text
+    assert "Retrying in 2 s (1 of 3)" in text
+    assert "local/first keeps failing. Going on with local/second." in text
+    assert "[builtin:fallback]" in text
+    assert outline(saved())[-2:] == [
+        f"model_change:{SECOND}",
+        f"assistant:{SECOND}:stop",
     ]
