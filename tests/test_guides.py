@@ -27,6 +27,7 @@ from test_interactive import opened
 from ppi import create_agent_session, save_project_trust
 
 ROOT = Path(__file__).parent.parent
+ONLINE = "https://github.com/huypl53/ppi/blob/master/"
 
 EXAMPLES = {
     "README.md": {"sh": 1},
@@ -99,7 +100,9 @@ def test_links_lead_somewhere() -> None:
     files = [ROOT / "README.md", *(ROOT / "docs").glob("*.md")]
     files += (ROOT / "docs" / "reference").glob("*.md")
     for file in files:
-        for link in re.findall(r"\]\((?!http)([^)]+)\)", file.read_text("utf-8")):
+        # PyPI shows the README too, so its links are whole addresses.
+        text = file.read_text("utf-8").replace(f"]({ONLINE}", "](")
+        for link in re.findall(r"\]\((?!http)([^)]+)\)", text):
             path, _, anchor = link.partition("#")
             target = file.parent / path if path else file
             assert target.exists(), f"{file}: {link}"

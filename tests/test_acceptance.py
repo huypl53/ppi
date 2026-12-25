@@ -3,6 +3,7 @@
 import json
 import os
 import shutil
+import subprocess
 import sys
 from importlib.metadata import distribution
 from pathlib import Path
@@ -46,20 +47,14 @@ def test_from_installation_to_the_first_answer(
     )
     for name in ("pyproject.toml", "README.md", "LICENSE"):
         shutil.copy(ROOT / name, checkout)
-    commit(checkout)
-    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
-    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{checkout}.insteadOf")
-    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/huypl53/ppi")
     monkeypatch.setenv("UV_PYTHON", sys.executable)
+    subprocess.run([UV, "build", "-q", "--wheel", "-o", index, checkout], check=True)
     for name in [name for name in os.environ if name.startswith("XDG_")]:
         monkeypatch.delenv(name)
     tools = tmp_path / "tools"
     tools.mkdir()
     for name in ("uv", "uvx"):
         (tools / name).symlink_to(UV.with_name(name))
-    git_found = shutil.which("git")
-    assert git_found
-    (tools / "git").symlink_to(git_found)
     path = f"{tmp_path / 'home' / '.local' / 'bin'}:{tools}:/usr/bin:/bin"
 
     server.reply(*anthropic_reply("None"))
@@ -99,13 +94,19 @@ def test_the_sample_package(
     tmp_path: Path,
     index: Path,
     ppi_home: Path,
+    monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     wheel_again(index, distribution("packaging"))
+    repository = tmp_path / "repository"
     shutil.copytree(
         SAMPLE,
-        Path("ppi", "examples", SAMPLE.name),
+        repository / "examples" / SAMPLE.name,
         ignore=shutil.ignore_patterns("__pycache__"),
     )
+    commit(repository)
+    monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
+    monkeypatch.setenv("GIT_CONFIG_KEY_0", f"url.file://{repository}.insteadOf")
+    monkeypatch.setenv("GIT_CONFIG_VALUE_0", "https://github.com/huypl53/ppi")
     put("pyproject.toml", PYPROJECT)
     environment_with_httpx()
 
