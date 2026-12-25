@@ -1,6 +1,7 @@
 """Turns the entries of a session file into the events that the page shows, in order."""
 
 import json
+import math
 from collections import defaultdict
 from pathlib import Path
 from typing import Literal, NotRequired, TypedDict
@@ -124,8 +125,7 @@ def _entries(path: Path, warnings: list[str]) -> list[Json]:
         if not line.strip():
             continue
         try:
-            # NaN and the like are no JSON for a browser.
-            entry = json.loads(line, parse_constant=str)
+            entry = json.loads(line, parse_constant=str, parse_float=_number)
         except (ValueError, RecursionError):
             entry = None
         if isinstance(entry, dict):
@@ -134,6 +134,11 @@ def _entries(path: Path, warnings: list[str]) -> list[Json]:
         elif number < len(lines):
             warnings.append(f"Line {number} cannot be read.")
     return entries
+
+
+def _number(text: str) -> float | str:
+    """NaN, and what 1e999 is read as, are no JSON for a browser."""
+    return number if math.isfinite(number := float(text)) else text
 
 
 def _open_call(
@@ -227,7 +232,8 @@ def _audit_text(data: Json) -> str:
             fields["outcome"] = f"{data.get('outcome')}: {answer}"
         elif "choice" in data:
             fields["outcome"] = f"{data.get('outcome')}: option {data['choice']}"
-    text = AUDIT.get(kind, kind).format_map(fields)
+    # A kind that is not known is a text of the file, and no template.
+    text = AUDIT[kind].format_map(fields) if kind in AUDIT else kind
     if kind == "run_aborted":
         if data.get("extension") or data.get("by"):
             text += f" by {fields['who']}"

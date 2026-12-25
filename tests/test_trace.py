@@ -409,6 +409,28 @@ def test_every_kind_of_audit_entry_is_told(tmp_path: Path) -> None:
     assert shown == [*data, {"kind": "dialog"}]
 
 
+def test_one_odd_entry_does_not_take_the_page_away(tmp_path: Path) -> None:
+    def refuse(name: str) -> None:
+        raise AssertionError(f"{name} is no JSON for a browser")
+
+    call = {"type": "toolCall", "id": "c", "name": "x", "arguments": {"n": 12345}}
+    answer = {"role": "assistant", "content": [call], "usage": {"input": 12345}}
+    kinds = ("{", "{who.nope}")
+    path = write(
+        tmp_path / "odd.jsonl",
+        {"type": "message", "message": answer},
+        *(
+            {"type": "custom", "customType": "ppi.audit", "data": {"kind": k}}
+            for k in kinds
+        ),
+    )
+    path.write_text(path.read_text().replace("12345", "1e999"))
+    trace = json.loads(json.dumps(traced(path)), parse_constant=refuse)
+    shown, *others = trace["events"]
+    assert shown["blocks"][0]["arguments"] == {"n": "1e999"}
+    assert [event["blocks"][0]["text"] for event in others] == [*kinds]
+
+
 def test_a_result_belongs_to_the_answer_before_it(tmp_path: Path) -> None:
     """IDs can repeat, and a conversation can go on from an earlier entry."""
     file = write(
