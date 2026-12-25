@@ -261,7 +261,7 @@ def test_the_other_commands_of_the_guide(
 
 def test_built_in_extensions_that_are_off_leave_no_trace(server: FakeServer) -> None:
     names = [path.stem for path in SHIPPED.glob("[!_]*.py")]
-    assert sorted(names) == ["subagent", "todo"]
+    assert sorted(names) == ["background", "subagent", "todo"]
     code = (
         "import sys\n"
         "def extension(pi):\n"

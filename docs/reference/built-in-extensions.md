@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has two extensions of its own, `builtin:todo` and `builtin:subagent`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has three extensions of its own, `builtin:todo`, `builtin:subagent` and `builtin:background`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -46,3 +46,23 @@ Search widely first, then read only what matters. Answer with paths and line num
 - Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
 
 You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
+
+## Background jobs
+
+The model can start a command that runs while you talk on: a build, a long test, a
+server. `job_start` starts it and returns at once with its number, `job_output` shows
+what a job has written so far, and `job_stop` stops it, with everything that it
+started. `/jobs` lists the jobs of the session, and the status line how many run.
+
+When a job ends, the model gets a message with its number, its exit status and the end
+of its output, whether the agent was working or idle. It then goes on with that.
+
+- At most four jobs run at once; one more is refused with the reason. `"backgroundJobs"`
+  in the settings chooses the number: `{ "extensions": ["builtin:background"], "backgroundJobs": 2 }`.
+- A job runs in the directory of the conversation, and is ended with everything that it
+  started when you stop it, when you interrupt, and at the latest when `ppi` ends.
+- Output that is too long for the model is cut, and the whole of it is kept in a
+  `ppi-job-*.log` file in the temporary directory, which only you can read.
+- A command of a job goes through the same checks as one of `bash`: your permission
+  gates see it, and can refuse it. A command that ends by itself leaves the processes
+  that it started in the background running, as `bash` does.
