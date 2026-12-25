@@ -926,21 +926,23 @@ class AgentSession:
             raise SessionClosedError(
                 "This session is closed. Create a new one to choose a level."
             )
-        if level == self._wanted_level:
+        # As in pi, what counts is the level that the model gets, not the one that was
+        # wanted: if it stays the same, nothing is recorded, but the choice is kept.
+        effective = usable_level(self._model, level, is_chosen=True)
+        if effective == self._level and level == self._wanted_level:
             return
         self._wanted_level = level
         # What the user chose counts again, also for a model that is not known.
         self._is_level_chosen = True
-        level = usable_level(self._model, level, is_chosen=True)
         with self._file.together():
             if who:
                 self._save_note("thinking_level_changed", who, save=False)
             self._file.append(
                 "thinking_level_change",
                 save=self._file.exists,
-                thinkingLevel=level,
+                thinkingLevel=effective,
             )
-        self._level = level
+        self._level = effective
 
     def _renew_model(self) -> None:
         """Take over what an extension changed about the provider of the model."""
@@ -1557,7 +1559,6 @@ class AgentSession:
             ui,
             has_ui,
             self._resources.is_trusted,
-            self._level,
         )
 
     def _can_redact_results(self) -> bool:

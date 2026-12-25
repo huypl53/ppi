@@ -67,7 +67,6 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
 - `read_front_matter(path, fields)` reads a Markdown file that begins with fields between `---`, and returns these fields and the text below. An error names the file and the cause. `truncate_output(text, note)` shortens a long text as `bash` does with its output. The note says where the rest is.
 - `ctx.is_project_trusted` tells whether the user has approved the project, also with `--approve`. Check it before you use files in `.ppi` of the project. It is also false if the project has nothing that `ppi` itself would load, because then nobody was asked.
-- `ctx.thinking_level` is the level of thinking that the next request asks for.
 - `create_child_session` starts a [child session](child-sessions.md).
 - `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
 
