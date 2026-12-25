@@ -273,3 +273,54 @@ def test_each_model_gets_its_own_retries_and_the_last_one_stays(
     assert [e for e in read(saved()) if e["type"] == "model_change"][-1][
         "modelId"
     ] == THIRD
+
+
+def test_a_model_that_is_not_in_the_list_ends_with_the_error(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        settings
+        | {
+            "extensions": [NAME],
+            "fallbackModels": [FIRST, SECOND],
+            "defaultModel": THIRD,
+        },
+    )
+    overloads(server, 4, "Third is down")
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 529: Third is down" in result.stderr
+    assert outline(saved()) == [
+        f"model_change:{THIRD}",
+        *[f"assistant:{THIRD}:error"] * 4,
+    ]
+    assert models_asked(server) == [THIRD] * 4
+
+
+def test_a_refused_request_is_not_switched(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    server.reply(
+        json.dumps(
+            {"error": {"message": "No such field", "type": "invalid_request_error"}}
+        ),
+        status=400,
+    )
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 400: No such field" in result.stderr
+    assert outline(saved()) == [f"model_change:{FIRST}", f"assistant:{FIRST}:error"]
+    assert models_asked(server) == [FIRST]
+
+
+def test_a_setting_of_the_wrong_form_is_an_error(server: FakeServer) -> None:
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        {"extensions": [NAME], "fallbackModels": FIRST},
+    )
+    result = run("-p", "Hi")
+    assert result.returncode == 1
+    assert '"fallbackModels" in the settings must be a list' in result.stderr
+    assert server.requests == []
