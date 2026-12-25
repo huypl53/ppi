@@ -267,8 +267,8 @@ def test_in_a_conversation_the_command_switches_for_the_next_message(
                 lambda text: text.rpartition("\n")[2].startswith(model), busy=False
             )
 
-        # The terminal is ready once it has drawn its prompt and the model.
-        shown("local/plain", busy=False)
+        # Not only the name: the warning about its prices comes before the prompt is ready.
+        shown_idle_with_model("local/plain")
         window.send("Hi")
         shown("One", busy=False)
         window.send("/preset strong")
