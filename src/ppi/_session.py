@@ -926,14 +926,13 @@ class AgentSession:
             raise SessionClosedError(
                 "This session is closed. Create a new one to choose a level."
             )
-        # As in pi, what counts is the level that the model gets, not the one that was
-        # wanted: if it stays the same, nothing is recorded, but the choice is kept.
-        effective = usable_level(self._model, level, is_chosen=True)
-        if effective == self._level and level == self._wanted_level:
-            return
+        # The choice is kept even if this model lacks it, for a later one that has it.
         self._wanted_level = level
-        # What the user chose counts again, also for a model that is not known.
         self._is_level_chosen = True
+        effective = usable_level(self._model, level, is_chosen=True)
+        # As in pi, nothing is recorded if the level that the model gets stays the same.
+        if effective == self._level:
+            return
         with self._file.together():
             if who:
                 self._save_note("thinking_level_changed", who, save=False)

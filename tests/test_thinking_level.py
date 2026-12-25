@@ -1,11 +1,12 @@
 """An extension can read and set the thinking level, as it can set the model."""
 
-import json
+import asyncio
 from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_server import anthropic_reply, openai_reply
+from fake_server import Barrier, anthropic_reply, openai_reply
+from test_cli import run
 from test_sessions import read_all
 
 from ppi import ExtensionAPI, create_agent_session
@@ -15,12 +16,6 @@ from ppi import ExtensionAPI, create_agent_session
 def settings(server: Any, monkeypatch: Any) -> dict[str, Any]:
     """One OpenAI-compatible provider, `local`, served by the fake server."""
     monkeypatch.setenv("OPENAI_API_KEY", "openai-secret")
-    path = Path.home() / ".ppi" / "settings.json"
-    path.parent.mkdir()
-    path.write_text(
-        json.dumps({"providers": {"local": {"baseUrl": f"{server.url}/v1"}}}),
-        encoding="utf-8",
-    )
     return {"providers": {"local": {"baseUrl": f"{server.url}/v1"}}}
 
 
@@ -45,6 +40,15 @@ def writer() -> Any:
         @pi.register_command("again")
         def again(args: str, ctx: object) -> None:
             pi.set_thinking_level("high")
+
+        @pi.register_command("low")
+        def low(args: str, ctx: object) -> None:
+            pi.set_thinking_level("low")
+            pi.send_user_message("go")
+
+        @pi.register_command("minimal")
+        def minimal(args: str, ctx: object) -> None:
+            pi.set_thinking_level("minimal")
 
         @pi.register_command("medium")
         def medium(args: str, ctx: object) -> None:
@@ -134,35 +138,18 @@ async def test_an_unknown_level_raises_and_changes_nothing(server: Any) -> None:
 
 
 async def test_a_running_request_keeps_its_level(server: Any) -> None:
-    import asyncio
-
-    from fake_server import MESSAGE_START, Barrier, anthropic_stop, anthropic_text
-
     barrier = Barrier()
-    server.reply(
-        *[MESSAGE_START, *anthropic_text(0, "Le", barrier), *anthropic_stop("end_turn")]
-    )
+    server.reply(*anthropic_reply("One", barrier, "more"))
     server.reply(*anthropic_reply("Two"))
-
-    async def change_soon(session: Any) -> None:
-        await asyncio.sleep(0.2)
+    async with await create_agent_session(thinking_level="high") as session:
+        prompt = asyncio.create_task(session.prompt("Go"))
+        assert await asyncio.to_thread(barrier.reached.wait, 5)
         session.set_thinking_level("low")
-
-    async with await create_agent_session(extensions=[writer()]) as session:
-        ran: list[int] = []
-
-        def listener(event: Any) -> None:
-            if event["type"] == "turn_start" and not ran:
-                ran.append(1)
-                asyncio.create_task(change_soon(session))
-
-        session.subscribe(listener)
-        await session.prompt("/high")
-        await session.wait_for_idle()
+        barrier.release()
+        await prompt
         await session.prompt("Once more")
     efforts = [request.body.get("output_config") for request in server.requests]
     assert efforts == [{"effort": "high"}, {"effort": "low"}]
-    assert ran
 
 
 async def test_a_new_session_has_the_default_level(server: Any) -> None:
@@ -177,25 +164,25 @@ async def test_a_level_that_the_model_lacks_is_recorded_when_it_counts(
     server: Any, settings: dict[str, Any]
 ) -> None:
     """As in pi, the effective level is what counts: no entry if it stays."""
-    for _ in range(2):
-        server.reply(*openai_reply("One"))
+    server.reply(*anthropic_reply("One"))
+    server.reply(*openai_reply("Two"))
     async with await create_agent_session(
-        extensions=[writer()], settings=settings, model="local/m"
+        extensions=[writer()], settings=settings, model="anthropic/claude-opus-5-6"
     ) as session:
-        # "medium" is the level that is wanted already; the unknown model gets it.
-        await session.prompt("/medium")
+        await session.prompt("/low")
         await session.wait_for_idle()
-        assert session.thinking_level == "medium"
         path = session.session_file
-        # An unknown model has every level but "minimal".
-        await session.prompt("/high")
-        assert session.thinking_level == "high"
-        session.set_model("anthropic/claude-opus-5-6")
-        # The model has the level, so nothing changes.
-        assert session.thinking_level == "high"
-    assert levels(path) == ["off", "medium", "high"]
-    efforts = [request.body.get("reasoning_effort") for request in server.requests]
-    assert efforts == ["medium", "high"]
+        assert path
+        before = read_all(path)
+        await session.prompt("/minimal")
+        # Opus has no "minimal" and keeps "low": no entry, of the audit neither.
+        assert session.thinking_level == "low"
+        assert read_all(path) == before
+        session.set_model("local/m")
+        assert session.thinking_level == "minimal"
+        await session.prompt("Go")
+    assert server.requests[-1].body.get("reasoning_effort") == "minimal"
+    assert levels(path) == ["medium", "low", "minimal"]
 
 
 async def test_the_default_level_of_an_unknown_model_can_be_chosen(
@@ -217,14 +204,9 @@ async def test_the_default_level_of_an_unknown_model_can_be_chosen(
 
 
 def test_the_real_ppi_asks_for_the_level_of_the_command(
-    server: Any, tmp_path: Path, monkeypatch: Any
+    server: Any, tmp_path: Path
 ) -> None:
     """The scenario of the issue, run as a user would: with the real command."""
-    import subprocess
-
-    from test_cli import PPI
-
-    monkeypatch.setenv("HOME", str(tmp_path / "home"))
     Path("level.py").write_text(
         "def extension(pi):\n"
         "    @pi.register_command('high')\n"
@@ -233,30 +215,11 @@ def test_the_real_ppi_asks_for_the_level_of_the_command(
         "        pi.send_user_message('go')\n",
         encoding="utf-8",
     )
-    Path("settings.json").write_text(
-        json.dumps(
-            {
-                "providers": {
-                    "local": {
-                        "baseUrl": f"{server.url}/v1",
-                        "api": "anthropic-messages",
-                    }
-                }
-            }
-        ),
-        encoding="utf-8",
-    )
     server.reply(*anthropic_reply("One"))
-    server.reply(*anthropic_reply("Two"))
-    result = subprocess.run(
-        [str(PPI), "-p", "-a", "-e", "level.py", "/high"],
-        capture_output=True,
-        text=True,
-        timeout=60,
-    )
+    result = run("-p", "-a", "-e", "level.py", "/high")
     assert result.returncode == 0, result.stderr
     [path] = (tmp_path / "home").rglob("*.jsonl")
-    entries = [json.loads(line) for line in path.read_text().splitlines() if line]
+    entries = read_all(path)
     kinds = [
         entry["data"]["kind"]
         for entry in entries
@@ -267,7 +230,6 @@ def test_the_real_ppi_asks_for_the_level_of_the_command(
         "thinking_level_changed",
         "user_message_sent",
     ]
-    assert [
-        e["thinkingLevel"] for e in entries if e.get("type") == "thinking_level_change"
-    ] == ["medium", "high"]
-    assert server.requests[-1].body.get("output_config") == {"effort": "high"}
+    assert levels(path) == ["medium", "high"]
+    [request] = server.requests
+    assert request.body.get("output_config") == {"effort": "high"}
