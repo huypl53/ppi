@@ -35,6 +35,8 @@ A session is a file in the format of the coding agent pi, so pi can open a copy 
 
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
+If `ppi` is killed or the computer stops, the answer that was being written is lost. `-c` goes on without it, as pi does, and does not say so. The model is told that a tool call without a result has none, although the tool may have done its work.
+
 ## When a request fails
 
 If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. An answer that ends normally, but has neither text nor a tool call, counts as such a failure too. The same request would often fail the same way, so the model also gets a message that says so and asks for smaller steps. It stays in the session. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.

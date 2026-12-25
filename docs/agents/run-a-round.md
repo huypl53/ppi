@@ -33,7 +33,7 @@ The report says where to look. It proves nothing.
 1. **Transcript**: read the session of every round, also of one that is `blocked` or stopped early, as described [below](#read-the-transcript).
 2. **Boundaries**: `git diff --stat v1...round-$n`, and that the rest of the worktrees is as before. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
 3. **Red**: run the scenario of the issue, not of the report, on `v1`. It must fail.
-4. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen. End what you start, as [self-improvement.md](self-improvement.md#tools) says.
+4. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen. Start scripts with `< /dev/null`: `ppi -p` waits for the end of piped input, and hangs on a pipe that stays open. End what you start, as [self-improvement.md](self-improvement.md#tools) says.
 5. **Diff**: read all of it, for what the scenario does not reach.
 6. **Findings**: reproduce each one, from the report and from the transcript, in a temporary home. File those that reproduce as [issues](issue-tracker.md) with `bug` and `needs-triage`, after a search for duplicates. The repository is public, so leave out keys, private paths and conversations. Make one `ready-for-agent` once its behaviour is decided and it has an _Acceptance_ section.
 
