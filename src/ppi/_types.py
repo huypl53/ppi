@@ -431,6 +431,19 @@ class FileOperations(TypedDict):
     edited: list[str]
 
 
+class RetrySettings(TypedDict):
+    """How often a failed request is sent again, and how long is waited before it.
+
+    As in pi 1.11.0, with its names and defaults. The wait before the `attempt`-th
+    retry is `baseDelayMs` doubled for each earlier one, at most `maxAgentDelayMs`.
+    """
+
+    enabled: bool
+    maxRetries: int
+    baseDelayMs: int
+    maxAgentDelayMs: int
+
+
 class CompactionSettings(TypedDict):
     enabled: bool
     reserveTokens: int

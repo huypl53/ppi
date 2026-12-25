@@ -39,6 +39,15 @@ A session works in the directory it was started in, also when you continue it fr
 
 If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. An answer that ends normally, but has neither text nor a tool call, counts as such a failure too. The same request would often fail the same way, so the model also gets a message that says so and asks for smaller steps. It stays in the session. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
 
+`retry` in `~/.ppi/settings.json`, or in the settings of a project, decides how often that happens and how long is waited, as in pi and as in `{"retry": { "maxRetries": 5, "baseDelayMs": 2000 }}`:
+
+- `maxRetries` is how often a request is sent again at most. The default is 3.
+- `baseDelayMs` is the wait before the first retry. Each later wait is twice as long. The default is 2000.
+- `maxAgentDelayMs` cuts every wait short at this many milliseconds. The default is 60000.
+- `"enabled": false` turns all of it off, so the first failure ends the run.
+
+A number must be zero or more, and is checked when `ppi` starts, also after `/reload`. A gateway whose rate limit lasts longer than the 14 seconds of the defaults needs `maxRetries` and `baseDelayMs` of its own, such as five retries from 4 seconds. The request for a summary of a compaction is sent again the same way. An application that embeds the agent passes the same settings to `create_agent_session(settings=...)`.
+
 ## Long conversations
 
 A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. The request for the summary also has what a `context` handler of an extension hides from the model. If it cannot be written, the conversation goes on as it was.
