@@ -13,6 +13,11 @@ You are the **worker** of one round: an installed `ppi` that changes the source 
 
 Scenarios run in a temporary `HOME` and project, against the server in `tests/fake_server.py`, which can also play the failures of a provider. Requests to real models are the verifier's part.
 
+## Commands
+
+- Give `bash` a `timeout` for whatever may not end by itself, such as a server or a script that starts one. Without it, the round waits forever.
+- `sed` is that of macOS: it has no `,+8p`. Use `grep -A 8`, or `read` with an offset.
+
 ## Known defects of the provider
 
 Until these issues are closed:
