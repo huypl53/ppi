@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has three extensions of its own, `builtin:todo`, `builtin:subagent` and `builtin:trace`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has four extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:trace` and `builtin:fallback`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -63,3 +63,21 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 - **Who has the address can read the session**, with all that the agent has read. Only programs on your computer can reach it, and it has a random part that they would have to know.
 - It ends with `ppi` and at `/reload`. A page that is still open keeps what it shows. `/trace` gives you a new address.
 - Without a prompt there is nothing to show yet, and with `--no-session` there never is.
+
+## Fallback
+
+When the present model keeps failing, the work goes on with the next one in a list that you give:
+
+```json
+{
+  "extensions": ["builtin:fallback"],
+  "fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
+}
+```
+
+- `ppi` sends a request that failed only for now again three times, as always. If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. It gets its own three retries, and so on down the list.
+- After the last model of the list, or with a model that is not in it, the run ends with the error, as without the extension.
+- A model that was switched to stays until you choose another one. Going back by itself is not done, and neither is choosing by price or quota.
+- A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage. The core and its number of retries are as they were.
+
+Each name is `provider/model`, or the ID alone of a model that is known. One that is not known is named on stderr when the session starts, and the extension then does nothing. A list that is not a list is an error at the start.

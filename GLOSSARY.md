@@ -72,6 +72,10 @@ _Avoid_: Log, trace, audit log
 Sending a request again because the provider failed for now, or because its answer had neither text nor a tool call. The failed answer stays in the **Session** as an **Entry**, and is left out of the context.
 _Avoid_: Resend, reconnect
 
+**Fallback**:
+Going on with the next model of a list that the user gives, after the present one failed for now and its **Retries** are over. The **Built-in Extension** `fallback` does it. A wrong key, a refused request and an interrupt are not a Fallback.
+_Avoid_: Failover, switching, rerouting
+
 **Compaction**:
 Replacing the older part of a conversation with a summary in what the model gets. The **Session** keeps all **Entries**, and a new one holds the summary and names the first that is kept.
 _Avoid_: Truncation, pruning, compression

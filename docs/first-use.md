@@ -75,7 +75,7 @@ A project can bring skills, prompt templates, settings and extensions of its own
 
 ## Turn on more
 
-Three extensions come with `ppi`, and are off. With `todo` the model keeps a list for longer work, with `subagent` it hands tasks to other agents, and `trace` shows a session in your browser. Turn them on in `~/.ppi/settings.json`, or for one run with `-e builtin:todo`:
+Four extensions come with `ppi`, and are off. With `todo` the model keeps a list for longer work, with `subagent` it hands tasks to other agents, `trace` shows a session in your browser, and `fallback` goes on with another model when one keeps failing. Turn them on in `~/.ppi/settings.json`, or for one run with `-e builtin:todo`:
 
 ```json
 { "extensions": ["builtin:todo", "builtin:subagent", "builtin:trace"] }
