@@ -324,3 +324,37 @@ def test_a_setting_of_the_wrong_form_is_an_error(server: FakeServer) -> None:
     assert result.returncode == 1
     assert '"fallbackModels" in the settings must be a list' in result.stderr
     assert server.requests == []
+
+
+def test_the_setting_as_the_guide_gives_it(
+    server: FakeServer, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The example of docs/reference/built-in-extensions.md, with its three models."""
+    monkeypatch.setenv("PROXY_KEY", "secret")
+    models = ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        {
+            "defaultProvider": "proxy",
+            "defaultModel": "glm-5.3-flash",
+            "providers": {
+                "proxy": {
+                    "baseUrl": f"{server.url}/v1",
+                    "apiKey": "$PROXY_KEY",
+                    "models": [{"id": name.split("/")[1]} for name in models],
+                }
+            },
+            "extensions": ["builtin:fallback"],
+            "fallbackModels": models,
+        },
+    )
+    overloads(server, 8)
+    server.reply(*openai_reply("Luna answers"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Luna answers\n"), result.stderr
+    assert models_asked(server) == ["glm-5.3-flash"] * 4 + ["claude-fable-5"] * 4 + [
+        "gpt-6-luna"
+    ]
+    assert [e["modelId"] for e in read(saved()) if e["type"] == "model_change"] == [
+        m.split("/")[1] for m in models
+    ]

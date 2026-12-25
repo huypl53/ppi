@@ -66,14 +66,7 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 
 ## Fallback
 
-When the present model keeps failing, the work goes on with the next one in a list that you give:
-
-```json
-{
-  "extensions": ["builtin:fallback"],
-  "fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
-}
-```
+When the present model keeps failing, the work goes on with the next one in a list that you give. Turn the extension on as the others, and name the models in `fallbackModels`, in order, as `"extensions": ["builtin:fallback"]` with `"fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]`.
 
 - `ppi` sends a request that failed only for now again three times, as always. If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. It gets its own three retries, and so on down the list.
 - After the last model of the list, or with a model that is not in it, the run ends with the error, as without the extension.

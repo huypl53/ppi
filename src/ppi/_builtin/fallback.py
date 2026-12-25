@@ -37,10 +37,12 @@ def was_retried(branch: list[dict[str, object]]) -> bool:
     enough: three brief ones in an earlier prompt would make a single new one count.
     """
     for entry in reversed(branch):
-        if entry["type"] == "message" and entry["message"]["role"] == "user":
-            return False
-        if entry.get("customType") == "ppi.audit" and entry["data"]["kind"] == RETRIED:
-            return True
+        match entry:
+            case {"type": "message", "message": {"role": "user"}}:
+                return False
+            case {"customType": "ppi.audit", "data": {"kind": kind}}:
+                # Not as a pattern: a bare name there would capture, and match any kind.
+                return kind == RETRIED
     return False
 
 
