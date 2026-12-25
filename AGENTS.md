@@ -30,6 +30,10 @@ When setting a ticket's status, see `docs/agents/triage-labels.md`.
 
 Before naming a concept or changing a design, read `GLOSSARY.md` and the relevant ADRs. See `docs/agents/domain.md`.
 
+### Self-improvement
+
+Before starting or verifying a round in which `ppi` works on its own source, read `docs/agents/run-a-round.md`.
+
 ## Reference material
 
 When you need pi's exact behaviour, read `pi-1.11.0-npm` (docs, type declarations, compiled JavaScript) in the `pi-dev` directory beside the main checkout. `pi-agent` there is older TypeScript: easier to read, but 1.11.0 wins where they differ. Both are read-only. This finds `pi-dev` from any worktree:
