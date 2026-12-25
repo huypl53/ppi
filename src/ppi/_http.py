@@ -367,6 +367,49 @@ def without_key(text: str, key: str) -> str:
     return re.sub(pattern, "[API key]", text)
 
 
+INCOMPLETE = "The call arrived incomplete"
+"""How an error about a cut-off call starts, so the tool can tell it apart."""
+
+
+def cut_off(error: ValueError | RecursionError, text: str) -> bool:
+    """Whether a JSON error means that the arguments ended before their JSON did.
+
+    Some servers of the chat completions API take a text in the arguments for the end
+    of their own stream, and cut the call off there. The stream then still ends with
+    `finish_reason: "stop"`, so only the shape of the error tells it: the text ends
+    inside a string, or exactly where a value, a key, a colon or a comma was still to
+    come, or at the start of a literal that it left unfinished. A mistake in the
+    quotes ends the string early and names a later place.
+    """
+    if not isinstance(error, json.JSONDecodeError):
+        return False
+    if error.msg.startswith("Unterminated string"):
+        return True
+    rest = text[error.pos :].rstrip()
+    if not rest:
+        # The scanner stopped at the end of the text: a value, a key, a colon or a
+        # comma was still to come. A mistake stops earlier, with text after it.
+        return error.pos == len(text.rstrip())
+    # Or it stopped at a literal that the cut left unfinished, like `tru`.
+    return error.msg == "Expecting value" and any(
+        literal.startswith(rest) and rest != literal
+        for literal in ("true", "false", "null")
+    )
+
+
+def incomplete_arguments() -> str:
+    """What the model reads first when the server cut its call off."""
+    return (
+        f"{INCOMPLETE}: the arguments end before their JSON does. The quotes are "
+        "not the cause. These are the last characters that arrived, and they show "
+        "where it stopped:\n\n"
+        "Send a smaller call. If it stops at the same place again, write the text "
+        "that comes there in pieces, because the server may take it for the end of "
+        "its stream: `data: [DO" + "NE]` is one such text.\n\n"
+        "Received arguments:\n"
+    )
+
+
 def with_arguments(call: ToolCall, text: str) -> ToolCall:
     """Give a tool call the arguments that the model sent as JSON text."""
     if not text.strip():
@@ -385,8 +428,16 @@ def with_arguments(call: ToolCall, text: str) -> ToolCall:
         json.dumps(nested)
         call["arguments"] = arguments
     except (ValueError, RecursionError) as error:
-        call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
+        if cut_off(error, text):
+            call["argumentsError"] = incomplete_arguments() + text
+        else:
+            call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
     return call
+
+
+def is_cut_off(call: ToolCall) -> bool:
+    """Whether the call's arguments ended before their JSON did."""
+    return call.get("argumentsError", "").startswith(INCOMPLETE)
 
 
 def _finite(number: str) -> float:
