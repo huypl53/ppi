@@ -13,6 +13,7 @@ from typing import Any
 from ppi import (
     CommandContext,
     ExtensionAPI,
+    ExtensionContext,
     NewCustomMessage,
     SessionShutdownEvent,
     SessionStartEvent,
@@ -134,9 +135,8 @@ def extension(pi: ExtensionAPI) -> None:
         if watcher is None:
             watcher = asyncio.create_task(watch())
 
-    async def job_output(arguments: dict[str, object], ctx: ToolContext) -> str:
+    async def job_output(ctx: ToolContext, argument: str = "") -> str:
         """Show what a background job has written so far."""
-        argument = str(arguments.get("argument", ""))
         if argument.strip():
             job = one(argument)
             if job.status != "running":
@@ -151,9 +151,9 @@ def extension(pi: ExtensionAPI) -> None:
             return STILL.format(label=label(job), output=job.report())
         return announce(job)
 
-    async def job_stop(arguments: dict[str, object], ctx: ToolContext) -> str:
+    async def job_stop(argument: str, ctx: ToolContext) -> str:
         """Stop a background job and all that it started."""
-        job = one(str(arguments.get("argument", "")))
+        job = one(argument)
         if not await stop(job):
             return f"Job {label(job)} was already over."
         if job.work:
@@ -172,8 +172,8 @@ def extension(pi: ExtensionAPI) -> None:
         },
         prompt_snippet="Start a command that runs in the background",
     )
-    pi.register_tool(job_output)
-    pi.register_tool(job_stop)
+    pi.register_tool(job_output, description=TOOL_OUTPUT)
+    pi.register_tool(job_stop, description=TOOL_STOP)
 
     @pi.register_command("jobs")
     def show_jobs(args: str, ctx: CommandContext) -> None:
@@ -186,7 +186,7 @@ def extension(pi: ExtensionAPI) -> None:
                 lines.append(f"  {text.splitlines()[-1]}")
         ctx.ui.notify("\n".join(lines) or "This session has no background jobs.")
 
-    def statuses(ctx: Any) -> None:
+    def statuses(ctx: ExtensionContext) -> None:
         running = [job for job in jobs if job.status == "running"]
         ctx.ui.set_status(
             NAME,
@@ -196,8 +196,15 @@ def extension(pi: ExtensionAPI) -> None:
         )
 
     @pi.on("tool_execution_end")
-    def refresh(event: Any, ctx: Any) -> None:
+    def refresh(event: Any, ctx: ExtensionContext) -> None:
         statuses(ctx)
+
+    @pi.on("message_end")
+    def counted(event: Any, ctx: ExtensionContext) -> None:
+        """The status line follows the end of a job, which comes as a message."""
+        message = event["message"]
+        if message["role"] == "custom" and message.get("customType") == NAME:
+            statuses(ctx)
 
     @pi.on("session_start")
     def begin(event: SessionStartEvent, ctx: Any) -> None:
