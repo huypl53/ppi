@@ -15,6 +15,7 @@ from ppi._local import enabled_extensions
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
+    CompactionSettings,
     Cost,
     Message,
     ModelNotFoundError,
@@ -428,6 +429,78 @@ def _count(value: object, where: str) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     raise SettingsError(f"{where} must be a whole number of tokens above zero.")
+
+
+RESERVE_TOKENS = 16_384
+KEEP_RECENT_TOKENS = 20_000
+
+
+def compaction_settings(
+    settings: Mapping[str, object], model: Model
+) -> CompactionSettings:
+    """The compaction settings for `model`, as in pi, and `thresholdPercent` of ppi.
+
+    Each token value resolves through the override of the model, then the ordinary
+    setting, then the built-in default. `thresholdPercent` is only there if it is set;
+    it is above 0 and below 100, or the settings cannot be used.
+    """
+    compaction = settings.get("compaction")
+    given = {} if compaction is None else _object(compaction, "compaction")
+    overrides = _object(given.get("modelOverrides", {}), "compaction.modelOverrides")
+    name = f"{model.provider}/{model.id}"
+    entry = overrides.get(name)
+    place = f'compaction.modelOverrides["{name}"]'
+    per_model = {} if entry is None else _object(entry, place)
+    result: CompactionSettings = {
+        "enabled": _boolean(given, "enabled", "compaction.enabled", True),
+        "reserveTokens": _token_setting(
+            given, per_model, "reserveTokens", RESERVE_TOKENS, place
+        ),
+        "keepRecentTokens": _token_setting(
+            given, per_model, "keepRecentTokens", KEEP_RECENT_TOKENS, place
+        ),
+    }
+    for where, source in (("compaction", given), (place, per_model)):
+        if "thresholdPercent" in source:
+            result["thresholdPercent"] = _percent(source["thresholdPercent"])
+            break
+    return result
+
+
+def _boolean(
+    given: Mapping[str, object], name: str, where: str, default: bool
+) -> bool:
+    value = given.get(name, default)
+    if not isinstance(value, bool):
+        raise SettingsError(f"{where} must be true or false.")
+    return value
+
+
+def _token_setting(
+    given: Mapping[str, object],
+    per_model: Mapping[str, object],
+    name: str,
+    default: int,
+    place: str,
+) -> int:
+    if name in per_model:
+        return _count(per_model[name], f"{place}.{name}")
+    if name in given:
+        return _count(given[name], f"compaction.{name}")
+    return default
+
+
+def _percent(value: object) -> float:
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise SettingsError(
+            "compaction.thresholdPercent must be a number, above 0 and below 100, "
+            'such as 70. Without quotes and without a "%" sign.'
+        )
+    if not 0 < value < 100:
+        raise SettingsError(
+            f"compaction.thresholdPercent must be above 0 and below 100, not {value}."
+        )
+    return float(value)
 
 
 def _cost(value: object, where: str) -> ModelCost:

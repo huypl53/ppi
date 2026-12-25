@@ -152,11 +152,22 @@ class Cancelled(CompactionError):
         super().__init__("The compaction was cancelled. The conversation is unchanged.")
 
 
-def is_full(messages: list[AgentMessage], model: Model) -> bool:
-    """Whether the next answer may not fit, if the size of the context is known."""
+def is_full(
+    messages: list[AgentMessage], model: Model, settings: CompactionSettings
+) -> bool:
+    """Whether the next answer may not fit, if the size of the context is known.
+
+    With `thresholdPercent` it decides by that part of the context, instead of what is
+    left below `reserveTokens`.
+    """
     if model.context_window is None:
         return False
-    reserve = _settings(model)["reserveTokens"]
+    if "thresholdPercent" in settings:
+        return (
+            input_tokens(messages)
+            > model.context_window * settings["thresholdPercent"] / 100
+        )
+    reserve = min(settings["reserveTokens"], model.context_window // 2)
     return input_tokens(messages) > model.context_window - reserve
 
 
@@ -176,7 +187,9 @@ async def compact(
     None if there is nothing to summarize. Until the summary is saved, nothing changes.
     """
     branch = [entry for entry in session._file.branch if entry["id"] != failed]
-    preparation = prepare(branch, session._messages, session._model, reason)
+    preparation = prepare(
+        branch, session._messages, session._model, reason, session._compaction
+    )
     if not preparation and reason != "manual":
         return None
     model, spent = session._model, list[Usage]()
@@ -267,6 +280,7 @@ def prepare(
     messages: list[AgentMessage],
     model: Model,
     reason: CompactionReason,
+    settings: CompactionSettings,
 ) -> CompactionPreparation | None:
     """Choose what to summarize. `messages` is the conversation that the branch holds."""
     # They must not move the place where the conversation is cut.
@@ -282,12 +296,10 @@ def prepare(
     if entries and entries[0][0].get("type") == "compaction":
         previous = entries.pop(0)[0]
     sizes = [sum(map(estimated_tokens, found)) for _, found in entries]
-    settings = _settings(model)
     if reason == "overflow":
         # Unlike in pi, whose user can set how much is kept. The model may be a small one,
         # and then the usual amount would be the whole conversation.
-        keep = min(settings["keepRecentTokens"], sum(sizes) // 2)
-        settings["keepRecentTokens"] = keep
+        settings = {**settings, "keepRecentTokens": min(settings["keepRecentTokens"], sum(sizes) // 2)}
 
     # Never a tool's result, because the answer with its call has to come before it.
     cuts = [
@@ -346,19 +358,6 @@ def prepare(
     if summary and isinstance(summary, str):
         preparation["previousSummary"] = summary
     return preparation
-
-
-def _settings(model: Model) -> CompactionSettings:
-    """Pi's numbers, but less for a small model.
-
-    They are settings in pi. With its defaults a model with a context of 32,000 tokens
-    would be summarized again before every answer, and one with 16,000 never.
-    """
-    reserve, keep = RESERVE_TOKENS, KEEP_RECENT_TOKENS
-    if window := model.context_window:
-        reserve = min(reserve, window // 2)
-        keep = min(keep, (window - reserve) // 2)
-    return {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}
 
 
 def _starts_turn(messages: list[AgentMessage]) -> bool:

@@ -205,6 +205,11 @@ class Resources:
         child.guidance = self.guidance
         return child
 
+    @property
+    def settings(self) -> Mapping[str, object]:
+        """What the last `find` read, so that the session can follow the settings."""
+        return self._found
+
     def _local(self, project: list[Path]) -> Iterator[ExtensionFile]:
         """As in pi, a file loads once, also if links or `-e` lead to it again."""
         seen = {
