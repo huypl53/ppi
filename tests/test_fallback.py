@@ -479,3 +479,30 @@ def test_three_overloads_then_a_wrong_key_cannot_be_told_from_an_outage(
     result = run("-p", "Go")
     assert (result.returncode, result.stdout) == (0, "WRONG\n"), result.stderr
     assert models_asked(server) == [FIRST] * 4 + [SECOND]
+
+
+@pytest.mark.parametrize(
+    ("settings", "expected"),
+    [
+        ({}, 3),
+        ({"retry": {"maxRetries": 5}}, 5),
+        ({"retry": {"maxRetries": 0}}, 0),
+        ({"retry": {"other": 5}}, 3),
+        ({"retry": {"maxRetries": True}}, 3),
+        ({"retry": {"maxRetries": -1}}, 3),
+        ({"retry": {"maxRetries": "5"}}, 3),
+        ({"retry": 5}, 3),
+    ],
+)
+def test_how_often_ppi_retries_is_read_from_the_settings(
+    settings: dict[str, Any], expected: int
+) -> None:
+    """Unit test: `retry.maxRetries` as the extension reads it, with its default of 3.
+
+    Only the reading is tested here. The core does not know the setting yet, so ppi
+    cannot show it end to end; it comes with #37. Until then ppi retries three times,
+    whatever the settings say. So a number above 3 in them makes nothing switch.
+    """
+    from ppi._builtin.fallback import max_retries
+
+    assert max_retries(settings) == expected

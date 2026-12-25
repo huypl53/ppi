@@ -22,8 +22,7 @@ SETTING = "fallbackModels"
 RETRY_SETTING = ("retry", "maxRetries")
 """Where in the settings the number of retries is: `retry.maxRetries`."""
 DEFAULT_RETRIES = 3
-"""Without that setting. ppi sends a failed request again this often, as in pi."""
-
+"""Without that setting. So often ppi sends a failed request again, as in pi."""
 GO_ON = (
     "The model {failed} keeps failing, so the work goes on with {next}. "
     "Go on with the same task."
@@ -84,43 +83,59 @@ def retried(entry: object) -> int | None:
     return None
 
 
-def used_all_retries(branch: list[dict[str, object]], retries: int) -> bool:
-    """Whether the answer that failed last came after every retry was used, and in a run.
+def retries_at_the_end(branch: list[dict[str, object]]) -> list[int]:
+    """The numbers of the retries that come before the answer that failed last.
 
     Each retry leaves the audit entry `request_retried` in the session, right before the
-    request that is sent again. Its `attempt` rises by one each time, so with all of them
-    used the last has the number `retries`. From there the entries are counted back, and
-    the numbers must fall by one, down to the first retry. Between two of them are the
-    answer that failed and the `context_edit` that took it out of the context. Anything
-    else ends the count: an answer that was fine, a tool result, or the message of the
-    user.
-
-    That tells an outage from a mistake to fix without reading the text of an error. A
-    wrong key or a refused request is never sent again, so the last failed answer is
-    never the end of such a run, unless all retries were used before it.
-
-    shortcut: "three overloads, then a wrong key" cannot be told from an outage through
-    the public API. Both leave the retries `retries` down to 1 before a last failed
-    answer. What kind of failure an answer is, is only in its text, which is not parsed
-    here. So that case switches too. Extensions get no `willRetry` of `agent_end`, and no
-    `auto_retry_end`.
+    request that is sent again. Its `attempt` rises by one each time. These entries are
+    taken from the end, and so are the numbers in the order newest first. Between two of
+    them are the answer that failed and the `context_edit` that took it out of the
+    context. Anything else ends the count: an answer that was fine, a tool result, or the
+    message of the user. Nothing is read from the text of an error.
     """
     if not branch or not is_failure(branch[-1]):
-        return False
-    index, expected = len(branch) - 2, retries
-    while index >= 0 and expected >= 1:
-        if retried(branch[index]) != expected:
-            return False
-        index, expected = index - 1, expected - 1
+        return []
+    found: list[int] = []
+    index = len(branch) - 2
+    while index >= 0 and (attempt := retried(branch[index])) is not None:
+        found.append(attempt)
+        index -= 1
         for _ in range(2):
             if index < 0 or is_failure(branch[index]):
                 break
             if branch[index]["type"] != "context_edit":
-                return False
+                return found
             index -= 1
         if index >= 0 and is_failure(branch[index]):
             index -= 1
-    return expected == 0
+    return found
+
+
+def used_all_retries(branch: list[dict[str, object]], retries: int) -> bool:
+    """Whether a brief failure used every retry before the answer that failed last.
+
+    In the session, an outage is a run of retries whose numbers fall by one from the
+    last retry down to the first. So the numbers, newest first, must be
+    `[retries, retries - 1, …, 1]`. With no retries at all, one failed answer is enough.
+
+    A wrong key or a refused request is never sent again. So when one ends the prompt,
+    the run of retries before it is too short: the last failed answer is not followed by
+    a retry. That tells it from an outage without reading the text of an error.
+
+    `retries` is how often ppi retries, so it has to be what the core does. If the
+    settings said more than it does, a run could never be long enough and nothing would
+    ever switch.
+
+    shortcut: "three overloads, then a wrong key" cannot be told from an outage through
+    the public API. Both leave the numbers 3, 2, 1 before a last failed answer. What kind
+    of failure an answer is, is only in its text, which is not parsed here. So that case
+    switches too. Extensions get no `willRetry` of `agent_end` and no `auto_retry_end`,
+    which would tell it.
+    """
+    numbers = retries_at_the_end(branch)
+    if not numbers:
+        return retries == 0 and bool(branch) and is_failure(branch[-1])
+    return numbers == list(range(retries, 0, -1))
 
 
 def extension(pi: ExtensionAPI) -> None:
@@ -131,7 +146,6 @@ def extension(pi: ExtensionAPI) -> None:
             f'"{SETTING}" in the settings must be a list of models, such as '
             f'["provider/model"], not {given!r}.'
         )
-    retries = max_retries(settings)
     names: list[str] = []
     """The models of the list as the session knows them, `provider/id`."""
     broken = ""
@@ -179,7 +193,7 @@ def extension(pi: ExtensionAPI) -> None:
     def _(event: AgentSettled, ctx: ExtensionContext) -> None:
         if event["aborted"] or not last or last["stopReason"] != "error":
             return
-        if not used_all_retries(ctx.session.get_branch(), retries):
+        if not used_all_retries(ctx.session.get_branch(), max_retries(settings)):
             return
         present = named(ctx.model)
         if present not in names:
