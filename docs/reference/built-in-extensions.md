@@ -1,10 +1,20 @@
 # Built-in extensions
 
-`ppi` has five extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace` and `builtin:presets`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has six extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard` and `builtin:presets`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
 They use only the public API, so yours can do the same. To change one, copy its file and load the copy with `-e`.
+
+## Loop guard
+
+A model that is stuck repeats the same tool call. The guard watches for one that is the same tool with the same input and the same result as the call before it, with no successful `edit` or `write` in between. The third call in a row that repeats one is blocked, and the model gets the reason instead of the result: what it repeated and how often. If the model makes that blocked call again in two more answers, the run is stopped and you are told why. Blocked calls are recorded in the session [like any other](audit.md). A prompt of the user starts the count again.
+
+"loopGuardLimit" in the settings changes the three. It is a whole number of at least two:
+
+```json
+{ "extensions": ["builtin:loop_guard"], "loopGuardLimit": 4 }
+```
 
 ## todo
 
