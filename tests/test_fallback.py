@@ -13,7 +13,7 @@ from test_cli import PPI, run
 from test_sessions import read
 
 NAME = "builtin:fallback"
-FIRST, SECOND = "first", "second"
+FIRST, SECOND, THIRD = "first", "second", "third"
 OVERLOADED = json.dumps({"error": {"message": "Overloaded"}})
 EDIT = {"path": "made.txt", "content": "from the second model\n"}
 ON = {"extensions": [NAME], "fallbackModels": [FIRST, SECOND]}
@@ -29,7 +29,7 @@ def settings(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
             "local": {
                 "baseUrl": f"{server.url}/v1",
                 "apiKey": "$LOCAL_KEY",
-                "models": [{"id": FIRST}, {"id": SECOND}],
+                "models": [{"id": FIRST}, {"id": SECOND}, {"id": THIRD}],
             }
         },
     }
@@ -235,3 +235,41 @@ def test_ctrl_c_during_the_wait_switches_nothing(
         f"assistant:{FIRST}:aborted",
     ]
     assert models_asked(server) == [FIRST]
+
+
+def overloads(server: FakeServer, times: int, text: str = "Overloaded") -> None:
+    for _ in range(times):
+        server.reply(json.dumps({"error": {"message": text}}), status=529)
+
+
+def test_each_model_gets_its_own_retries_and_the_last_one_stays(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        settings | {"extensions": [NAME], "fallbackModels": [FIRST, SECOND, THIRD]},
+    )
+    overloads(server, 4, "One is down")
+    overloads(server, 4, "Two is down")
+    server.reply(*openai_reply("Third"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Third\n"), result.stderr
+    assert models_asked(server) == [FIRST] * 4 + [SECOND] * 4 + [THIRD]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        *[f"assistant:{FIRST}:error"] * 4,
+        f"model_change:{SECOND}",
+        *[f"assistant:{SECOND}:error"] * 4,
+        f"model_change:{THIRD}",
+        f"assistant:{THIRD}:stop",
+    ]
+    # The model that was switched to stays, and the user was told each time.
+    assert result.stderr.count("Going on with") == 2
+    overloads(server, 1)
+    server.reply(*openai_reply("Still third"))
+    again = run("-c", "-p", "Again")
+    assert (again.returncode, again.stdout) == (0, "Still third\n"), again.stderr
+    assert models_asked(server)[-2:] == [THIRD, THIRD]
+    assert [e for e in read(saved()) if e["type"] == "model_change"][-1][
+        "modelId"
+    ] == THIRD
