@@ -393,6 +393,9 @@ def _read_settings(path: Path, base: Mapping[str, object]) -> dict[str, object]:
         given = _object(json.loads(path.read_text(encoding="utf-8")), "The settings")
         settings = _merged(base, given)
         Models(settings)
+        # They are only used once a model is chosen, when the file is not known any more.
+        for name in ("defaultProvider", "defaultModel"):
+            _text(settings, name)
         enabled_extensions(settings)
     except (FileNotFoundError, NotADirectoryError):
         raise
