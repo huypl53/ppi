@@ -4,28 +4,27 @@ A small coding agent for the terminal, written in Python. You talk to a model th
 
 ## Start
 
-You need macOS or Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and an API key of Anthropic. For another service or a model on your own computer, see [how to choose a model](docs/first-use.md#choose-a-model).
+You need macOS or Linux, [uv](https://docs.astral.sh/uv/getting-started/installation/) and an API key of Anthropic. For another service or a model on your own computer, see [how to choose a model](https://github.com/huypl53/ppi/blob/master/docs/first-use.md#choose-a-model).
 
 ```sh
-git clone https://github.com/huypl53/ppi
-uv tool install ./ppi
+uv tool install ppi-agent
 export ANTHROPIC_API_KEY=your-key
 ppi -p "Which files are in this directory?"
 ```
 
-`ppi` is not published yet, so you need access to this repository. Do not install `ppi` from PyPI: that is another project. This one is called `ppi-agent`.
+Do not install `ppi` from PyPI: that is another project. This one is called `ppi-agent`.
 
-**Nothing asks before a command runs or a file changes**: the model can do whatever your user account can. [Sessions can contain secrets](docs/first-use.md#go-on-later), and [packages run with full access to your system](docs/packages.md).
+**Nothing asks before a command runs or a file changes**: the model can do whatever your user account can. [Sessions can contain secrets](https://github.com/huypl53/ppi/blob/master/docs/first-use.md#go-on-later), and [packages run with full access to your system](https://github.com/huypl53/ppi/blob/master/docs/packages.md).
 
 ## Guides
 
-1. [First use](docs/first-use.md): conversations, models, sessions, and what `ppi` reads from your project.
-2. [Write an extension](docs/extensions.md): give the model a tool, block a command, add a command of your own.
-3. [Packages](docs/packages.md): install extensions of others, and share yours.
-4. [Use ppi in your program](docs/sdk.md): the Python SDK.
+1. [First use](https://github.com/huypl53/ppi/blob/master/docs/first-use.md): conversations, models, sessions, and what `ppi` reads from your project.
+2. [Write an extension](https://github.com/huypl53/ppi/blob/master/docs/extensions.md): give the model a tool, block a command, add a command of your own.
+3. [Packages](https://github.com/huypl53/ppi/blob/master/docs/packages.md): install extensions of others, and share yours.
+4. [Use ppi in your program](https://github.com/huypl53/ppi/blob/master/docs/sdk.md): the Python SDK.
 
-All the details are in the reference: [how ppi runs](docs/reference/running.md), [instructions, skills and prompt templates](docs/reference/guidance.md), [Project Trust](docs/reference/project-trust.md), [built-in extensions](docs/reference/built-in-extensions.md), [extensions](docs/reference/extensions.md), [child sessions](docs/reference/child-sessions.md), [packages](docs/reference/packages.md) and the [audit](docs/reference/audit.md).
+All the details are in the reference: [how ppi runs](https://github.com/huypl53/ppi/blob/master/docs/reference/running.md), [instructions, skills and prompt templates](https://github.com/huypl53/ppi/blob/master/docs/reference/guidance.md), [Project Trust](https://github.com/huypl53/ppi/blob/master/docs/reference/project-trust.md), [built-in extensions](https://github.com/huypl53/ppi/blob/master/docs/reference/built-in-extensions.md), [extensions](https://github.com/huypl53/ppi/blob/master/docs/reference/extensions.md), [child sessions](https://github.com/huypl53/ppi/blob/master/docs/reference/child-sessions.md), [packages](https://github.com/huypl53/ppi/blob/master/docs/reference/packages.md) and the [audit](https://github.com/huypl53/ppi/blob/master/docs/reference/audit.md).
 
-Contributors and coding agents start with [AGENTS.md](AGENTS.md). `uv sync` prepares a checkout, `uv run ppi` runs it, and `uv tool install .` installs it.
+Contributors and coding agents start with [AGENTS.md](https://github.com/huypl53/ppi/blob/master/AGENTS.md). `uv sync` prepares a checkout, `uv run ppi` runs it, and `uv tool install .` installs it.
 
-[MIT License](LICENSE). Some texts and data come from pi, which has the same license.
+[MIT License](https://github.com/huypl53/ppi/blob/master/LICENSE). Some texts and data come from pi, which has the same license.

@@ -1,6 +1,6 @@
 # Use ppi in your program
 
-The command `ppi` is built on a Python library, which your program can use as well. Add it with `uv add ../ppi`, the path to your [clone](../README.md#start), and import `ppi`. The program needs the API key in the environment, as the command does.
+The command `ppi` is built on a Python library, which your program can use as well. Add it with `uv add ppi-agent`, and import `ppi`. The program needs the API key in the environment, as the command does.
 
 ## Ask, and show the answer
 

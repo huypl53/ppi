@@ -6,9 +6,10 @@ A package bundles extensions, skills and prompt templates for others, or for you
 
 ## Use one
 
-This repository has [a small package](../examples/ppi-dependency-check) that tells whether the virtual environment of a project fits the `project.dependencies` in its `pyproject.toml`. Extras and dependency groups are not checked. Install it from the directory where you [cloned `ppi`](../README.md#start):
+This repository has [a small package](../examples/ppi-dependency-check) that tells whether the virtual environment of a project fits the `project.dependencies` in its `pyproject.toml`. Extras and dependency groups are not checked. Get a copy of it, and install that:
 
 ```sh
+git clone https://github.com/huypl53/ppi
 ppi install ./ppi/examples/ppi-dependency-check
 ppi list
 ```
@@ -74,7 +75,7 @@ build-backend = "uv_build"
 - [Skills and prompt templates](reference/guidance.md) name a directory inside of your Python package, with a dot instead of the slash. The names on the left do not matter there.
 - Each part is optional.
 - Give your Python package a name that no other has, because all packages share one directory for their modules.
-- You import `ppi`, but the distribution is called `ppi-agent`. If you need a certain version of it, write `"ppi-agent>=0.1"` into `dependencies`. `ppi install` takes the `ppi` that runs for it. Other tools, such as `uv sync`, find it only once it is published.
+- You import `ppi`, but the distribution is called `ppi-agent`. If you need a certain version of it, write `"ppi-agent>=0.1"` into `dependencies`. `ppi install` takes the `ppi` that runs for it.
 
 `ppi install ./my-package` installs your working copy. It stays where it is, and edits apply when `ppi` starts next. Install it again after you change its entry points or dependencies.
 
