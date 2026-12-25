@@ -155,6 +155,10 @@ class Cancelled(CompactionError):
         super().__init__("The compaction was cancelled. The conversation is unchanged.")
 
 
+class Outage(CompactionError):
+    """The request for the summary failed for now, and no retry is left."""
+
+
 def is_full(
     messages: list[AgentMessage], model: Model, settings: CompactionSettings
 ) -> bool:
@@ -483,7 +487,8 @@ async def _complete(
             signal._set()
             raise Cancelled from None
     if answer["stopReason"] == "error":
-        raise CompactionError(
+        failure = Outage if transient else CompactionError
+        raise failure(
             f"The conversation could not be summarized. {answer.get('errorMessage')}"
         )
     summary = "\n".join(

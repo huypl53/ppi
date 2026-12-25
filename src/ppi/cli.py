@@ -1015,7 +1015,8 @@ def _print_event(
             _report(event["errorMessage"])
         elif event["willRetry"]:
             _report(
-                "Sending the request again. It replaces an answer that was cut off."
+                "Sending the request again. The new answer replaces any incomplete one "
+                "above."
             )
     elif event["type"] == "auto_retry_start":
         _report(

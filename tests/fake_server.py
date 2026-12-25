@@ -267,7 +267,8 @@ class FakeServer:
         """Queue the answer to the next request. Each string is sent as one chunk.
 
         With `to`, it is for the next request of a conversation whose first message has
-        that text, because several sessions can talk at the same time.
+        that text, because several sessions can talk at the same time. Such a reply goes
+        before those without `to`, also before earlier ones.
         """
         self._barriers += [part for part in parts if isinstance(part, Barrier)]
         self._replies.append(Reply(parts, status, content_type, to))

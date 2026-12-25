@@ -2080,6 +2080,9 @@ class AgentSession:
         except CompactionError as error:
             # Subscribers have heard of it.
             self._has_failed_to_compact |= not isinstance(error, _compaction.Cancelled)
+            if reason == "overflow":
+                # Another model could have summarized it, so the run ends for that.
+                self._is_outage = isinstance(error, _compaction.Outage)
             return False
 
     async def _compact_if_full(self) -> None:

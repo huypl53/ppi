@@ -379,7 +379,8 @@ class AgentSettled(TypedDict):
     type: Literal["agent_settled"]
     aborted: bool
     isOutage: NotRequired[Literal[True]]
-    """Only there if the last request failed for now, and no retry is left. Pi has none."""
+    """Only there if the last request, or the summary that it needed to fit, failed for
+    now, and no retry is left. Pi has none."""
 
 
 class QueuedMessages(TypedDict):

@@ -74,7 +74,7 @@ Ctrl-C stops the agent and its [sub-agents](built-in-extensions.md#sub-agents), 
 ppi --mode json --tools read,bash --append-system-prompt "Only report, change nothing." "Find the bug"
 ```
 
-`--mode json` answers one prompt, like `-p`. The first line of stdout is the header of the session, with its `id`, and every other line one event, in pi's format: `message_end` has a whole message, and `message_update` the next piece of the text. An event can come on a line of many megabytes. Warnings and errors go to stderr. As with `-p`, the exit status is 1 if there is no complete answer. When a failed request is sent again, `agent_end` has `willRetry`, and `auto_retry_start` and `auto_retry_end` tell of it.
+`--mode json` answers one prompt, like `-p`. The first line of stdout is the header of the session, with its `id`, and every other line one event, in pi's format: `message_end` has a whole message, and `message_update` the next piece of the text. An event can come on a line of many megabytes. Warnings and errors go to stderr. As with `-p`, the exit status is 1 if there is no complete answer. When a failed request is sent again, `agent_end` has `willRetry`, and `auto_retry_start` and `auto_retry_end` tell of it. `agent_settled` ends the work of the agent, but messages that extensions add while the session closes still follow, for example that a background job was stopped.
 
 - `--tools` allows only the tools that it names, those of extensions as well, and `--no-tools` none. Extensions cannot turn on others. It is no sandbox: `bash` can also write files, and an extension can do anything.
 - `--append-system-prompt` adds text to the system prompt, and can be repeated. It does not read files, so use `"$(cat rules.md)"` for one.
