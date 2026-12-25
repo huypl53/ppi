@@ -7,9 +7,11 @@ starts with its own model and level, and a preset applies only when the user ask
 from typing import get_args
 
 from ppi import (
+    BeforeAgentStartEvent,
     ExtensionAPI,
     ExtensionContext,
     ModelNotFoundError,
+    ModelRegistry,
     SessionStartEvent,
     SettingsError,
     ThinkingLevel,
@@ -88,6 +90,18 @@ def extension(pi: ExtensionAPI) -> None:
     pi.register_flag(FLAG, type=str, description="start with this preset")
     presets = read(pi.get_settings())
 
+    def checked(name: str) -> tuple[str, ThinkingLevel]:
+        """The preset, once all providers are known. Raises a Preset that names it."""
+        model, level = presets[name]
+        try:
+            ctx_models.find(model)
+        except ModelNotFoundError as error:
+            raise Preset(name, f"cannot be used: {error}") from None
+        return model, level
+
+    ctx_models: ModelRegistry = None  # type: ignore[assignment]
+    """Known from `session_start` on, when the models of all extensions are there."""
+
     def apply(name: str) -> None:
         """Switch to a preset. It is recorded by the session, with this extension."""
         if name not in presets:
@@ -96,18 +110,40 @@ def extension(pi: ExtensionAPI) -> None:
                 "is not in the settings. Choose from: "
                 f"{', '.join(presets) or '(none)'}",
             )
-        model, level = presets[name]
-        try:
-            pi.set_model(model)
-        except ModelNotFoundError as error:
-            raise Preset(name, f"cannot be used: {error}") from None
+        model, level = checked(name)
+        pi.set_model(model)
         pi.set_thinking_level(level)
+
+    broken: list[Preset] = []
+    """Why presets cannot be used, found at each start. No request goes out then."""
 
     @pi.on("session_start")
     def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
-        chosen = pi.get_flag(FLAG)
-        if chosen is not None:
-            apply(str(chosen))
+        nonlocal ctx_models
+        ctx_models = ctx.models
+        # Every one, so that a typo is found before the user counts on a preset.
+        broken[:] = []
+        for name in presets:
+            try:
+                checked(name)
+            except Preset as error:
+                broken.append(error)
+        for error in broken:
+            ctx.ui.notify(str(error), "warning")
+        if not broken:
+            chosen = pi.get_flag(FLAG)
+            if chosen is not None:
+                apply(str(chosen))
+
+    @pi.on("before_agent_start")
+    def refuse(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
+        """A preset that cannot be used: no request goes out with another model by mistake.
+
+        `ppi` goes on after a handler that fails, so the run is stopped here, where it
+        has begun and can be. The reason was reported at the start.
+        """
+        if broken:
+            ctx.abort()
 
     @pi.register_command(FLAG)
     def preset(arguments: str, ctx: ExtensionContext) -> None:

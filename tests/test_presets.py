@@ -155,3 +155,70 @@ def test_without_a_name_it_lists_them_and_marks_the_one_in_use(
     assert "* cheap: local/flash, thinking low" in result.stderr
     assert "  strong: other/mighty, thinking high" in result.stderr
     assert len(server.requests) == 1
+
+
+def test_a_preset_with_an_unknown_model_is_an_error_at_the_start(
+    server: FakeServer, settings: dict
+) -> None:
+    settings["presets"]["broken"] = {"model": "nowhere/nothing", "thinking": "low"}
+    write(settings)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert 'The preset "broken" cannot be used' in result.stderr
+    assert "nowhere/nothing" in result.stderr
+    assert server.requests == []
+
+
+def test_a_preset_with_an_unknown_level_is_an_error_at_the_start(
+    server: FakeServer, settings: dict
+) -> None:
+    settings["presets"]["broken"] = {"model": "local/flash", "thinking": "extreme"}
+    write(settings)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert "presets.broken" in result.stderr
+    assert "'extreme'" in result.stderr
+    assert "off, minimal, low" in result.stderr
+    assert server.requests == []
+
+
+def write(settings: dict) -> None:
+    path = Path.home() / ".ppi" / "settings.json"
+    path.write_text(json.dumps(settings), encoding="utf-8")
+
+
+def test_a_preset_that_cannot_be_used_sends_no_request(
+    server: FakeServer, settings: dict
+) -> None:
+    """As with an extension that does not load, nothing goes to the model."""
+    settings["presets"]["broken"] = {"model": "nowhere/nothing", "thinking": "low"}
+    write(settings)
+    for extra in ([], ["--preset", "broken"]):
+        result = run("-p", "Hi", *extra)
+        assert (result.returncode, result.stdout) == (1, ""), result.stderr
+        assert 'The preset "broken" cannot be used' in result.stderr
+        assert "nowhere/nothing" in result.stderr
+    assert server.requests == []
+    # Each run has its own session, and each ends with an answer that was aborted.
+    for path in (Path.home() / ".ppi" / "sessions").glob("*/*.jsonl"):
+        answers = [e["message"] for e in read_all(path) if e["type"] == "message"]
+        assert [m["role"] for m in answers] == ["system", "user", "assistant"]
+        assert answers[-1]["stopReason"] == "aborted"
+
+
+def test_after_the_settings_are_repaired_the_preset_is_used(
+    server: FakeServer, settings: dict
+) -> None:
+    settings["presets"]["cheap"]["model"] = "nowhere/flash"
+    write(settings)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, "")
+    assert 'The preset "cheap" cannot be used' in result.stderr
+    path = session()
+    settings["presets"]["cheap"]["model"] = "local/flash"
+    write(settings)
+    server.reply(*openai_reply("Hello"))
+    result = run("-p", "Again", "--preset", "cheap", "--session", str(path))
+    assert (result.returncode, result.stdout) == (0, "Hello\n"), result.stderr
+    assert requests(server) == [("flash", "low", "Bearer local-secret")]
+    assert "The preset" not in result.stderr
