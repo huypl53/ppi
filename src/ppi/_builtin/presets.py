@@ -1,0 +1,124 @@
+"""Presets of a model and a thinking level, chosen together with `/preset` or `--preset`.
+
+The settings hold them under `presets`, by name. Nothing is chosen by itself: a session
+starts with its own model and level, and a preset applies only when the user asks for it.
+"""
+
+from typing import get_args
+
+from ppi import (
+    ExtensionAPI,
+    ExtensionContext,
+    ModelNotFoundError,
+    SessionStartEvent,
+    SettingsError,
+    ThinkingLevel,
+)
+
+LEVELS: tuple[ThinkingLevel, ...] = get_args(ThinkingLevel)
+FLAG = "preset"
+SETTING = "presets"
+# What a preset can set. Tools and instructions may follow in another issue.
+KEYS = ("model", "thinking")
+
+
+class Preset(Exception):
+    """A preset that cannot be used. The message names it and how to fix it."""
+
+    def __init__(self, name: str, cause: str) -> None:
+        super().__init__(f'The preset "{name}" {cause}.')
+        self.name = name
+
+
+def read(settings: dict[str, object]) -> dict[str, tuple[str, ThinkingLevel]]:
+    """The presets of the settings, by name. Raises a SettingsError that names the preset.
+
+    Nothing is checked against the models yet: a provider can be added by an extension,
+    which has not loaded while this one reads the settings.
+    """
+    given = settings.get(SETTING, {})
+    if not isinstance(given, dict):
+        raise SettingsError(
+            f'"{SETTING}" in the settings must be an object with a preset for each name, '
+            f"not {given!r}"
+        )
+    found: dict[str, tuple[str, ThinkingLevel]] = {}
+    for name, value in given.items():
+        where = f"{SETTING}.{name}"
+        if not isinstance(value, dict):
+            raise SettingsError(f"{where} must be an object, not {value!r}")
+        if unknown := [key for key in value if key not in KEYS]:
+            raise SettingsError(
+                f"{where} cannot have {', '.join(map(repr, unknown))}, only "
+                f"{', '.join(map(repr, KEYS))}."
+            )
+        model = value.get("model")
+        if not isinstance(model, str) or not model.strip():
+            raise SettingsError(
+                f'{where} needs a "model", as provider/model, not {model!r}'
+            )
+        level = value.get("thinking")
+        if level not in LEVELS:
+            raise SettingsError(
+                f"{where} has the thinking level {level!r}. Choose from: "
+                f"{', '.join(LEVELS)}"
+            )
+        found[name] = (model, level)
+    return found
+
+
+def describe(
+    name: str,
+    presets: dict[str, tuple[str, ThinkingLevel]],
+    ctx: ExtensionContext,
+    pi: ExtensionAPI,
+    *,
+    mark: bool = False,
+) -> str:
+    """One line about a preset: its model, its level, and whether it is the one in use."""
+    model, level = presets[name]
+    in_use = f"{ctx.model.provider}/{ctx.model.id}" == model and (
+        pi.get_thinking_level() == level
+    )
+    line = f"{'* ' if mark and in_use else '  '}{name}: {model}, thinking {level}"
+    return line if mark else f"{line}.{' (in use)' if in_use else ''}"
+
+
+def extension(pi: ExtensionAPI) -> None:
+    pi.register_flag(FLAG, type=str, description="start with this preset")
+    presets = read(pi.get_settings())
+
+    def apply(name: str) -> None:
+        """Switch to a preset. It is recorded by the session, with this extension."""
+        if name not in presets:
+            raise Preset(
+                name,
+                "is not in the settings. Choose from: "
+                f"{', '.join(presets) or '(none)'}",
+            )
+        model, level = presets[name]
+        try:
+            pi.set_model(model)
+        except ModelNotFoundError as error:
+            raise Preset(name, f"cannot be used: {error}") from None
+        pi.set_thinking_level(level)
+
+    @pi.on("session_start")
+    def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
+        chosen = pi.get_flag(FLAG)
+        if chosen is not None:
+            apply(str(chosen))
+
+    @pi.register_command(FLAG)
+    def preset(arguments: str, ctx: ExtensionContext) -> None:
+        """Switch the model and thinking level together, as a preset in the settings"""
+        name = arguments.strip()
+        if name:
+            apply(name)
+            ctx.ui.notify(describe(name, presets, ctx, pi))
+            return
+        lines = [
+            "Presets, with the one in use marked. Choose one with /preset NAME:",
+            *(describe(one, presets, ctx, pi, mark=True) for one in presets),
+        ]
+        ctx.ui.notify("\n".join(lines))
