@@ -81,7 +81,7 @@ Sending a request again because the provider failed for now, or because its answ
 _Avoid_: Resend, reconnect
 
 **Fallback**:
-Going on with the next model of a list that the user gives, after the present one failed for now and its **Retries** are over. The **Built-in Extension** `fallback` does it. A wrong key, a refused request and an interrupt are not a Fallback.
+Going on with the next model of a list that the user gives, after the present one failed for now and all its **Retries** were used by failures that were sent again. The **Built-in Extension** `fallback` does it. A wrong key, a refused request and an interrupt are not a Fallback.
 _Avoid_: Failover, switching, rerouting
 
 **Compaction**:

@@ -12,11 +12,13 @@ import pytest
 from fake_server import FakeServer, openai_call, openai_reply, openai_tools
 from test_builtin import put
 from test_cli import PPI, run
+from test_guides import examples
 from test_interactive import started as terminal
 from test_sessions import read
 
 NAME = "builtin:fallback"
 SETTING = "fallbackModels"
+GUIDE = "docs/reference/built-in-extensions.md"
 FIRST, SECOND, THIRD = "first", "second", "third"
 OVERLOADED = json.dumps({"error": {"message": "Overloaded"}})
 EDIT = {"path": "made.txt", "content": "from the second model\n"}
@@ -332,14 +334,25 @@ def test_a_setting_of_the_wrong_form_is_an_error(server: FakeServer) -> None:
 def test_the_setting_as_the_guide_gives_it(
     server: FakeServer, monkeypatch: pytest.MonkeyPatch
 ) -> None:
-    """The example of docs/reference/built-in-extensions.md, with its three models."""
+    """The JSON example of docs/reference/built-in-extensions.md, as it is written.
+
+    It is read from the file, so that the guide cannot drift from what works. A provider
+    and the default model are added around it, which a user has anyway.
+    """
     monkeypatch.setenv("PROXY_KEY", "secret")
-    models = ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
+    (block,) = [
+        code
+        for code in examples(GUIDE, "json")
+        if SETTING in code and json.loads(code)[SETTING]
+    ]
+    example = json.loads(block)
+    assert example["extensions"] == [NAME]
+    models = example[SETTING]
     put(
         Path.home() / ".ppi" / "settings.json",
         {
             "defaultProvider": "proxy",
-            "defaultModel": "glm-5.3-flash",
+            "defaultModel": models[0].split("/")[1],
             "providers": {
                 "proxy": {
                     "baseUrl": f"{server.url}/v1",
@@ -347,8 +360,7 @@ def test_the_setting_as_the_guide_gives_it(
                     "models": [{"id": name.split("/")[1]} for name in models],
                 }
             },
-            "extensions": ["builtin:fallback"],
-            "fallbackModels": models,
+            **example,
         },
     )
     overloads(server, 8)

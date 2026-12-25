@@ -90,14 +90,24 @@ When a job ends, the model gets a message with its number, its exit code and its
 
 ## Fallback
 
-When the present model keeps failing, the work goes on with the next one in a list that you give. Turn the extension on as the others, and name the models in `fallbackModels`, in order, as `"extensions": ["builtin:fallback"]` with `"fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]`.
+When the present model keeps failing, the work goes on with the next one in a list that you give. The list is in order, and each name is `provider/model`, or the ID alone of a model that is known:
 
-- `ppi` sends a request that failed only for now again three times, as always. If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. It gets its own three retries, and so on down the list.
+```json
+{
+  "extensions": ["builtin:fallback"],
+  "fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
+}
+```
+
+- `ppi` sends a request that failed only for now again, as [always](running.md#when-a-request-fails). If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. The new model gets its own retries, and so on down the list.
 - After the last model of the list, or with a model that is not in it, the run ends with the error, as without the extension.
 - A model that was switched to stays until you choose another one. Going back by itself is not done, and neither is choosing by price or quota.
-- A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage. The core and its number of retries are as they were.
+- A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage.
 
-Each name is `provider/model`, or the ID alone of a model that is known. One that is not known is named on stderr when the session starts, and the extension then does nothing. A list that is not a list is an error at the start.
+**The retries have to be used up by failures that were sent again.** The extension reads this from the session, where each retry leaves an entry with its number. So a wrong key on a retry, or one after a tool has run, does not switch. One limitation: after every retry was used, a wrong key cannot be told from one more brief failure, because what kind of failure an answer is can only be read from its text. Then the model is switched too, and the new one gets the same mistake to report.
+
+How often `ppi` retries a failed request is in the settings as `retry.maxRetries`, and 3 without it, as in [when a request fails](running.md#when-a-request-fails). The extension reads the same setting, and uses the retries of the prompt to tell an outage from a mistake to fix. A name in the list that is not known is an error at the start that names it and `fallbackModels`, and **no request goes out** until you repair the settings and `/reload`. A list that is not a list is an error at the start too.
+
 ## presets
 
 A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than these two, or a thinking level that does not exist, is an error that names the preset.
