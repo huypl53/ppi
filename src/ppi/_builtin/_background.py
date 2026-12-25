@@ -7,7 +7,9 @@ decided in one place, and so that a command of a job is ended the way `exec` end
 
 import asyncio
 import contextlib
+import os
 import shutil
+import tempfile
 from dataclasses import dataclass, field
 from typing import Literal
 
@@ -19,6 +21,9 @@ HOW = {
     "timed out": "timed out",
     "cancelled": "stopped",
 }
+
+LOG_ABOVE = 50 * 1024
+"""From this many characters on, the whole output is kept in a file, as `bash` does."""
 
 
 @dataclass
@@ -79,7 +84,15 @@ async def start(
         shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
         result = await pi.exec(shell, ["-c", command], signal=job.stop, cwd=cwd)
         job.code, job.how = result.code, "stopped" if result.killed else "exited"
-        job.stdout = result.stdout
+        # What went to stderr is part of what the model would read from `bash`.
+        text = result.stdout + result.stderr
+        if len(text) > LOG_ABOVE:
+            # Only the owner can read it, and nobody deletes it, as `bash` does.
+            descriptor, path = tempfile.mkstemp(prefix="ppi-job-", suffix=".log")
+            with os.fdopen(descriptor, "w", encoding="utf-8") as file:
+                file.write(text)
+            job.log = path
+        job.stdout = text[-LOG_ABOVE:]
         job.status = "stopped" if result.killed else "failed" if result.code else "done"
         tell.put_nowait(job)
 
