@@ -364,15 +364,42 @@ def _is_object(text: str) -> bool:
 def _with_calls(message: AssistantMessage, calls: list[_Call]) -> AssistantMessage:
     """Complete the tool calls."""
     content = list(message["content"])
-    for call in calls:
-        block: ToolCall = {
-            "type": "toolCall",
-            "id": call.id,
-            "name": call.name,
-            "arguments": {},
-        }
-        content[call.position] = with_arguments(block, call.arguments)
+    # From the last one, so that the positions of the others stay right.
+    for call in reversed(calls):
+        blocks: list[ToolCall] = []
+        for text in _split(call.arguments):
+            # One without an ID gets one that is unique in the session.
+            block: ToolCall = {
+                "type": "toolCall",
+                "id": "" if blocks else call.id,
+                "name": call.name,
+                "arguments": {},
+            }
+            blocks.append(with_arguments(block, text))
+        content[call.position : call.position + 1] = blocks
     return {**message, "content": content}
+
+
+def _split(arguments: str) -> list[str]:
+    """The arguments of each call, if a server joined parallel calls into one.
+
+    Then they are JSON objects in a row, and nothing else. A server may also repeat the
+    arguments of one call, so equal objects count once.
+    """
+    decoder = json.JSONDecoder(strict=False)
+    found: dict[str, str] = {}
+    rest = arguments.strip()
+    try:
+        while rest:
+            value, end = decoder.raw_decode(rest)
+            if not isinstance(value, dict):
+                return [arguments]
+            # As text, because True equals 1 in Python.
+            found.setdefault(json.dumps(value, sort_keys=True), rest[:end])
+            rest = rest[end:].lstrip()
+    except (ValueError, RecursionError):
+        return [arguments]
+    return list(found.values()) or [arguments]
 
 
 def _stop_reason(reason: str, model: Model) -> Literal["stop", "length", "toolUse"]:
