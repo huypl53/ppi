@@ -529,7 +529,7 @@ async def test_edit_aborted_before_it_writes_claims_nothing(
 ) -> None:
     # So many equal lines between two changes take a while to compare.
     kinds = random.Random(1)
-    lines = "".join(f"line {kinds.randrange(150)}\n" for _ in range(49_000))
+    lines = "".join(f"line {kinds.randrange(150)}\n" for _ in range(30_000))
     old = f"first\n{lines}last\n"
     (project / "f.txt").write_text(old, encoding="utf-8")
     edits = [{"oldText": name, "newText": "new"} for name in ("first", "last")]

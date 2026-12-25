@@ -44,7 +44,7 @@ def test_from_installation_to_the_first_answer(
     shutil.copytree(
         ROOT / "src", checkout / "src", ignore=shutil.ignore_patterns("__pycache__")
     )
-    for name in ("pyproject.toml", "README.md"):
+    for name in ("pyproject.toml", "README.md", "LICENSE"):
         shutil.copy(ROOT / name, checkout)
     commit(checkout)
     monkeypatch.setenv("GIT_CONFIG_COUNT", "1")
