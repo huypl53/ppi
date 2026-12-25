@@ -112,6 +112,10 @@ _Avoid_: Restart, refresh
 How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
 _Avoid_: Effort, reasoning level, budget
 
+**Preset**:
+A model and a **Thinking Level** that are switched to together, with a name in the settings. The **Built-in Extension** `presets` applies one.
+_Avoid_: Profile, mode, configuration
+
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.
 _Avoid_: Interrupt, interjection
