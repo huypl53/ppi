@@ -57,6 +57,7 @@ from ppi._types import (
     ExtensionError,
     InputDecision,
     InputEvent,
+    InterruptEvent,
     MessageEnd,
     MessageReplacement,
     MessageStart,
@@ -96,6 +97,7 @@ type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
 type Notice = (
     SessionStartEvent
     | SessionShutdownEvent
+    | InterruptEvent
     | SessionCompactEvent
     | AgentStart
     | AgentEndEvent
@@ -113,6 +115,7 @@ type Notice = (
 EVENTS = (
     "session_start",
     "session_shutdown",
+    "interrupt",
     "session_before_compact",
     "session_compact",
     "input",
@@ -448,6 +451,11 @@ class ExtensionAPI:
 
     @overload
     def on(
+        self, event: Literal["interrupt"], /
+    ) -> Callable[[Handler[InterruptEvent, None]], Handler[InterruptEvent, None]]: ...
+
+    @overload
+    def on(
         self, event: Literal["agent_settled"], /
     ) -> Callable[[Handler[AgentSettled, None]], Handler[AgentSettled, None]]: ...
 
@@ -545,6 +553,10 @@ class ExtensionAPI:
           handlers of it together get two seconds. A reload ends the extensions with the
           one and starts the new ones with the other, and both then have the `reason`
           "reload".
+        - `interrupt`: the user has pressed Ctrl-C, or an application has stopped a prompt
+          or called `abort()`. Stop what you do in the background, if the user expects
+          that. What belongs to a run has `ctx.signal` for this. It also comes if no
+          prompt runs, but not for `ctx.abort()`.
         - `session_before_compact`: the older part of the conversation is about to be
           summarized. Return `{"cancel": True}` to prevent that, or your own summary as
           `{"compaction": {"summary": "...", "firstKeptEntryId": "...",

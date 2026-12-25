@@ -193,6 +193,7 @@ A `path` is as the model wrote it: absolute, starting with `~/`, or relative to 
 ## Stopping
 
 - On Ctrl-C, `ctx.signal` is set first. Two seconds later, the tools and handlers that still run are cancelled, and those that have yet to come share a tenth of a second.
+- What an extension does in the background belongs to no run, and has no `ctx.signal`. It learns of Ctrl-C with the event `interrupt`. In a conversation without a run, Ctrl-C only sends it while a child session works.
 - When `ppi` ends, also after Ctrl-C or SIGTERM, all `session_shutdown` handlers together get two seconds. After that `ppi` exits at once, whatever threads and tasks extensions have left, and without `atexit` functions. Only a change that the built-in `edit` or `write` has begun is finished first. No other tool starts after the signal.
 - Do not await `abort()` or `close()` of the session in a tool or a handler, because they wait for it to end. Use `ctx.abort()`, which returns at once.
 - A handler that does not return and is not `async`, such as one with an endless loop, blocks all of `ppi`. In a conversation, Ctrl-C does not reach it then, because the terminal only passes keys on. Send SIGTERM twice from another terminal.

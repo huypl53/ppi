@@ -84,7 +84,7 @@ KEYS = {
     "Alt-Enter": "During an answer, send the message once the agent is done",
     "Ctrl-J": "Start a new line",
     "Up, Down": "Go through earlier messages",
-    "Ctrl-C": "Close a question, or stop the agent. Once more to not wait for its tools",
+    "Ctrl-C": "Close a question, or stop all agents. Once more to not wait for their tools",
     "": "When it is idle: clear the message, and twice in a row to leave",
     "Ctrl-D": "Leave, if the message is empty",
 }
@@ -927,6 +927,10 @@ class Conversation:
             else:
                 _cancel(self._prompting)
             self._app.invalidate()
+        elif self._session.has_running_children:
+            # Of sub-agents in the background. One press too many must not leave.
+            self._stopped = now
+            self._aborting = asyncio.create_task(self._session.abort())
         elif self._running_commands:
             self._app.invalidate()
         elif self._dialogs.is_just_dismissed or now - self._stopped < STOP_SECONDS:

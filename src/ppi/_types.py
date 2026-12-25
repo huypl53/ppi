@@ -418,6 +418,10 @@ class SessionStartEvent(TypedDict):
     reason: Literal["startup", "reload"]
 
 
+class InterruptEvent(TypedDict):
+    type: Literal["interrupt"]
+
+
 class SessionShutdownEvent(TypedDict):
     type: Literal["session_shutdown"]
     reason: Literal["quit", "reload"]
