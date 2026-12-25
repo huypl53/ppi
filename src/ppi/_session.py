@@ -115,12 +115,24 @@ type Request = Callable[
 type _ToolExecutionEvent = ToolExecutionStart | ToolExecutionUpdate | ToolExecutionEnd
 
 MAX_RETRIES = 3
-"""How often a request is sent again if the provider fails only for now, as in pi."""
+"""How often a request is sent again if the provider fails only for now, as in pi.
+
+This is the default: `retry.maxRetries` in the settings changes it.
+"""
 
 # shortcut: as in pi by default, a retry-after header is not read, honour it when limits
 # that last longer than the 14 seconds of all waits turn out to be common.
 RETRY_SECONDS = 2.0
-"""How long to wait before the first retry. Each later wait is twice as long."""
+"""How long to wait before the first retry. Each later wait is twice as long.
+
+This is the default: `retry.baseDelayMs` in the settings changes it.
+"""
+
+MAX_AGENT_DELAY_MS = 60_000
+"""No wait before a retry is longer, whatever `baseDelayMs` and the attempt say.
+
+This is the default: the setting `retry.maxAgentDelayMs` changes it.
+"""
 
 _EMPTY_ANSWER = "ppi.empty_answer"
 """The `customType` of the message below."""
@@ -2062,8 +2074,17 @@ class AgentSession:
         self._file.append("context_edit", targetId=entry_id, replacement=None)
         self._messages = conversation(self._file.branch)
 
-    def _retry_delays(self) -> list[float]:
-        return [RETRY_SECONDS * 2**number for number in range(MAX_RETRIES)]
+    def _max_retries(self) -> int:
+        given = self._models.retry
+        return given.get("maxRetries", MAX_RETRIES) if given.get("enabled", True) else 0
+
+    def _retry_seconds(self, attempt: int) -> float:
+        """The wait before this retry: as in pi, doubled for each earlier one."""
+        given = self._models.retry
+        base = given.get("baseDelayMs", RETRY_SECONDS * 1000)
+        limit = given.get("maxAgentDelayMs", MAX_AGENT_DELAY_MS)
+        # Far beyond any limit, and a larger power would not fit into a float.
+        return min(base * 2 ** min(attempt - 1, 64), limit) / 1000
 
     async def _answer(self, first: UserMessage | CustomMessage) -> bool:
         """Work until the agent settles. Returns whether it was aborted."""
@@ -2192,7 +2213,7 @@ class AgentSession:
             answer = self._messages[-1]
             results: list[ToolResultMessage] = []
             assert answer["role"] == "assistant"
-            can_retry = transient and self._retries < MAX_RETRIES
+            can_retry = transient and self._retries < self._max_retries()
             failed = can_retry or answer["stopReason"] in ("error", "aborted")
             if self._retries and not can_retry and answer["stopReason"] != "error":
                 self._end_retries(answer)
@@ -2252,7 +2273,7 @@ class AgentSession:
     def _as_failed(self, answer: AssistantMessage) -> AssistantMessage:
         """An empty answer, with what the user needs to know about it."""
         reason = f"{answer['provider']} ended the answer without text or a tool call."
-        if self._retries >= MAX_RETRIES:
+        if self._retries >= self._max_retries():
             reason += " Continue the session with another prompt."
         return {**answer, "stopReason": "error", "errorMessage": reason}
 
@@ -2289,12 +2310,12 @@ class AgentSession:
                 }
             )
         self._retries += 1
-        seconds = self._retry_delays()[self._retries - 1]
+        seconds = self._retry_seconds(self._retries)
         self._emit(
             {
                 "type": "auto_retry_start",
                 "attempt": self._retries,
-                "maxAttempts": MAX_RETRIES,
+                "maxAttempts": self._max_retries(),
                 "delayMs": round(seconds * 1000),
                 "errorMessage": failed.get("errorMessage", ""),
             }

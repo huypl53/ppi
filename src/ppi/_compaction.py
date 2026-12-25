@@ -456,7 +456,6 @@ async def _complete(
     messages: list[AgentMessage] = [
         {"role": "user", "content": [{"type": "text", "text": text}], "timestamp": now}
     ]
-    delays = session._retry_delays()
     for attempt in itertools.count():
         if signal.cancelled:
             raise Cancelled
@@ -476,10 +475,10 @@ async def _complete(
             # The end of the event loop cancels us too.
             signal._set()
             raise Cancelled
-        if not (transient and delays):
+        if not (transient and attempt < session._max_retries()):
             break
         try:
-            await asyncio.sleep(delays.pop(0))
+            await asyncio.sleep(session._retry_seconds(attempt + 1))
         except asyncio.CancelledError:
             signal._set()
             raise Cancelled from None

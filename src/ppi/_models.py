@@ -107,6 +107,15 @@ def _tiered(above: int, base: Rates, long: Rates) -> ModelCost:
 type _Limits = tuple[int, int, Rates | ModelCost]
 
 
+class _Retry(TypedDict, total=False):
+    """What the settings say about retries, before pi's defaults are added."""
+
+    enabled: bool
+    maxRetries: int
+    baseDelayMs: int
+    maxAgentDelayMs: int
+
+
 def _gpt(
     input_: float, output: float, cache_read: float, cache_write: float
 ) -> _Limits:
@@ -195,6 +204,7 @@ class Models:
             name: _compaction(value, f'{where}["{name}"]')
             for name, value in overrides.items()
         }
+        self.retry = _retry(self._settings.get("retry", {}))
 
     def registration(
         self,
@@ -503,6 +513,31 @@ def _compaction(value: object, where: str) -> _Compaction:
                 "such as 70."
             )
         result["thresholdPercent"] = percent
+    return result
+
+
+def _retry(value: object) -> _Retry:
+    """What the settings say about retries. What is left out is added when it is used.
+
+    Other keys, such as pi's `provider`, are not read.
+    """
+    settings = _object(value, "retry")
+    result: _Retry = {}
+    enabled = settings.get("enabled", True)
+    if not isinstance(enabled, bool):
+        raise SettingsError("retry.enabled must be true or false.")
+    result["enabled"] = enabled
+    for name in ("maxRetries", "baseDelayMs", "maxAgentDelayMs"):
+        if name in settings:
+            number = settings[name]
+            if isinstance(number, bool) or not (
+                isinstance(number, int | float)
+                and number >= 0
+                and math.isfinite(number)
+            ):
+                raise SettingsError(f"retry.{name} must be a number, zero or more.")
+            # As in pi, where `attempt > maxRetries` ends the retries: 2.5 allows two.
+            result[name] = math.floor(number)
     return result
 
 
