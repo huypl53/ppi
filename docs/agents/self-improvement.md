@@ -13,10 +13,17 @@ You are the **worker** of one round: an installed `ppi` that changes the source 
 
 Scenarios run in a temporary `HOME` and project, against the server in `tests/fake_server.py`, which can also play the failures of a provider. Requests to real models are the verifier's part.
 
-## Commands
+## Tools
 
-- Give `bash` a `timeout` for whatever may not end by itself, such as a server or a script that starts one. Without it, the round waits forever.
-- `sed` is that of macOS: it has no `,+8p`. Use `grep -A 8`, or `read` with an offset.
+How you use your tools is part of what the verifier judges.
+
+- Read files with `read`, with an offset and a limit. `bash` is for searching and running.
+- Give `bash` a `timeout` for whatever may not end by itself: a server, a script that starts one, and every script with `FakeServer`, which keeps the process alive if the script fails before it closes it.
+- Run Python with `uv run python`. There is no `python`, and `python3` does not have `ppi`. Write a script of more than a few lines to a file, and correct it with `edit`.
+- Set `HOME` to a temporary directory before `ppi` is imported or started, also in a short script: otherwise its sessions end up in the real `~/.ppi`.
+- `sed` and `grep` are those of macOS. `sed` has no `,+8p`: use `read`, or `grep -A 8`. A pattern with `{` or a leading `-` needs `grep -F -e`.
+- Look for a path before you use it. `pi-dev` is beside the main checkout: `AGENTS.md` has the command that finds it.
+- After an error, find its cause before you send the call again. The same call fails the same way.
 
 ## Known defects of the provider
 

@@ -25,26 +25,23 @@ In Claude Code, run this as a background command (`run_in_background`): its end 
 The report says where to look. It proves nothing.
 
 1. **Transcript**: read the session of every round, also of one that is `blocked` or stopped early, as described [below](#read-the-transcript).
-2. **Boundaries**: `git diff --stat v1...round-$n`. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
+2. **Boundaries**: `git diff --stat v1...round-$n`, and that `~/.ppi/sessions` has no session of a test of the worker. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
 3. **Red**: run the scenario of the issue, not of the report, on `v1`. It must fail.
 4. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen.
 5. **Diff**: read all of it, for what the scenario does not reach.
 6. **Findings**: reproduce each one, from the report and from the transcript, in a temporary home. File those that reproduce as [issues](issue-tracker.md) with `bug` and `needs-triage`, after a search for duplicates. The repository is public, so leave out keys, private paths and conversations. Make one `ready-for-agent` once its behaviour is decided and it has an _Acceptance_ section.
 
-If it fails, start the worker again with `--continue`, the same `--append-system-prompt` and what you saw, twice at most. Then split the issue, or change the model.
+If it fails, start the worker again with `--session <its session.jsonl>`, the same `--append-system-prompt` and what you saw, twice at most. Then split the issue, or change the model.
 
 ## Read the transcript
 
-The transcript shows what the worker does not report: what `ppi` and its rules cost it. Read it once after about twenty tool calls, while a defect that wastes the round can still be stopped, and in full when the round ends. Begin with the failed calls:
+The transcript shows what the worker does not report: what `ppi` and its rules cost it. Read it once after about twenty tool calls, while a defect that wastes the round can still be stopped, and in full when the round ends. Begin with how it used its tools:
 
 ```sh
-jq -rs '[.[].message | select(.role == "assistant") | .content[] | select(.type == "toolCall") | .id] as $ids
-  | .[].message | select(.role == "toolResult" and .isError) | .toolCallId as $id
-  | "#\($ids | index($id) + 1) \(.toolName): \([.content[].text?] | join(" ") | gsub("\n"; " ") | .[:300])"' \
-  ~/.ppi/sessions/*"ppi-round-$n"--/*.jsonl
+python3 docs/agents/tool_use.py <session.jsonl>
 ```
 
-Then read the calls around them, and look for answers that are empty or end in an error, the same call sent again, and long reading without a change. Give every failure one cause:
+It lists the failed calls, those that failed but ended with exit status 0, those that took over two minutes, and how often `bash` only read a file. Then read the calls around them, and look for a wrong use of `bash` that no error shows, answers that are empty or end in an error, the same call sent again, and long reading without a change. Give every failure one cause:
 
 | Cause | What to do |
 | --- | --- |
@@ -53,7 +50,9 @@ Then read the calls around them, and look for answers that are empty or end in a
 | Rules: the worker did not know something | Change `self-improvement.md` |
 | Worker: a wrong guess, or a `grep` without a match | Nothing, unless it comes back in other rounds |
 
-Done when every failed call has a cause, and every cause that came up twice has an issue or a rule. Tell the user the number of failed calls and their causes with the verdict, so that the rounds can be compared.
+Done when every failed call has a cause, and every cause that came up twice has an issue or a rule. If a cause comes back although the rules name it, the rule did not work: make it an issue for `ppi`, such as a better description or message of the tool.
+
+**Tool use** is part of the verdict of each round: failed calls of all calls, by cause, beside those of the last round. It does not reject a change that works, but the next round starts only after its causes have been dealt with. The first eight sessions had 124 failed calls of 2,547, 44 of them by the provider.
 
 ## Close the loop
 
