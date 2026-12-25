@@ -259,12 +259,12 @@ def test_conversation_shows_the_call_as_cut_off_and_goes_on(
     server.reply(*anthropic_reply("Done"))
     with opened() as window:
         window.send("Go")
-        # The summary line comes after the text of the result.
-        shown = window.wait("✗ write")
+        # The text of the result is drawn after its line, so not yet with "✗ write".
+        shown = window.wait("Done")
+        assert "✗ write" in shown
         assert "Send a smaller call" in shown
         assert "eived arguments:" in shown
         assert "echo '" in shown
         assert "Invalid arguments" not in shown
         assert "Unterminated string" not in shown
-        window.wait("Done")
     assert not (tmp_path / "project" / "made.txt").exists()
