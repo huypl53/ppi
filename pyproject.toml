@@ -12,6 +12,7 @@ dependencies = [
     "prompt-toolkit>=3.0.53",
     "pydantic>=2.14.4",
     "uv>=0.14.0",
+    "wcwidth>=0.9.6",
 ]
 
 [project.urls]

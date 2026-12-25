@@ -24,7 +24,7 @@ from prompt_toolkit.completion import (
     WordCompleter,
 )
 from prompt_toolkit.data_structures import Size
-from prompt_toolkit.filters import Condition
+from prompt_toolkit.filters import Condition, has_selection
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.history import DummyHistory
 from prompt_toolkit.input.vt100 import Vt100Input
@@ -32,6 +32,7 @@ from prompt_toolkit.key_binding import (
     ConditionalKeyBindings,
     KeyBindings,
     KeyPress,
+    KeyPressEvent,
     merge_key_bindings,
 )
 from prompt_toolkit.layout import (
@@ -48,6 +49,7 @@ from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.renderer import Renderer, print_formatted_text
 from prompt_toolkit.styles import Style
 from prompt_toolkit.widgets import TextArea
+from wcwidth import grapheme_boundary_before, iter_graphemes
 
 from ppi import (
     AgentEvent,
@@ -92,6 +94,42 @@ KEYS = {
 
 def _shorten(text: str, length: int) -> str:
     return text if len(text) <= length else text[: length - 1] + "…"
+
+
+def _keys_for_characters() -> KeyBindings:
+    """Move over and delete what the user sees as one character.
+
+    That can be several code points, such as a letter with its accents or a family
+    emoji. The library would take them apart.
+    """
+    keys = KeyBindings()
+    is_plain = ~has_selection
+
+    def before(buffer: Buffer) -> int:
+        line = buffer.document.current_line_before_cursor
+        return len(line) - grapheme_boundary_before(line, len(line)) if line else 1
+
+    def after(buffer: Buffer) -> int:
+        line = buffer.document.current_line_after_cursor
+        return len(next(iter_graphemes(line), " "))
+
+    @keys.add("left", filter=is_plain)
+    def _(event: KeyPressEvent) -> None:
+        event.current_buffer.cursor_left(before(event.current_buffer))
+
+    @keys.add("right", filter=is_plain)
+    def _(event: KeyPressEvent) -> None:
+        event.current_buffer.cursor_right(after(event.current_buffer))
+
+    @keys.add("backspace", filter=is_plain)
+    def _(event: KeyPressEvent) -> None:
+        event.current_buffer.delete_before_cursor(before(event.current_buffer))
+
+    @keys.add("delete", filter=is_plain)
+    def _(event: KeyPressEvent) -> None:
+        event.current_buffer.delete(after(event.current_buffer))
+
+    return keys
 
 
 class _Screen(Vt100_Output):
@@ -680,6 +718,7 @@ class Conversation:
             key_bindings=merge_key_bindings(
                 [
                     interrupt,
+                    _keys_for_characters(),
                     ConditionalKeyBindings(
                         self._keys(), Condition(lambda: not dialogs.is_ready)
                     ),

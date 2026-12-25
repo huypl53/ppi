@@ -11,6 +11,7 @@ import subprocess
 import sys
 import termios
 import time
+import unicodedata
 from collections.abc import Callable, Generator
 from contextlib import contextmanager, suppress
 from pathlib import Path
@@ -838,6 +839,24 @@ def test_pasted_lines_wide_characters_and_combining_marks(server: FakeServer) ->
         window.wait("日本語 và")
         window.wait_until_idle()
     assert asked(server) == [typed.replace("語", "x") + "\nsecond"]
+
+
+def test_keys_take_a_character_as_the_user_sees_it(server: FakeServer) -> None:
+    server.reply(*anthropic_reply("OK"))
+    left, right, backspace, delete = "\x1b[D", "\x1b[C", "\x7f", "\x1b[3~"
+    e, a = (unicodedata.normalize("NFD", letter) for letter in "ếẫ")
+    assert (len(e), len(a)) == (3, 3)
+    family, flag = "👨‍👩‍👧", "🇻🇳"
+    with opened() as window:
+        window.type(f"1{e}2{a}{backspace}3{family}{backspace}4{flag}{backspace}")
+        # Over the 4, the 3, the 2 and the letter with its accents, and back over it.
+        window.type(f"{left * 4}<{right}>{right}{delete}")
+        window.type(f"\n{a}{left}{delete}{backspace}")
+        window.send("")
+        window.wait("OK")
+        window.wait_until_idle()
+    text = server.requests[0].body["messages"][-1]["content"][0]["text"]
+    assert text == f"1<{e}>24"
 
 
 def test_window_can_be_resized_during_an_answer(server: FakeServer) -> None:
