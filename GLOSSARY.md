@@ -24,6 +24,14 @@ _Avoid_: Task list, plan, checklist
 A **Custom Message** of the extension `todo` that tells the model it has forgotten to make, update or finish its **Todo List**.
 _Avoid_: Nudge, warning, notification
 
+**Background Job**:
+A command that `bash` has started with `background`, from the **Built-in Extension** of that name. It runs on while the agent works or waits, has a number, and ends with the **Session** at the latest.
+_Avoid_: Task, background process, daemon
+
+**Loop Guard**:
+The **Built-in Extension** `loop_guard`. It blocks a tool call that repeats the one before it with the same input and the same result, and stops the run if the model keeps repeating it.
+_Avoid_: Loop detection, repetition guard, watchdog
+
 **Sub-agent**:
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
@@ -115,6 +123,10 @@ _Avoid_: Restart, refresh
 **Thinking Level**:
 How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
 _Avoid_: Effort, reasoning level, budget
+
+**Preset**:
+A model and a **Thinking Level** that are switched to together, with a name in the settings. The **Built-in Extension** `presets` applies one.
+_Avoid_: Profile, mode, configuration
 
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.

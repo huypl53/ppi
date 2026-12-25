@@ -12,7 +12,9 @@ git worktree add -b "round-$n" "../ppi-round-$n"
 docs/agents/worker.sh "$n" claude-fable-5
 ```
 
-[`worker.sh`](worker.sh) runs the installed `ppi`, so the worker cannot break itself while it edits, in a sandbox of macOS: it can write only to its worktree, git, a home of its own in `../ppi-homes/$n`, and temporary directories. Always start a worker with it. Without a sandbox, one of seven workers deleted the real `~/.ppi`, although its rules named it. Git has to stay writable, so run `git bundle create` to a directory beside the worktrees before a round.
+[`worker.sh`](worker.sh) runs the `ppi` that is first in `PATH`, so the worker cannot break itself while it edits, in a sandbox of macOS: it can write only to its worktree, git, a home of its own in `../ppi-homes/$n`, and temporary directories. Always start a worker with it. Without a sandbox, one of seven workers deleted the real `~/.ppi`, although its rules named it. Git has to stay writable, so run `git bundle create` to a directory beside the worktrees before a round.
+
+Start each worker with the newest `v1`, or it fails from defects that are already fixed. While others run, do not reinstall `ppi` under them: install the wheel into a virtual environment of its own in `../ppi-homes`, and put its `bin` first in `PATH`.
 
 Models: `claude-fable-5` and `glm-5.4`, about half of the workers each, since the proxy limits each provider by itself. `glm-5.3-flash` only for small issues: on #29 it read for 45 minutes and wrote nothing.
 

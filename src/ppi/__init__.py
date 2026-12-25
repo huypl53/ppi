@@ -42,7 +42,7 @@ from ppi._session_file import (
     session_info,
 )
 from ppi._signal import CancelSignal
-from ppi._tools import ExecResult, truncate_output
+from ppi._tools import BashTool, ExecResult, create_bash_tool, truncate_output
 from ppi._types import (
     AgentEndEvent,
     AgentEvent,
@@ -169,6 +169,7 @@ __all__ = [
     "AgentMessage",
     "AgentSession",
     "AssistantMessage",
+    "BashTool",
     "BeforeAgentStartEvent",
     "BeforeAgentStartResult",
     "BeforeProviderRequestEvent",
@@ -242,6 +243,7 @@ __all__ = [
     "UserInterface",
     "UserMessage",
     "create_agent_session",
+    "create_bash_tool",
     "find_packages",
     "fork_session",
     "import_session",

@@ -52,7 +52,7 @@ from ppi._extensions import (
     owned,
 )
 from ppi._guidance import Guidance
-from ppi._http import ReplyEnd
+from ppi._http import ReplyEnd, is_cut_off
 from ppi._models import (
     Model,
     Models,
@@ -127,11 +127,15 @@ _EMPTY_ANSWER = "ppi.empty_answer"
 _EMPTY_ANSWER_TEXT = (
     "Your last answer arrived with neither text nor a tool call, so nothing came of it. "
     "It may have been cut off while you were thinking, or a tool call in it was lost. "
-    "Think less at once, and act in smaller steps. If you want to write the text "
-    '"data: [DONE]", write it in pieces, such as "data: [DO" + "NE]", because it can '
-    "end your answer early."
+    "Think less at once, and act in smaller steps. The server may also end your answer "
+    'where you write the word DONE in square brackets right after "data: ", even in your '
+    "thinking. So do not spell that text out or quote it. Where you need it, let a "
+    'command join the pieces "data: [DO" and "NE]".'
 )
-"""For the model, because the same request alone would often fail the same way."""
+"""For the model, because the same request alone would often fail the same way.
+
+It does not have the text itself, because the model would repeat it while it thinks.
+"""
 
 GRACE_SECONDS = 2.0
 """How long tools may take to clean up and return once the run is cancelled."""
@@ -2653,9 +2657,11 @@ class AgentSession:
             available = ", ".join(self._tools) or "(none)"
             raise ToolError(f"Tool {name} not found. Available tools: {available}")
         if "argumentsError" in call:
-            raise ToolError(
-                f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
-            )
+            error = call["argumentsError"]
+            # A cut-off call says so itself; the heading below would blame the quotes.
+            if is_cut_off(call):
+                raise ToolError(f'Tool call "{name}" was not executed. {error}')
+            raise ToolError(f'Invalid arguments for tool "{name}": {error}')
         return tool
 
 

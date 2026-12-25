@@ -13,7 +13,7 @@ import time
 from collections.abc import Awaitable, Callable
 from contextlib import suppress
 from dataclasses import dataclass, replace
-from typing import BinaryIO, Literal, NamedTuple
+from typing import Any, BinaryIO, Literal, NamedTuple, cast
 
 from ppi import _changes
 from ppi._contract import (
@@ -22,6 +22,7 @@ from ppi._contract import (
     ToolError,
     ToolOutput,
     define_tool,
+    json_copy,
 )
 from ppi._signal import CancelSignal
 from ppi._types import Message, Tool, ToolCall, describe
@@ -632,3 +633,32 @@ TOOLS = {
         ),
     ]
 }
+
+
+@dataclass(frozen=True)
+class BashTool:
+    """The built-in `bash`, for an extension that registers a `bash` of its own.
+
+    What it has goes to `register_tool`, as it is or changed. Each one is a copy.
+    """
+
+    description: str
+    parameters: dict[str, Any]
+    prompt_snippet: str
+    execute: Callable[[dict[str, object], ToolContext], Awaitable[ToolOutput]]
+    """Run the `command` of the arguments, in `ctx.cwd` and until `ctx.signal` is set.
+
+    It raises an exception if the command fails, whose text is what the model should get.
+    """
+
+
+def create_bash_tool() -> BashTool:
+    """The `bash` of ppi itself, also if an extension has replaced it. As in pi, no
+    `tool_call` handler sees what an extension runs with it."""
+    tool = TOOLS["bash"]
+    return BashTool(
+        tool.declaration["description"],
+        json_copy(tool.declaration["parameters"]),
+        tool.snippet,
+        cast(Callable[..., Awaitable[ToolOutput]], tool.function),
+    )

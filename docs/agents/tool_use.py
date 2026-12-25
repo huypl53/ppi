@@ -9,7 +9,7 @@ from pathlib import Path
 
 CAUSES = {
     "provider joined calls (#38)": r"Extra data: line",
-    "provider cut the call (#39)": r"Unterminated string starting",
+    "provider cut the call (#39)": r"Unterminated string starting|call arrived incomplete",
     "wrong syntax for sed, grep or the shell": r"sed: |(grep|rg): (?!.*No such file)"
     r"|regex parse error|unexpected EOF|syntax error",
     "command not found": r"command not found|failed to run command",
