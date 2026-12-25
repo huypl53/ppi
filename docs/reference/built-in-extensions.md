@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has seven extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard`, `builtin:presets` and `builtin:fallback`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has eight extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard`, `builtin:presets`, `builtin:fallback` and `builtin:check`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -113,6 +113,24 @@ When the present model keeps failing, the work goes on with the next one in a li
 - A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage.
 
 How often `ppi` tries again is `retry.maxRetries` in the settings. A name in the list that is not known is an error at the start that names it, and **no request goes out** until you repair the settings and `/reload`. The user message that makes the next model go on is in the session.
+
+## check
+
+A command runs on a file right after `edit` or `write` changed it, so the model learns of a syntax error, a wrong name or import, or what the linter says from the result of the change that made it, and not some calls later. `"checkCommands"` in the settings maps a pattern for the path to a shell command:
+
+```json
+{ "extensions": ["builtin:check"], "checkCommands": { "*.py": "ruff check --quiet \"$FILE\"" } }
+```
+
+- After an `edit` or `write` that succeeded, each command whose pattern fits runs in the working directory, with the absolute path of the file in the environment variable `FILE`. The path is never put into the text of the command, where a file name could run something.
+- A pattern without `/` is compared with the name of the file, one with `/` with its path from the working directory. As in a shell, `*` and `?` do not match a `/`, and `**` does. So `*.py` fits every Python file, `src/*.py` those directly in `src`, and `src/**/*.py` all below it.
+- A command that ends with a status other than 0 adds to the result of the change which command ran, the status and what it said, shortened as the output of `bash` is. The change stays, and the result is no error, because the file was changed. A command that ends with 0 adds nothing, whatever it printed.
+- A command has 10 seconds, or `"checkTimeout"`, a number of seconds above 0. One that takes longer is stopped with all it started, and the result says so. Ctrl-C stops it as well.
+- A command that cannot be run, because it is not installed, is told to you once for a session, and not to the model: it cannot repair that.
+- Several changes in one reply run one after the other, each with its check, so each result tells of the file as that change left it.
+- The settings of a project count only once you [trust](project-trust.md) it, as with all its settings. A `checkCommands` that is not an object, a pattern that cannot be used, an empty command, or a `checkTimeout` of 0 or less is an error that names the key and what it takes, and `ppi` does not start.
+
+Its limits: a file that `bash` changes is not checked, nor is one changed by a sub-agent that has not the extension, and nothing is checked at the end of the answer. A command should not change the file: the model is not told, and its next `edit` may not find the text.
 
 ## presets
 

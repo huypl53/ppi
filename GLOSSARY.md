@@ -32,6 +32,10 @@ _Avoid_: Task, background process, daemon
 The **Built-in Extension** `loop_guard`. It blocks a tool call that repeats the one before it with the same input and the same result, and stops the run if the model keeps repeating it.
 _Avoid_: Loop detection, repetition guard, watchdog
 
+**Check**:
+A command of the settings that the **Built-in Extension** `check` runs on a file right after `edit` or `write` changed it, such as a linter. What it says is added to the result of the change.
+_Avoid_: Lint, validation, fix
+
 **Sub-agent**:
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread

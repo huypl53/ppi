@@ -2472,6 +2472,8 @@ class AgentSession:
         returned: dict[int, tuple[ToolResult, bool]] = {}
         asked: dict[int, _audit.Actor | None] = {}
         """The handler that has the result now."""
+        changing = asyncio.Lock()
+        """Held by one change of a file, until the handlers of its result are done."""
         ready: list[tuple[int, RegisteredTool, dict[str, object], list[str]]] = []
 
         # What subscribers must still get, by identity. A dictionary keeps the order.
@@ -2662,6 +2664,23 @@ class AgentSession:
             if index not in results:
                 await tell(conclude(index, *returned[index]))
 
+        async def change(
+            index: int,
+            tool: RegisteredTool,
+            arguments: dict[str, object],
+            changed_by: list[str],
+            updates: asyncio.Queue[ToolExecutionUpdate | None],
+            published: asyncio.Event,
+        ) -> None:
+            # The lock serves them in their order. The next change would otherwise be
+            # made while the handlers of `tool_result` look at what this one left.
+            try:
+                async with changing:
+                    await run(index, tool, arguments, changed_by, updates, published)
+            finally:
+                # Also if it was cancelled while it waited.
+                updates.put_nowait(None)
+
         async def publish(
             index: int,
             updates: asyncio.Queue[ToolExecutionUpdate | None],
@@ -2678,8 +2697,9 @@ class AgentSession:
         for item in ready:
             updates: asyncio.Queue[ToolExecutionUpdate | None] = asyncio.Queue()
             published = asyncio.Event()
+            start = change if item[1].changes_files else run
             work += [
-                run(*item, updates, published),
+                start(*item, updates, published),
                 publish(item[0], updates, published),
             ]
         await finish(*work)

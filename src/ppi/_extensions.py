@@ -596,7 +596,9 @@ class ExtensionAPI:
           and what a tool with `parameters` does about arguments that are left out.
         - `tool_result`: after a tool has run. Return the fields to replace, such as
           `{"content": [...]}`. If the handler fails or is
-          interrupted, the model gets the original result.
+          interrupted, the model gets the original result. For `edit` and `write`, they
+          run before the next change of the reply is made, so they see the file as this
+          change left it.
         - `tool_execution_start`, `tool_execution_update`, `tool_execution_end`: only
           for information.
         """
