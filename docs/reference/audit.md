@@ -36,6 +36,7 @@ The file starts with your first prompt. If you open a new session, answer a comm
 | `context_changed`, `request_changed`, `system_prompt_changed` | An extension changed what the model gets, but not the session. The first two come once for each request. | |
 | `user_message_sent` | An extension wrote the message of the user that is the entry with this ID. One without this came from you, the application or the parent. | `entryId` |
 | `model_changed` | An extension chose the model in the next entry, or the parent did, if `by` is `parent`. | `by` |
+| `thinking_level_changed` | An extension chose the level of thinking in the next entry, or the parent did, if `by` is `parent`. | `by` |
 | `active_tools_changed` | An extension turned tools on or off. | `tools` with all that are on now |
 | `compaction_requested` | An extension, or the parent, asked for the compaction that follows, or for the summary that failed if a `usage` entry follows. | `instructions`, or `isTextOmitted` if they may quote what another handler takes out, `by` |
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |

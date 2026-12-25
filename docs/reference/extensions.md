@@ -67,6 +67,7 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.abort()` stops the run that the context belongs to, as Ctrl-C does. It works in a tool that is not `async`, too.
 - `read_front_matter(path, fields)` reads a Markdown file that begins with fields between `---`, and returns these fields and the text below. An error names the file and the cause. `truncate_output(text, note)` shortens a long text as `bash` does with its output. The note says where the rest is.
 - `ctx.is_project_trusted` tells whether the user has approved the project, also with `--approve`. Check it before you use files in `.ppi` of the project. It is also false if the project has nothing that `ppi` itself would load, because then nobody was asked.
+- `ctx.thinking_level` is the level of thinking that the next request asks for.
 - `create_child_session` starts a [child session](child-sessions.md).
 - `register_provider`, `set_model`, `append_usage` and `ctx.models` are for [models](#models-in-extensions).
 
@@ -147,6 +148,7 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
+- `get_thinking_level` returns the level of thinking that the next request asks for, and `set_thinking_level` changes it, as `set_model` does for the model. A level that the model does not have becomes the one that `--thinking` would give it, and what you chose counts again for a model that gets it later. A request that runs keeps its level.
 
 ## Inputs of the built-in tools
 
