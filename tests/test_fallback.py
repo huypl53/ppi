@@ -140,3 +140,48 @@ def test_all_models_fail_each_is_tried_with_its_retries(
         f"model_change:{SECOND}",
         *[f"assistant:{SECOND}:error"] * 4,
     ]
+
+
+def test_old_failures_in_the_session_do_not_make_one_count(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    for _ in range(3):
+        server.reply(OVERLOADED, status=529)
+    server.reply(*openai_reply("One"))
+    assert run("-p", "First").returncode == 0
+    server.reply(OVERLOADED, status=529)
+    server.reply(*openai_reply("Two"))
+    result = run("-c", "-p", "Second")
+    assert (result.returncode, result.stdout) == (0, "Two\n"), result.stderr
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        *[f"assistant:{FIRST}:error"] * 3,
+        f"assistant:{FIRST}:stop",
+        f"assistant:{FIRST}:error",
+        f"assistant:{FIRST}:stop",
+    ]
+
+
+def test_a_tool_that_ran_does_not_run_again(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    server.reply(*openai_tools([openai_call("write", json.dumps(EDIT))]))
+    for _ in range(4):
+        server.reply(OVERLOADED, status=529)
+    server.reply(*openai_reply("Done by the second"))
+    result = run("-p", "Write made.txt")
+    assert (result.returncode, result.stdout) == (0, "Done by the second\n"), (
+        result.stderr
+    )
+    assert Path("made.txt").read_text("utf-8") == EDIT["content"]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:toolUse",
+        "toolResult",
+        *[f"assistant:{FIRST}:error"] * 4,
+        f"model_change:{SECOND}",
+        f"assistant:{SECOND}:stop",
+    ]
+    assert models_asked(server).count(SECOND) == 1
