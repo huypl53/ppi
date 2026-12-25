@@ -15,7 +15,13 @@ from typing import TYPE_CHECKING, Any
 from ppi._audit import is_audit
 from ppi._context import conversation, current_system_message, projected
 from ppi._extensions import CompactionDecision
-from ppi._models import Model, estimated_tokens, input_tokens, total_usage
+from ppi._models import (
+    Model,
+    compaction_point,
+    estimated_tokens,
+    input_tokens,
+    total_usage,
+)
 from ppi._session_file import Entry
 from ppi._types import (
     AgentMessage,
@@ -34,9 +40,6 @@ from ppi._types import (
 
 if TYPE_CHECKING:
     from ppi._session import AgentSession, Request
-
-RESERVE_TOKENS = 16_384
-KEEP_RECENT_TOKENS = 20_000
 
 MAX_RESULT_LENGTH = 2000
 """How many characters of a tool's result the summary is made from."""
@@ -152,12 +155,14 @@ class Cancelled(CompactionError):
         super().__init__("The compaction was cancelled. The conversation is unchanged.")
 
 
-def is_full(messages: list[AgentMessage], model: Model) -> bool:
-    """Whether the next answer may not fit, if the size of the context is known."""
-    if model.context_window is None:
+def is_full(
+    messages: list[AgentMessage], model: Model, settings: CompactionSettings
+) -> bool:
+    """Whether to compact before the next answer, if the size of the context is known."""
+    window = model.context_window
+    if window is None or not settings["enabled"]:
         return False
-    reserve = _settings(model)["reserveTokens"]
-    return input_tokens(messages) > model.context_window - reserve
+    return input_tokens(messages) > compaction_point(settings, window)
 
 
 async def compact(
@@ -176,7 +181,8 @@ async def compact(
     None if there is nothing to summarize. Until the summary is saved, nothing changes.
     """
     branch = [entry for entry in session._file.branch if entry["id"] != failed]
-    preparation = prepare(branch, session._messages, session._model, reason)
+    settings = session._models.compaction(session._model)
+    preparation = prepare(branch, session._messages, reason, settings)
     if not preparation and reason != "manual":
         return None
     model, spent = session._model, list[Usage]()
@@ -265,8 +271,8 @@ async def compact(
 def prepare(
     branch: list[Entry],
     messages: list[AgentMessage],
-    model: Model,
     reason: CompactionReason,
+    settings: CompactionSettings,
 ) -> CompactionPreparation | None:
     """Choose what to summarize. `messages` is the conversation that the branch holds."""
     # They must not move the place where the conversation is cut.
@@ -282,10 +288,9 @@ def prepare(
     if entries and entries[0][0].get("type") == "compaction":
         previous = entries.pop(0)[0]
     sizes = [sum(map(estimated_tokens, found)) for _, found in entries]
-    settings = _settings(model)
     if reason == "overflow":
-        # Unlike in pi, whose user can set how much is kept. The model may be a small one,
-        # and then the usual amount would be the whole conversation.
+        # Unlike in pi. The model may be a small one, and then the usual amount would be
+        # the whole conversation.
         keep = min(settings["keepRecentTokens"], sum(sizes) // 2)
         settings["keepRecentTokens"] = keep
 
@@ -346,19 +351,6 @@ def prepare(
     if summary and isinstance(summary, str):
         preparation["previousSummary"] = summary
     return preparation
-
-
-def _settings(model: Model) -> CompactionSettings:
-    """Pi's numbers, but less for a small model.
-
-    They are settings in pi. With its defaults a model with a context of 32,000 tokens
-    would be summarized again before every answer, and one with 16,000 never.
-    """
-    reserve, keep = RESERVE_TOKENS, KEEP_RECENT_TOKENS
-    if window := model.context_window:
-        reserve = min(reserve, window // 2)
-        keep = min(keep, (window - reserve) // 2)
-    return {"enabled": True, "reserveTokens": reserve, "keepRecentTokens": keep}
 
 
 def _starts_turn(messages: list[AgentMessage]) -> bool:

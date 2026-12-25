@@ -469,8 +469,9 @@ class AgentSession:
     def model(self) -> Model:
         """The model that the next turn uses.
 
-        If its `cost` is None, its prices are not known and zero is recorded. Warn your
-        users about that, also after `set_model`.
+        If its `cost` is None, its prices are not known and zero is recorded. If
+        its `context_window` is None, the conversation is only compacted when the provider
+        refuses it. Warn your users about both, also after `set_model`.
         """
         return self._model
 
@@ -2040,7 +2041,7 @@ class AgentSession:
     async def _compact_if_full(self) -> None:
         # Each try costs as much as a request, so the next prompt is soon enough.
         if not self._has_failed_to_compact and _compaction.is_full(
-            self._messages, self._model
+            self._messages, self._model, self._models.compaction(self._model)
         ):
             await self._compact("threshold")
 
@@ -2218,7 +2219,8 @@ class AgentSession:
         await self._end_agent()
         if self._retries:
             self._end_retries(answer)
-        if overflow and not (signal.cancelled or self._has_recovered):
+        compacts = self._models.compaction(self._model)["enabled"]
+        if overflow and compacts and not (signal.cancelled or self._has_recovered):
             # Once for each request, because a second time would not help either.
             self._has_recovered = True
             if await self._compact("overflow", entry_id):

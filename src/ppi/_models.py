@@ -15,6 +15,7 @@ from ppi._local import enabled_extensions
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
+    CompactionSettings,
     Cost,
     Message,
     ModelNotFoundError,
@@ -27,6 +28,10 @@ from ppi._types import (
 
 if TYPE_CHECKING:
     from ppi._custom import StreamFunction
+
+
+RESERVE_TOKENS = 16_384
+KEEP_RECENT_TOKENS = 20_000
 
 
 class Rates(TypedDict):
@@ -177,6 +182,19 @@ class Models:
         for name, value in configured.items():
             self._add_models(name, _object(value, f"providers.{name}"))
         self._unregistered = dict(self._providers), dict(self._known)
+        # All of it now, so that no switch to another model can fail because of it.
+        compaction = _object(self._settings.get("compaction", {}), "compaction")
+        enabled = compaction.get("enabled", True)
+        if not isinstance(enabled, bool):
+            raise SettingsError("compaction.enabled must be true or false.")
+        where = "compaction.modelOverrides"
+        overrides = _object(compaction.get("modelOverrides", {}), where)
+        self._compacts = enabled
+        self._compaction = _compaction(compaction, "compaction")
+        self._compaction_overrides = {
+            name: _compaction(value, f'{where}["{name}"]')
+            for name, value in overrides.items()
+        }
 
     def registration(
         self,
@@ -234,6 +252,32 @@ class Models:
             self._known = others | new._known
 
         return add
+
+    def compaction(self, model: Model) -> CompactionSettings:
+        """As in pi, each value is that of the model, else the general one or the default.
+
+        But less for a small model. With pi's numbers one with a context of 32,000 tokens
+        would be summarized again before every answer, and one with 16,000 never.
+        """
+        given: _Compaction = {
+            **self._compaction,
+            **self._compaction_overrides.get(f"{model.provider}/{model.id}", {}),
+        }
+        settings: CompactionSettings = {
+            "enabled": self._compacts,
+            "reserveTokens": RESERVE_TOKENS,
+            "keepRecentTokens": KEEP_RECENT_TOKENS,
+            **given,
+        }
+        if window := model.context_window:
+            reserve = settings["reserveTokens"]
+            if "reserveTokens" not in given or reserve >= window:
+                settings["reserveTokens"] = min(reserve, window // 2)
+            settings["keepRecentTokens"] = min(
+                settings["keepRecentTokens"],
+                int(compaction_point(settings, window)) // 2,
+            )
+        return settings
 
     def known(self) -> list[Model]:
         return list(self._known.values())
@@ -428,6 +472,45 @@ def _count(value: object, where: str) -> int:
     if isinstance(value, int) and not isinstance(value, bool) and value > 0:
         return value
     raise SettingsError(f"{where} must be a whole number of tokens above zero.")
+
+
+class _Compaction(TypedDict, total=False):
+    """What the settings say about compaction, for all models or for one."""
+
+    reserveTokens: int
+    keepRecentTokens: int
+    thresholdPercent: float
+
+
+def _compaction(value: object, where: str) -> _Compaction:
+    settings = _object(value, where)
+    result: _Compaction = {}
+    for name in ("reserveTokens", "keepRecentTokens"):
+        if name in settings:
+            count = settings[name]
+            if isinstance(count, bool) or not isinstance(count, int) or count < 0:
+                raise SettingsError(
+                    f"{where}.{name} must be a whole number of tokens, zero or more."
+                )
+            result[name] = count
+    if "thresholdPercent" in settings:
+        percent = settings["thresholdPercent"]
+        if isinstance(percent, bool) or not (
+            isinstance(percent, int | float) and 0 < percent < 100
+        ):
+            raise SettingsError(
+                f"{where}.thresholdPercent must be a number above 0 and below 100, "
+                "such as 70."
+            )
+        result["thresholdPercent"] = percent
+    return result
+
+
+def compaction_point(settings: CompactionSettings, window: int) -> float:
+    """The conversation is compacted once it has more tokens than this."""
+    if "thresholdPercent" in settings:
+        return window * settings["thresholdPercent"] / 100
+    return window - settings["reserveTokens"]
 
 
 def _cost(value: object, where: str) -> ModelCost:
