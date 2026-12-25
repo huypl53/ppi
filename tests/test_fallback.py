@@ -525,3 +525,168 @@ def test_a_model_that_is_twice_in_the_list_is_tried_once(
     overloads(server, 6)
     assert run("-p", "Go").returncode == 1
     assert models_asked(server) == [FIRST, SECOND, THIRD]
+
+
+def without_key(settings: dict[str, Any], *models: str) -> None:
+    """The settings with the list `FIRST`, `nokey/<id>` for each of `models`, and
+    `THIRD`, and a provider `nokey` whose key is not in the environment."""
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        settings
+        | {
+            "extensions": [NAME],
+            "retry": {"maxRetries": 0},
+            "fallbackModels": [FIRST, *(f"nokey/{m}" for m in models), THIRD],
+            "providers": settings["providers"]
+            | {
+                "nokey": {
+                    "baseUrl": "http://127.0.0.1:1/v1",
+                    "apiKey": "$NO_SUCH_KEY",
+                    "models": [{"id": m} for m in models],
+                }
+            },
+        },
+    )
+
+
+def test_a_model_without_a_key_in_the_middle_is_left_out(
+    server: FakeServer, settings: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The reproduction of the issue: the model after the one without a key answers."""
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    without_key(settings, "m")
+    overloads(server, 1)
+    server.reply(*openai_reply("By the third"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "By the third\n"), result.stderr
+    assert "nokey/m" in result.stderr and "NO_SUCH_KEY" in result.stderr
+    assert "failed in" not in result.stderr
+    assert models_asked(server) == [FIRST, THIRD]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:error",
+        f"model_change:{THIRD}",
+        f"assistant:{THIRD}:stop",
+    ]
+
+
+def test_two_models_without_a_key_in_a_row_are_both_left_out(
+    server: FakeServer, settings: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    without_key(settings, "m", "n")
+    overloads(server, 1)
+    server.reply(*openai_reply("By the third"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "By the third\n"), result.stderr
+    # Both are named, each with the cause and the fix.
+    assert "nokey/m" in result.stderr and "nokey/n" in result.stderr
+    assert result.stderr.count("left out") == 2
+    assert result.stderr.count("NO_SUCH_KEY") == 2
+    assert models_asked(server) == [FIRST, THIRD]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:error",
+        f"model_change:{THIRD}",
+        f"assistant:{THIRD}:stop",
+    ]
+
+
+def test_a_model_without_a_key_at_the_end_ends_with_the_error(
+    server: FakeServer, settings: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    without_key(settings, "m")
+    path = Path.home() / ".ppi" / "settings.json"
+    put(
+        path,
+        json.loads(path.read_text("utf-8")) | {"fallbackModels": [FIRST, "nokey/m"]},
+    )
+    overloads(server, 1, "First is down")
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "nokey/m" in result.stderr and "NO_SUCH_KEY" in result.stderr
+    assert "error 529: First is down" in result.stderr
+    assert "failed in" not in result.stderr
+    assert models_asked(server) == [FIRST]
+    assert outline(saved()) == [f"model_change:{FIRST}", f"assistant:{FIRST}:error"]
+
+
+def test_nothing_is_said_of_a_model_without_a_key_when_no_model_fails(
+    server: FakeServer, settings: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    without_key(settings, "m")
+    server.reply(*openai_reply("Fine"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Fine\n"), result.stderr
+    assert "nokey" not in result.stderr
+    assert "left out" not in result.stderr
+    assert models_asked(server) == [FIRST]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:stop",
+    ]
+
+
+def test_the_terminal_tells_of_the_model_left_out_and_the_next_prompt_works(
+    server: FakeServer, settings: dict[str, Any], monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.delenv("NO_SUCH_KEY", raising=False)
+    without_key(settings, "m")
+    overloads(server, 1)
+    server.reply(*openai_reply("Done by the third"))
+    server.reply(*openai_reply("Still here"))
+    with terminal(PPI) as window:
+
+        def read_until(is_there: Callable[[str], bool], seconds: float) -> str:
+            limit = time.monotonic() + seconds
+            while not is_there(window.text):
+                window._read(max(limit - time.monotonic(), 0.01))
+                assert time.monotonic() < limit, window.text
+            return window.text
+
+        read_until(lambda text: "local/first" in text.rpartition("\n")[2], 10)
+        window.send("Hi")
+        text = read_until(
+            lambda text: (
+                "Done by the third" in text
+                and "Ctrl-C to" not in text.rpartition("\n")[2]
+            ),
+            30,
+        )
+        # The prompt came back, and no text of a failed extension is on the screen.
+        assert "nokey/m" in text and "NO_SUCH_KEY" in text, text
+        assert "failed in" not in text, text
+        window.send("More")
+        text = read_until(
+            lambda text: (
+                "Still here" in text and "Ctrl-C to" not in text.rpartition("\n")[2]
+            ),
+            30,
+        )
+        window.send("/quit")
+    assert "Still here" in text, text
+    assert models_asked(server) == [FIRST, THIRD, THIRD]
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:error",
+        f"model_change:{THIRD}",
+        f"assistant:{THIRD}:stop",
+        f"assistant:{THIRD}:stop",
+    ]
+
+
+def test_a_wrong_key_that_the_provider_refuses_still_does_not_switch(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """The second model has a key, but the provider refuses it: that is no outage."""
+    down(settings)
+    overloads(server, 4)
+    # The second model answers with 401: a wrong key.
+    server.reply(json.dumps({"error": {"message": "Bad key"}}), status=401)
+    server.reply(*openai_reply("WRONG"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 401: Bad key" in result.stderr
+    assert models_asked(server) == [FIRST] * 4 + [SECOND]

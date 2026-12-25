@@ -109,6 +109,7 @@ When the present model keeps failing, the work goes on with the next one in a li
 
 - `ppi` sends a request that failed only for now again, as [always](running.md#when-a-request-fails). If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. The new model gets its own retries, and so on down the list.
 - After the last model of the list, or with a model that is not in it, the run ends with the error, as without the extension.
+- A model of the list whose API key is missing cannot be asked. When the switch comes to it, you are told which model is left out and why, with the variable to set, and the one after it is tried. If no model of the rest can be used, the run ends with the error of the one that failed, as after the last of the list. Nothing is said of a model without a key while no model fails.
 - A model that was switched to stays until you choose another one. Going back by itself is not done, and neither is choosing by price or quota.
 - A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage.
 

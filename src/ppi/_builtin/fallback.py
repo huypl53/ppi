@@ -2,10 +2,13 @@
 
 A wrong key and a refused request are not switched: that is a mistake to fix, and not an
 outage. ppi tells the two apart, and sends a failed request again before the agent settles.
+A model of the list whose key is missing cannot be asked: it is left out with a warning,
+and the one after it is tried.
 """
 
 from ppi import (
     AgentSettled,
+    APIKeyError,
     BeforeAgentStartEvent,
     ExtensionAPI,
     ExtensionContext,
@@ -20,6 +23,7 @@ GO_ON = (
     "The model {failed} keeps failing, so the work goes on with {next}. "
     "Go on with the same task."
 )
+LEFT_OUT = f'"{SETTING}" names {{model}}, but it is left out: {{reason}}'
 
 
 def named(model: Model) -> str:
@@ -80,10 +84,18 @@ def extension(pi: ExtensionAPI) -> None:
         present = named(ctx.model)
         if "isOutage" not in event or present not in names:
             return
-        after = names.index(present) + 1
-        if after >= len(names):
+        # A model whose key is missing cannot be asked, so it is left out with a warning,
+        # and the one after it is tried. An outage is just when the list is needed.
+        for following in names[names.index(present) + 1 :]:
+            try:
+                pi.set_model(following)
+            except APIKeyError as error:
+                ctx.ui.notify(LEFT_OUT.format(model=following, reason=error), "warning")
+                continue
+            break
+        else:
+            # None of the rest can be used: the run ends with the error of the model
+            # that failed, as after the last of the list.
             return
-        following = names[after]
-        pi.set_model(following)
         ctx.ui.notify(f"{present} keeps failing. Going on with {following}.", "warning")
         pi.send_user_message(GO_ON.format(failed=present, next=following))
