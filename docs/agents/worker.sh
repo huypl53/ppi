@@ -26,6 +26,9 @@ profile='(version 1)
 (deny file-write* (subpath "/Users"))
 (allow file-write* (subpath (param "TREE")) (subpath (param "GIT")) (subpath (param "HOME")) (subpath (param "CACHE")))
 (deny file-write* (subpath (string-append (param "GIT") "/hooks")) (literal (string-append (param "GIT") "/config")))
+; `pkill -f ppi` once killed the worker of another round, three times.
+(deny signal)
+(allow signal (target same-sandbox))
 ; A tmux server that already runs would start commands outside of the sandbox.
 (deny file* (subpath (param "TMUX")))
 (deny network-outbound (subpath (param "TMUX")))'
