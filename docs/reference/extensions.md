@@ -177,7 +177,7 @@ A `path` is as the model wrote it: absolute, starting with `~/`, or relative to 
 
 ## Requests and changes
 
-- When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
+- When a request is sent again after a brief failure, extensions see another `agent_start`, with its `context` and `before_provider_request`, but no second `input` or `before_agent_start`. `agent_settled` comes once, at the very end. It has `isOutage` if the last request failed for now and no retry is left, but not after a wrong key or a refused request. The one exception is an abort after which the handlers of `turn_end` and `agent_end` use up the two seconds that all of them have.
 - What `context` and `before_provider_request` handlers change goes only into the request. What `message_end` returns takes the place of the message, in the session as well. The terminal has shown the text of an answer by then.
 - A `tool_call` handler sees the input with the changes of the extensions that were [loaded before its own](#where-they-are-found). A later one can still change it, and a gate is not asked again, so load the gate last. To be sure of what runs, let the gate replace the tool itself. The screen and the [audit](audit.md) show the input that really ran.
 - A gate sees the default values of a typed tool, but not those that JSON cannot hold, a `default_factory`, the defaults inside of a nested model, or what a tool with a raw JSON Schema does about missing arguments.

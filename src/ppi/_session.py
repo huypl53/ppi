@@ -69,6 +69,7 @@ from ppi._signal import CancelSignal
 from ppi._types import (
     AgentEvent,
     AgentMessage,
+    AgentSettled,
     AssistantMessage,
     AutoRetryEnd,
     BeforeAgentStartEvent,
@@ -455,6 +456,7 @@ class AgentSession:
         """Whether the conversation was compacted because the last request did not fit."""
         self._has_failed_to_compact = False
         """Whether a summary failed since the last prompt."""
+        self._is_outage = False
         self._retries = 0
         """How often the last request was sent again."""
         self._repeats: dict[str, object] | None = None
@@ -2117,6 +2119,7 @@ class AgentSession:
         self._is_active = True
         self._retries = 0
         self._repeats = None
+        self._is_outage = False
         self._has_failed_to_compact = False
         outcome = "done"
         try:
@@ -2140,7 +2143,10 @@ class AgentSession:
         if aborted and not self._signal.cancelled:
             # The end of the event loop reached the provider first.
             self._record_abort()
-        await self._tell({"type": "agent_settled", "aborted": aborted})
+        settled: AgentSettled = {"type": "agent_settled", "aborted": aborted}
+        if self._is_outage and not aborted:
+            settled["isOutage"] = True
+        await self._tell(settled)
         return aborted
 
     def _add_waiting(self, count: int | None = None) -> None:
@@ -2240,6 +2246,7 @@ class AgentSession:
             results: list[ToolResultMessage] = []
             assert answer["role"] == "assistant"
             can_retry = transient and self._retries < self._max_retries()
+            self._is_outage = transient and not can_retry
             failed = can_retry or answer["stopReason"] in ("error", "aborted")
             if self._retries and not can_retry and answer["stopReason"] != "error":
                 self._end_retries(answer)

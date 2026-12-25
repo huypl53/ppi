@@ -36,7 +36,7 @@ EXAMPLES = {
     "docs/packages.md": {"sh": 2, "text": 2, "toml": 1},
     "docs/sdk.md": {"python": 4},
     "docs/reference/audit.md": {"sh": 1},
-    "docs/reference/built-in-extensions.md": {"json": 2, "markdown": 1},
+    "docs/reference/built-in-extensions.md": {"json": 3, "markdown": 1},
     "docs/reference/child-sessions.md": {"python": 1},
     "docs/reference/extensions.md": {"python": 2},
     "docs/reference/running.md": {"sh": 1},

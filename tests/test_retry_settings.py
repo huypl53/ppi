@@ -139,7 +139,11 @@ async def test_one_retry_lets_the_second_failure_end_the_run(
             "finalError": last["errorMessage"],
         }
     ]
-    assert events[-1] == {"type": "agent_settled", "aborted": False}
+    assert events[-1] == {
+        "type": "agent_settled",
+        "aborted": False,
+        "isOutage": True,
+    }
 
 
 async def test_retries_can_be_turned_off(server: FakeServer) -> None:

@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has six extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard` and `builtin:presets`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has seven extensions of its own, `builtin:todo`, `builtin:subagent`, `builtin:background`, `builtin:trace`, `builtin:loop_guard`, `builtin:presets` and `builtin:fallback`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -95,6 +95,24 @@ When a job ends, the model gets a message with its number, its exit code and its
 - A message appears once it is complete, because the file has it only then. A page that you cannot see asks for nothing until you come back to it.
 - It ends with `ppi` and at `/reload`. A page that is still open says so, and keeps what it shows. `/trace` gives you a new address.
 - Without a prompt there is nothing to show yet, and with `--no-session` there never is.
+
+## Fallback
+
+When the present model keeps failing, the work goes on with the next one in a list that you give. The list is in order, and each name is `provider/model`, or the ID alone of a model that is known:
+
+```json
+{
+  "extensions": ["builtin:fallback"],
+  "fallbackModels": ["proxy/glm-5.3-flash", "proxy/claude-fable-5", "proxy/gpt-6-luna"]
+}
+```
+
+- `ppi` sends a request that failed only for now again, as [always](running.md#when-a-request-fails). If the last attempt fails too, the model is switched to the one after the present one in the list, you are told, and the agent goes on with the same work. The new model gets its own retries, and so on down the list.
+- After the last model of the list, or with a model that is not in it, the run ends with the error, as without the extension.
+- A model that was switched to stays until you choose another one. Going back by itself is not done, and neither is choosing by price or quota.
+- A wrong key, a refused request and an interrupt do not switch: that is a mistake to fix, and not an outage.
+
+How often `ppi` tries again is `retry.maxRetries` in the settings. A name in the list that is not known is an error at the start that names it, and **no request goes out** until you repair the settings and `/reload`. The user message that makes the next model go on is in the session.
 
 ## presets
 
