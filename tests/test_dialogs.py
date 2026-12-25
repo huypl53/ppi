@@ -640,12 +640,14 @@ def test_line_break_after_a_command_makes_a_message(
     server: FakeServer, asks: str
 ) -> None:
     commands = ["/help", "/compact", "/one"]
-    for _ in commands:
-        server.reply(*anthropic_reply("Fine"))
+    for command in commands:
+        server.reply(*anthropic_reply(f"Fine {command}"))
     with opened("-e", asks) as window:
         for command in commands:
             window.type(f"{command}\x0afoo\r")
             window.wait(f"> {command}\n  foo")
+            # The message is shown before it is sent.
+            window.wait(f"Fine {command}")
             window.wait_until_idle()
     assert asked(server) == [f"{command}\nfoo" for command in commands]
 
