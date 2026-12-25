@@ -25,7 +25,7 @@ from ppi._http import (
     with_arguments,
     with_block,
 )
-from ppi._models import Model, cost, output_limit
+from ppi._models import Model, cost, count, fields, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
@@ -451,13 +451,15 @@ def _is_item_id(id_: object, prefix: str) -> bool:
     )
 
 
-def _usage(raw: dict[str, Any], model: Model, tier: str | None = None) -> Usage:
-    details = raw.get("input_tokens_details") or {}
-    cache_read = details.get("cached_tokens") or 0
-    cache_write = details.get("cache_write_tokens") or 0
+def _usage(raw: object, model: Model, tier: str | None = None) -> Usage:
+    """A usage that is not an object reports nothing."""
+    source = fields(raw)
+    details = fields(source.get("input_tokens_details"))
+    cache_read = count(details.get("cached_tokens")) or 0
+    cache_write = count(details.get("cache_write_tokens")) or 0
     # As in chat completions, this count includes the cached tokens.
-    input_ = max(0, (raw.get("input_tokens") or 0) - cache_read - cache_write)
-    output = raw.get("output_tokens") or 0
+    input_ = max(0, (count(source.get("input_tokens")) or 0) - cache_read - cache_write)
+    output = count(source.get("output_tokens")) or 0
     prices = cost(model, input_, output, cache_read, cache_write)
     factor = TIER_PRICES.get(tier or "", 1)
     if factor > 1:
@@ -467,9 +469,11 @@ def _usage(raw: dict[str, Any], model: Model, tier: str | None = None) -> Usage:
         "output": output,
         "cacheRead": cache_read,
         "cacheWrite": cache_write,
-        "reasoning": (raw.get("output_tokens_details") or {}).get("reasoning_tokens")
+        "reasoning": count(
+            fields(source.get("output_tokens_details")).get("reasoning_tokens")
+        )
         or 0,
-        "totalTokens": raw.get("total_tokens") or 0,
+        "totalTokens": count(source.get("total_tokens")) or 0,
         "cost": {
             "input": prices["input"] * factor,
             "output": prices["output"] * factor,

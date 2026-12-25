@@ -25,7 +25,7 @@ from ppi._http import (
     stream_error,
     with_arguments,
 )
-from ppi._models import Model, cost, output_limit
+from ppi._models import Model, cost, count, fields, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
@@ -469,19 +469,25 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
     return result
 
 
-def _usage(raw: dict[str, Any], model: Model) -> Usage:
-    details = raw.get("prompt_tokens_details") or {}
+def _usage(raw: object, model: Model) -> Usage:
+    """A usage that is not an object reports nothing."""
+    source = fields(raw)
+    details = fields(source.get("prompt_tokens_details"))
     # DeepSeek and Moonshot, among others, have their own places for it.
     places = (
         details.get("cached_tokens"),
-        raw.get("prompt_cache_hit_tokens"),
-        raw.get("cached_tokens"),
+        source.get("prompt_cache_hit_tokens"),
+        source.get("cached_tokens"),
     )
-    cache_read = next((count for count in places if count is not None), 0)
-    cache_write = details.get("cache_write_tokens") or 0
+    cache_read = next(
+        (found for place in places if (found := count(place)) is not None), 0
+    )
+    cache_write = count(details.get("cache_write_tokens")) or 0
     # Unlike Anthropic's, this count includes the cached tokens.
-    input_ = max(0, (raw.get("prompt_tokens") or 0) - cache_read - cache_write)
-    output = raw.get("completion_tokens") or 0
+    input_ = max(
+        0, (count(source.get("prompt_tokens")) or 0) - cache_read - cache_write
+    )
+    output = count(source.get("completion_tokens")) or 0
     return {
         "input": input_,
         "output": output,

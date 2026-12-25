@@ -3,7 +3,7 @@
 import asyncio
 import os
 import time
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Mapping
 from contextlib import aclosing
 from typing import Any, Literal
 
@@ -25,7 +25,7 @@ from ppi._http import (
     with_arguments,
     with_block,
 )
-from ppi._models import Model, cost, output_limit
+from ppi._models import Model, cost, count, fields, output_limit
 from ppi._types import (
     AssistantMessage,
     Message,
@@ -71,7 +71,7 @@ async def stream(
     tool_input: dict[int, list[str]] = {}
     """The JSON text of each open tool call, by its position in the content."""
     try:
-        usage: dict[str, int | None] = {}
+        usage: dict[str, int] = {}
         async with aclosing(
             _events(client, key, model, level, messages, prepare)
         ) as replies:
@@ -79,7 +79,7 @@ async def stream(
             async for event in replies:
                 kind = event["type"]
                 if kind == "message_start":
-                    usage |= event["message"].get("usage") or {}
+                    usage |= _counts(event["message"].get("usage"))
                     message = {
                         **message,
                         "responseId": event["message"]["id"],
@@ -127,9 +127,7 @@ async def stream(
                     is_complete = True
                 elif kind == "message_delta":
                     # Counts are cumulative, and null where nothing new is known.
-                    for name, count in (event.get("usage") or {}).items():
-                        if count is not None:
-                            usage[name] = count
+                    usage |= _counts(event.get("usage"))
                     message = {**message, "usage": _usage(usage, model)}
                     if event["delta"].get("stop_reason"):
                         reason = _stop_reason(event["delta"])
@@ -361,11 +359,34 @@ def _to_anthropic(
     return result
 
 
-def _usage(raw: dict[str, int | None], model: Model) -> Usage:
-    input_ = raw.get("input_tokens") or 0
-    output = raw.get("output_tokens") or 0
-    cache_read = raw.get("cache_read_input_tokens") or 0
-    cache_write = raw.get("cache_creation_input_tokens") or 0
+NAMES = (
+    "input_tokens",
+    "output_tokens",
+    "cache_read_input_tokens",
+    "cache_creation_input_tokens",
+)
+"""Where Anthropic puts the counts, and the only ones ppi reads."""
+
+
+def _counts(raw: object) -> dict[str, int]:
+    """The counts of a usage object. One that is not an object reports none.
+
+    Anthropic sends null where nothing new is known, so those are left out: the reply
+    adds to what came before.
+    """
+    source = fields(raw)
+    return {
+        name: reported
+        for name in NAMES
+        if (reported := count(source.get(name))) is not None
+    }
+
+
+def _usage(raw: Mapping[str, int], model: Model) -> Usage:
+    input_ = raw.get("input_tokens", 0)
+    output = raw.get("output_tokens", 0)
+    cache_read = raw.get("cache_read_input_tokens", 0)
+    cache_write = raw.get("cache_creation_input_tokens", 0)
     return {
         "input": input_,
         "output": output,

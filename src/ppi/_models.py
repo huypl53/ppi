@@ -623,6 +623,25 @@ def cost(
     }
 
 
+def count(value: object) -> int | None:
+    """A number of tokens as a provider reports it, or None if it cannot be one.
+
+    The counts are only for the display, the cost and compaction, so an odd one must not
+    cost the answer. Some servers send them as text.
+    """
+    if isinstance(value, str) and value.isdecimal() and len(value) <= 15:
+        value = int(value)
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        return None
+    # Beyond the limit, the cost could not be computed. NaN is not within it either.
+    return int(value) if 0 <= value < 1e15 and value == int(value) else None
+
+
+def fields(value: object) -> Mapping[str, object]:
+    """Those of an object that a provider sent, or none if it is something else."""
+    return value if isinstance(value, Mapping) else {}
+
+
 def check_level(level: object) -> None:
     levels = get_args(ThinkingLevel)
     if level not in (None, *levels):

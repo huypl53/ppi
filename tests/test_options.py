@@ -227,16 +227,21 @@ def test_json_mode_reports_failures_on_stderr(
     assert "Set the ANTHROPIC_API_KEY" in result.stderr
 
 
-def test_json_mode_refuses_numbers_that_json_cannot_hold(
+def test_json_mode_holds_no_number_that_json_cannot_hold(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:
+    """A count that is not a number counts as not reported (#56), so the answer is
+    kept and nothing that JSON cannot hold reaches stdout or the session."""
     usage = {"prompt_tokens": 1, "completion_tokens": float("nan")}
     server.reply(openai_chunk({"content": "Hi"}, "stop", usage=usage))
     result = run("--mode", "json", "--model", "local/m", "Go")
-    assert result.returncode == 1
-    assert "usage that is not a number" in result.stderr
-    assert parsed(result.stdout)
-    assert saved()
+    assert result.returncode == 0
+    assert "usage that is not a number" not in result.stderr
+    answer = parsed(result.stdout)[-2]["messages"][-1]
+    assert (answer["stopReason"], answer["content"][0]["text"]) == ("stop", "Hi")
+    assert (answer["usage"]["input"], answer["usage"]["output"]) == (1, 0)
+    [entry] = saved()[-1:]
+    assert entry["message"]["usage"] == answer["usage"]
 
 
 def test_json_mode_tells_of_an_interrupt(server: FakeServer) -> None:
