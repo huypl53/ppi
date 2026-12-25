@@ -39,6 +39,8 @@ The report says where to look. It proves nothing.
 
 If it fails, write what you saw into a file and give it to `worker.sh` as the third argument, twice at most. Then split the issue, or change the model.
 
+A round that only looks for defects (#41) needs step 4 most of all, because "all scenes pass" cannot be seen red. Put this into its issue: each scene has an `assert` for every promise, and one that what should be running at that moment does run. Then read the scenes, and play again those where features meet. The scenes of #41 only printed: its sub-agent had ended before the `/reload` that should have stopped it, and an endless loop was missed.
+
 ## Read the transcript
 
 The transcript shows what the worker does not report: what `ppi` and its rules cost it. Read it once after about twenty tool calls, while a defect that wastes the round can still be stopped, and in full when the round ends. Begin with how it used its tools:

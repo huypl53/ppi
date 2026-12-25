@@ -8,7 +8,7 @@ They use only the public API, so yours can do the same. To change one, copy its 
 
 ## Loop guard
 
-A model that is stuck repeats the same tool call. The guard watches for one that is the same tool with the same input and the same result as the call before it, with no successful `edit` or `write` in between. The third call in a row that repeats one is blocked, and the model gets the reason instead of the result: what it repeated and how often. If the model makes that blocked call again in two more answers, the run is stopped and you are told why. Blocked calls are recorded in the session [like any other](audit.md). A prompt of the user starts the count again.
+A model that is stuck repeats the same tool call. The guard watches for one that is the same tool with the same input and the same result as the call before it, with no successful `edit` or `write` in between. The third call in a row that repeats one is blocked, and the model gets the reason instead of the result: what it repeated and how often. If the model makes that blocked call again in two more answers, the run is stopped and you are told why. Blocked calls are recorded in the session [like any other](audit.md). A message of the user, or of an extension, such as the end of a [background job](#background-jobs), starts the count again.
 
 "loopGuardLimit" in the settings changes the three. It is a whole number of at least two:
 

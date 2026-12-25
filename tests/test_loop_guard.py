@@ -15,7 +15,7 @@ from test_builtin import entries, put, results, settings
 from test_cli import run
 from test_interactive import opened
 
-from ppi import AgentSession, create_agent_session
+from ppi import AgentSession, ExtensionAPI, create_agent_session
 
 NAME = "builtin:loop_guard"
 CALL = ("bash", {"command": "echo -n hi; echo"})
@@ -182,6 +182,26 @@ async def test_a_message_of_an_extension_after_a_stop_does_not_block_for_good(
     assert told == [RESULT]
     assert said(again) == "Fine"
     assert answer(again)["stopReason"] == "stop"
+
+
+async def test_a_loop_after_an_extension_woke_the_model_is_stopped_too(
+    server: FakeServer,
+) -> None:
+    """Such as the end of a background job, after which its output is another one."""
+    waker: list[ExtensionAPI] = []
+    for _ in range(4 * STOPPING):
+        tools(server, CALL)
+    async with await create_agent_session(extensions=[waker.append, NAME]) as session:
+        await session.prompt("Go")
+        assert len(server.requests) == STOPPING
+        waker[0].send_message(
+            {"customType": "news", "content": "The job ended", "display": False},
+            trigger_turn=True,
+        )
+        await session.wait_for_idle()
+        assert len(server.requests) == 2 * STOPPING
+        ran = [text for text in results(session) if text == RESULT]
+        assert len(ran) == 4
 
 
 # What does not count

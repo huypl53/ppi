@@ -1,8 +1,9 @@
 """Stop a model that repeats the same tool call without getting anywhere.
 
 A repetition is the same tool with the same input and the same result, with no
-successful `edit` or `write` in between. A prompt of the user starts the count again.
-What is blocked is recorded by `ppi.audit` with its reason, as for every extension.
+successful `edit` or `write` in between. A message of the user or of an extension starts
+the count again. What is blocked is recorded by `ppi.audit` with its reason, as for every
+extension.
 """
 
 import json
@@ -11,7 +12,7 @@ from dataclasses import dataclass
 from ppi import (
     ExtensionAPI,
     ExtensionContext,
-    InputEvent,
+    MessageEnd,
     SettingsError,
     ToolCallDecision,
     ToolCallEvent,
@@ -47,7 +48,6 @@ class Streak:
     result: str = ""
     count: int = 0
     blocked: int = 0
-    stopped: bool = False
     fresh: bool = True
 
 
@@ -60,10 +60,13 @@ def extension(pi: ExtensionAPI) -> None:
             f"not {limit!r}."
         )
 
-    @pi.on("input")
-    def _(_: InputEvent, __: ExtensionContext) -> None:
+    @pi.on("message_end")
+    def _(event: MessageEnd, _: ExtensionContext) -> None:
         nonlocal streak
-        streak = Streak()
+        # Something new, such as the end of a background job, so the same call can bring
+        # another result now. If it does not, the count has to be able to stop it again.
+        if event["message"]["role"] in ("user", "custom"):
+            streak = Streak()
 
     @pi.on("tool_call")
     def _(event: ToolCallEvent, ctx: ExtensionContext) -> ToolCallDecision | None:
@@ -83,12 +86,10 @@ def extension(pi: ExtensionAPI) -> None:
             # that the model repeats the call, not one each.
             streak.fresh = False
             streak.count = count
-            if not streak.stopped:
-                streak.blocked += 1
-                if streak.blocked > BLOCKS:
-                    ctx.abort()
-                    ctx.ui.notify(STOPPED.format(what=what), "warning")
-                    streak.stopped = True
+            streak.blocked += 1
+            if streak.blocked > BLOCKS:
+                ctx.abort()
+                ctx.ui.notify(STOPPED.format(what=what), "warning")
         return {"block": True, "reason": WHY.format(what=what, when=which(count))}
 
     @pi.on("turn_start")
