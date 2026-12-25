@@ -52,7 +52,7 @@ from ppi._extensions import (
     owned,
 )
 from ppi._guidance import Guidance
-from ppi._http import ReplyEnd
+from ppi._http import ReplyEnd, is_cut_off
 from ppi._models import (
     Model,
     Models,
@@ -2653,9 +2653,11 @@ class AgentSession:
             available = ", ".join(self._tools) or "(none)"
             raise ToolError(f"Tool {name} not found. Available tools: {available}")
         if "argumentsError" in call:
-            raise ToolError(
-                f'Invalid arguments for tool "{name}": {call["argumentsError"]}'
-            )
+            error = call["argumentsError"]
+            # A cut-off call says so itself; the heading below would blame the quotes.
+            if is_cut_off(call):
+                raise ToolError(f'Tool call "{name}" was not executed. {error}')
+            raise ToolError(f'Invalid arguments for tool "{name}": {error}')
         return tool
 
 
