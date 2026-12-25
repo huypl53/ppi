@@ -40,9 +40,11 @@ def was_retried(branch: list[dict[str, object]]) -> bool:
         match entry:
             case {"type": "message", "message": {"role": "user"}}:
                 return False
-            case {"customType": "ppi.audit", "data": {"kind": kind}}:
+            case {"customType": "ppi.audit", "data": {"kind": kind, "cause": cause}}:
                 # Not as a pattern: a bare name there would capture, and match any kind.
-                return kind == RETRIED
+                # An answer that did not fit is sent again after a compaction, which is
+                # no outage: another model would get the same long conversation.
+                return kind == RETRIED and cause == "failed"
     return False
 
 

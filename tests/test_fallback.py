@@ -395,3 +395,26 @@ def test_the_terminal_tells_of_the_switch_and_goes_on(
         f"model_change:{SECOND}",
         f"assistant:{SECOND}:stop",
     ]
+
+
+def test_an_answer_that_does_not_fit_is_not_switched(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """A compaction makes ppi send the request again, which is no outage."""
+    down(settings)
+    too_long = json.dumps(
+        {"error": {"message": "prompt is too long", "type": "context_length_exceeded"}}
+    )
+    server.reply(*openai_reply("One"))
+    server.reply(too_long, status=400)
+    server.reply(*openai_reply("Summary"))
+    server.reply(too_long, status=400)
+    assert run("-p", "Hi").returncode == 0
+    result = run("-c", "-p", "More")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 400: prompt is too long" in result.stderr
+    assert models_asked(server) == [FIRST] * 4
+    assert "compaction" in [e["type"] for e in read(saved())]
+    assert [e["modelId"] for e in read(saved()) if e["type"] == "model_change"] == [
+        FIRST
+    ]
