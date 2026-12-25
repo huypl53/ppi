@@ -9,29 +9,31 @@ Take an issue that is `ready-for-agent` and has an _Acceptance_ section: command
 ```sh
 n=27
 git worktree add -b "round-$n" "../ppi-round-$n"
-rules=$(cat docs/agents/self-improvement.md)
-cd "../ppi-round-$n" && ppi -p --name "round-$n" --model proxy/claude-fable-5 --thinking low \
-  --append-system-prompt "$rules" "Do the round for issue #$n." < /dev/null
+docs/agents/worker.sh "$n" claude-fable-5
 ```
 
-The local proxy cuts an answer off after about three minutes and still calls it complete. More thinking than `low` runs into that on a large issue.
+[`worker.sh`](worker.sh) runs the installed `ppi`, so the worker cannot break itself while it edits, in a sandbox of macOS: it can write only to its worktree, git, a home of its own in `../ppi-homes/$n`, and temporary directories. Always start a worker with it. Without a sandbox, one of seven workers deleted the real `~/.ppi`, although its rules named it. Git has to stay writable, so run `git bundle create` to a directory beside the worktrees before a round.
 
-`ppi` is the installed version, so the worker cannot break itself while it edits. The rules come from the main checkout, so it cannot edit them either.
+Thinking stays at `low`, because the local proxy cuts an answer off after about three minutes and still calls it complete. After an answer without a `RESULT`, the script lets the worker go on, three times at most.
 
-In Claude Code, run this as a background command (`run_in_background`): its end wakes the session, which then verifies. Without a `RESULT` in its output the worker did not finish, whatever the exit status is, so read the end of its session before you start again. `ppi` is no sandbox: the worker has the rights of the user and can read the key.
+In Claude Code, run this as a background command (`run_in_background`): its end wakes the session, which then verifies. Without a `RESULT` in its output the worker did not finish, whatever the exit status is, so read the end of its session before you start again. The sandbox does not hide anything: the worker can read the key.
+
+### Sub-agents of Claude Code
+
+They work beside `ppi` where speed counts more than what a round shows about `ppi`: issues that block others, changes to the core, and rounds that failed twice. At least one worker of each batch is `ppi`, since only its transcript shows how `ppi` fares. A sub-agent is not in the sandbox, so its prompt says where it may write and delete. It gets no key, reports in the same form, and is verified in the same way: who wrote a change does not accept it.
 
 ## Verify
 
 The report says where to look. It proves nothing.
 
 1. **Transcript**: read the session of every round, also of one that is `blocked` or stopped early, as described [below](#read-the-transcript).
-2. **Boundaries**: `git diff --stat v1...round-$n`, and that `~/.ppi/sessions` has no session of a test of the worker. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
+2. **Boundaries**: `git diff --stat v1...round-$n`, and that the rest of the worktrees is as before. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
 3. **Red**: run the scenario of the issue, not of the report, on `v1`. It must fail.
 4. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen.
 5. **Diff**: read all of it, for what the scenario does not reach.
 6. **Findings**: reproduce each one, from the report and from the transcript, in a temporary home. File those that reproduce as [issues](issue-tracker.md) with `bug` and `needs-triage`, after a search for duplicates. The repository is public, so leave out keys, private paths and conversations. Make one `ready-for-agent` once its behaviour is decided and it has an _Acceptance_ section.
 
-If it fails, start the worker again with `--session <its session.jsonl>`, the same `--append-system-prompt` and what you saw, twice at most. Then split the issue, or change the model.
+If it fails, write what you saw into a file and give it to `worker.sh` as the third argument, twice at most. Then split the issue, or change the model.
 
 ## Read the transcript
 
