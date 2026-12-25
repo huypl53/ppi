@@ -1,13 +1,15 @@
 """The built-in extension `fallback`: go on with another model when one keeps failing."""
 
 import json
+import signal
+import subprocess
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fake_server import FakeServer, openai_call, openai_reply, openai_tools
 from test_builtin import put
-from test_cli import run
+from test_cli import PPI, run
 from test_sessions import read
 
 NAME = "builtin:fallback"
@@ -185,3 +187,51 @@ def test_a_tool_that_ran_does_not_run_again(
         f"assistant:{SECOND}:stop",
     ]
     assert models_asked(server).count(SECOND) == 1
+
+
+def test_a_name_that_is_not_known_is_named_at_the_start(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """The issue asks for an error that stops `ppi`, which the public API cannot do:
+    a model can only be looked up in a handler, and a handler that fails is reported
+    while the agent goes on. See the finding in the report of round 29."""
+    put(
+        Path.home() / ".ppi" / "settings.json",
+        settings | {"extensions": [NAME], "fallbackModels": ["first", "nonsense"]},
+    )
+    server.reply(*openai_reply("Fine"))
+    result = run("-p", "Hi")
+    assert "builtin:fallback" in result.stderr
+    assert "Model 'nonsense' is not known" in result.stderr
+    assert models_asked(server) == [FIRST]
+
+
+def test_ctrl_c_during_the_wait_switches_nothing(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    server.reply(OVERLOADED, status=529)
+    server.reply(*openai_reply("Fine"))
+    with subprocess.Popen(
+        [PPI, "-p", "Hi"],
+        stdout=subprocess.PIPE,
+        stderr=subprocess.PIPE,
+        preexec_fn=lambda: signal.signal(signal.SIGINT, signal.SIG_DFL),
+    ) as process:
+        assert process.stderr
+        # Read only until the notice, or the wait is over before the signal is sent.
+        for _ in range(4):
+            line = process.stderr.readline()
+            if b"Retrying in 2 s (1 of 3)" in line:
+                break
+        else:
+            pytest.fail(f"no retry notice in {line!r}")
+        process.send_signal(signal.SIGINT)
+        out, _ = process.communicate(timeout=10)
+    assert (out, process.returncode) == (b"", -signal.SIGINT)
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:error",
+        f"assistant:{FIRST}:aborted",
+    ]
+    assert models_asked(server) == [FIRST]
