@@ -517,6 +517,11 @@ class _Output:
             self.delete()
             self._fail(error)
 
+    @property
+    def saved_to(self) -> str | None:
+        """Where the whole output is, once there was too much to keep."""
+        return self._saved.removeprefix("Full output: ") if self._file else None  # ty: ignore[missing-union-attribute]
+
     def delete(self) -> None:
         """Delete the full copy, if there is one."""
         if self._file and self._saved:
