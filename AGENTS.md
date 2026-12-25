@@ -14,7 +14,7 @@ You are working on `ppi`, a small terminal coding agent in Python. It ports the 
 - An error message names the actual cause and how to fix it.
 - Give a reason in the commit message when adding a dependency.
 - When a term or decision changes, update `GLOSSARY.md` or `docs/adr/` in the same change.
-- Before you finish, make this pass: `uv run ruff check && uv run ruff format --check && uv run ty check && uv run pytest`
+- Before you finish, make this pass: `uv run ruff check && uv run ruff format --check && uv run ty check`, and `uv run pytest` with the test files that your change can affect. CI runs the whole suite, which takes minutes: after a push, wait for it and fix what fails.
 
 ## Agent skills
 

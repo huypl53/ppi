@@ -12,7 +12,6 @@ from typing import Any
 
 import pytest
 from fake_server import (
-    MESSAGE_START,
     Barrier,
     FakeServer,
     anthropic_reply,
@@ -527,7 +526,9 @@ def test_copy_stays_once_the_prompt_is_part_of_it(
     server: FakeServer, tmp_path: Path
 ) -> None:
     source = write(tmp_path / "pi.jsonl", user("Hi"), answer(text("Hello")))
-    server.reply(MESSAGE_START)
+    # Unlike a broken connection, this is not tried again.
+    error = {"type": "error", "error": {"type": "authentication_error"}}
+    server.reply(json.dumps(error), status=401)
     failed = run("--import", str(source), "-p", "Go on")
     assert failed.returncode == 1
     (info,) = list_sessions()

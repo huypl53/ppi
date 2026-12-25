@@ -536,7 +536,7 @@ async def test_background_process_outlives_its_command(
 
 
 SERVER = """
-import http.server, threading
+import http.server, socketserver, threading
 
 class Handler(http.server.BaseHTTPRequestHandler):
     def do_GET(self):
@@ -544,10 +544,11 @@ class Handler(http.server.BaseHTTPRequestHandler):
         self.end_headers()
         self.wfile.write(b"pong\\n")
 
-server = http.server.HTTPServer(("127.0.0.1", 0), Handler)
+# Unlike an HTTPServer, it does not look up the name of the computer.
+server = socketserver.TCPServer(("127.0.0.1", 0), Handler)
 threading.Timer(60, server.shutdown).start()
 with open("port", "w") as port:
-    print(server.server_port, file=port)
+    print(server.server_address[1], file=port)
 server.serve_forever()
 """
 
@@ -561,7 +562,7 @@ def test_command_starts_a_server_and_uses_it_in_the_next_call(
     use = "curl -sS http://127.0.0.1:$(cat url)"
     server.reply(
         *anthropic_tools(
-            ("bash", {"command": start + "echo $port > url", "timeout": 10})
+            ("bash", {"command": start + "echo $port > url", "timeout": 30})
         )
     )
     server.reply(*anthropic_tools(("bash", {"command": use})))
@@ -575,7 +576,8 @@ def test_command_starts_a_server_and_uses_it_in_the_next_call(
         for entry in entries
         if (message := entry.get("message")) and message["role"] == "toolResult"
     ]
-    assert results == [("(no output)", False), ("pong\n", False)]
+    log = (project / "log").read_text("utf-8")
+    assert results == [("(no output)", False), ("pong\n", False)], log
     # Still there after ppi has ended.
     port = (project / "url").read_text(encoding="utf-8").strip()
     assert httpx.get(f"http://127.0.0.1:{port}").text == "pong\n"

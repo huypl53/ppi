@@ -5,7 +5,10 @@ import hashlib
 import re
 from collections.abc import Iterator, Mapping
 from importlib.metadata import Distribution, PackageNotFoundError, distribution
+from importlib.util import cache_from_source
 from pathlib import Path
+from py_compile import PycInvalidationMode, compile
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
 SOURCES = Path(__file__).parent.parent / "src"
@@ -68,11 +71,14 @@ def put_package(
 def dependency_wheels(folder: Path) -> None:
     """The dependencies of ppi, for the Python that runs the tests."""
     for dist in _dependencies("ppi-agent", set()):
-        wheel_again(folder, dist)
+        wheel_again(folder, dist, compiled=True)
 
 
-def wheel_again(folder: Path, dist: Distribution) -> None:
-    """The wheel that this was installed from."""
+def wheel_again(folder: Path, dist: Distribution, *, compiled: bool = False) -> None:
+    """The wheel that this was installed from.
+
+    With `compiled`, Python does not compile it again in every new environment.
+    """
     info = _info(dist)
     name = info.removesuffix(".dist-info")
     generated = {script.name for script in dist.entry_points}
@@ -85,10 +91,22 @@ def wheel_again(folder: Path, dist: Distribution) -> None:
         else:
             continue
         if _is_part(target):
-            files[target] = Path(str(file.locate())).read_bytes()
+            source = Path(str(file.locate()))
+            files[target] = source.read_bytes()
+            if compiled and source.suffix == ".py":
+                files[cache_from_source(target)] = _compiled(source, target)
     tag = re.search(r"^Tag: (.+)$", files[f"{info}/WHEEL"].decode(), re.MULTILINE)
     assert tag
     write_wheel(folder, name, tag[1], files)
+
+
+def _compiled(source: Path, name: str) -> bytes:
+    with TemporaryDirectory() as folder:
+        # Valid whatever time the installation gives to the source.
+        mode = PycInvalidationMode.UNCHECKED_HASH
+        path = compile(str(source), f"{folder}/pyc", name, True, invalidation_mode=mode)
+        assert path
+        return Path(path).read_bytes()
 
 
 def agent_wheel(folder: Path, version: str, needs: str = "") -> Path:

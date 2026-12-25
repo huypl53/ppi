@@ -1,6 +1,7 @@
 import fcntl
 import json
 import os
+import shutil
 import signal
 import stat
 import subprocess
@@ -256,41 +257,34 @@ def test_other_settings_their_link_and_permissions_are_kept(
     assert "é" in dotfile.read_text("utf-8")
 
 
-@pytest.mark.parametrize(
-    ("changes", "reason"),
-    [
-        ({"needs": '"greeting>=2"'}, "greeting"),
-        ({"needs": '"pydantic<2"'}, "ppi-agent"),
-        ({"code": "import missing_module"}, "No module named 'missing_module'"),
-        ({"code": "raise SystemExit(0)"}, "SystemExit"),
-        ({"code": "import os; os._exit(0)"}, "ended the process"),
-        ({"code": "extension = 1"}, "is not a function"),
-        ({"entry": ""}, "ppi.extensions"),
-        ({"entry": ENTRY + 'bad = "missing_module:extension"'}, "bad/pyproject.toml"),
-        ({"entry": ENTRY + 'bad = "bad:missing"'}, "bad/pyproject.toml"),
-        ({"code": "def broken("}, "SyntaxError: '(' was never closed (__init__.py"),
-        ({"name": "bad#"}, "Rename the directory"),
-    ],
-)
 def test_a_failed_install_changes_nothing(
-    server: FakeServer,
-    tmp_path: Path,
-    ppi_home: Path,
-    changes: dict[str, str],
-    reason: str,
+    server: FakeServer, tmp_path: Path, ppi_home: Path
 ) -> None:
     installed(make_package(tmp_path / "good", "good", needs='"greeting<2"'))
     before = (ppi_home / "settings.json").read_bytes()
     folders = sorted((ppi_home / "packages").iterdir())
-    result = install(
-        make_package(tmp_path / changes.pop("name", "bad"), "bad", **changes)
-    )
-    assert (result.returncode, result.stdout) == (1, "")
-    assert reason in result.stderr
-    assert "Nothing was changed" in result.stderr
-    assert "Traceback" not in result.stderr
-    assert (ppi_home / "settings.json").read_bytes() == before
-    assert sorted((ppi_home / "packages").iterdir()) == folders
+
+    def fails(reason: str, folder: str = "bad", **changes: str) -> None:
+        shutil.rmtree(tmp_path / "bad", ignore_errors=True)
+        result = install(make_package(tmp_path / folder, "bad", **changes))
+        assert (result.returncode, result.stdout) == (1, ""), reason
+        assert reason in result.stderr
+        assert "Nothing was changed" in result.stderr
+        assert "Traceback" not in result.stderr
+        assert (ppi_home / "settings.json").read_bytes() == before, reason
+        assert sorted((ppi_home / "packages").iterdir()) == folders, reason
+
+    fails("greeting", needs='"greeting>=2"')
+    fails("ppi-agent", needs='"pydantic<2"')
+    fails("No module named 'missing_module'", code="import missing_module")
+    fails("SystemExit", code="raise SystemExit(0)")
+    fails("ended the process", code="import os; os._exit(0)")
+    fails("is not a function", code="extension = 1")
+    fails("ppi.extensions", entry="")
+    fails("bad/pyproject.toml", entry=ENTRY + 'bad = "missing_module:extension"')
+    fails("bad/pyproject.toml", entry=ENTRY + 'bad = "bad:missing"')
+    fails("SyntaxError: '(' was never closed (__init__.py", code="def broken(")
+    fails("Rename the directory", folder="bad#")
     assert use(server, "good") == "from good"
 
 
