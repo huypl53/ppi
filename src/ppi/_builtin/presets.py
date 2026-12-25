@@ -81,27 +81,27 @@ def extension(pi: ExtensionAPI) -> None:
     pi.register_flag(FLAG, type=str, description="start with this preset")
     presets = read(pi.get_settings())
 
-    def checked(name: str) -> tuple[str, ThinkingLevel]:
-        """The preset, once all providers are known. Raises a Preset that names it."""
+    def checked(name: str, models: ModelRegistry) -> tuple[str, ThinkingLevel]:
+        """The preset, once all providers are known. Raises a Preset that names it.
+
+        An extension can add a provider, so this needs the models of a context.
+        """
         model, level = presets[name]
         try:
-            ctx_models.find(model)
+            models.find(model)
         except ModelNotFoundError as error:
             raise Preset(name, f"cannot be used: {error}") from None
         return model, level
 
-    ctx_models: ModelRegistry = None  # type: ignore[assignment]
-    """Known from `session_start` on, when the models of all extensions are there."""
-
-    def apply(name: str) -> None:
-        """Switch to a preset. It is recorded by the session, with this extension."""
+    def apply(name: str, ctx: ExtensionContext) -> None:
+        """Switch to a preset. The session records it, with this extension."""
         if name not in presets:
             raise Preset(
                 name,
                 "is not in the settings. Choose from: "
                 f"{', '.join(presets) or '(none)'}",
             )
-        model, level = checked(name)
+        model, level = checked(name, ctx.models)
         pi.set_model(model)
         pi.set_thinking_level(level)
 
@@ -110,21 +110,18 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("session_start")
     def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
-        nonlocal ctx_models
-        ctx_models = ctx.models
         # Every one, so that a typo is found before the user counts on a preset.
         broken[:] = []
         for name in presets:
             try:
-                checked(name)
+                checked(name, ctx.models)
             except Preset as error:
                 broken.append(error)
         for error in broken:
             ctx.ui.notify(str(error), "warning")
-        if not broken:
-            chosen = pi.get_flag(FLAG)
-            if chosen is not None:
-                apply(str(chosen))
+        chosen = pi.get_flag(FLAG)
+        if chosen is not None and not broken:
+            apply(str(chosen), ctx)
 
     @pi.on("before_agent_start")
     def refuse(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
@@ -141,7 +138,7 @@ def extension(pi: ExtensionAPI) -> None:
         """Switch the model and thinking level together, as a preset in the settings"""
         name = arguments.strip()
         if name:
-            apply(name)
+            apply(name, ctx)
             model, level = presets[name]
             ctx.ui.notify(f"Now using {name}: {model}, thinking {level}.")
             return

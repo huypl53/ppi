@@ -244,8 +244,11 @@ def test_in_a_conversation_the_command_switches_for_the_next_message(
             """
 
             def is_there() -> bool:
-                holds = wanted if callable(wanted) else lambda text: wanted in text
-                return holds(window.text) and (busy or "Ctrl-C to" not in window.text)
+                text = window.text
+                is_shown = (
+                    wanted(text) if not isinstance(wanted, str) else wanted in text
+                )
+                return is_shown and (busy or "Ctrl-C to" not in text)
 
             limit = time.monotonic() + 10
             while not is_there():
