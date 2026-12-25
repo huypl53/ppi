@@ -122,7 +122,7 @@ def extension(pi: ExtensionAPI) -> None:
         command = str(arguments.get("command", ""))
         if not command.strip():
             raise ValueError("The command is empty. Say what job_start has to run.")
-        job = await start(command, ctx.cwd, jobs, limit, next(numbers), ended)
+        job = await start(pi, command, ctx.cwd, jobs, limit, next(numbers), ended)
         start_watching()
         show(job, "started")
         ctx.progress(f"{label(job)} started")
@@ -132,7 +132,7 @@ def extension(pi: ExtensionAPI) -> None:
         """Tell the model of the end of a job, also after the tools of a reply."""
         nonlocal watcher
         if watcher is None:
-            watcher = pi._host.start(pi, watch())
+            watcher = asyncio.create_task(watch())
 
     async def job_output(arguments: dict[str, object], ctx: ToolContext) -> str:
         """Show what a background job has written so far."""
@@ -210,7 +210,7 @@ def extension(pi: ExtensionAPI) -> None:
             watcher.cancel()
         running = [job for job in jobs if job.status == "running"]
         for job in running:
-            job.stop._set()
+            job.stop.set()
         if running:
             await asyncio.wait([job.work for job in running if job.work])
         for job in running:

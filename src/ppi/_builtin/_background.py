@@ -1,6 +1,8 @@
-"""Runs one command in the background, with the output and the end that the model sees.
+"""One command that runs in the background, and what is kept of it.
 
-Kept apart from the tool so that tests can follow a job without a session.
+Kept apart from the extension so that tests can follow a job without a session. It runs
+through the `exec` of the public API, so that what the permission of a project covers is
+decided in one place, and so that a command of a job is ended the way `exec` ends one.
 """
 
 import asyncio
@@ -9,14 +11,13 @@ import shutil
 from dataclasses import dataclass, field
 from typing import Literal
 
-from ppi._signal import CancelSignal
-from ppi._tools import _Output, _run_process
+from ppi import CancelSignal, ExtensionAPI
 
 HOW = {
-    "exited": "The command is done",
-    "stopped": "The command was stopped",
-    "timed out": "The command timed out",
-    "cancelled": "The command was stopped",
+    "exited": "done",
+    "stopped": "stopped",
+    "timed out": "timed out",
+    "cancelled": "stopped",
 }
 
 
@@ -27,17 +28,17 @@ class Job:
     command: str
     number: int
     status: Literal["running", "done", "failed", "stopped"] = "running"
-    output: _Output = field(default_factory=_Output)
-    stop: CancelSignal = field(default_factory=CancelSignal)
-    work: asyncio.Task[None] | None = None
+    stdout: str = ""
+    """The end of what it wrote, as `bash` would return it."""
     log: str | None = None
     """Where the whole output is, once there is too much to keep."""
     code: int | None = None
     how: str = "exited"
+    stop: CancelSignal = field(default_factory=CancelSignal)
+    work: asyncio.Task[None] | None = None
 
     def report(self) -> str:
-        """The end of the output, as `bash` would return it."""
-        text = self.output.text() or "(no output)"
+        text = self.stdout or "(no output)"
         if self.log:
             text += f"\n\n[Full output: {self.log}]"
         return text
@@ -57,6 +58,7 @@ def label(job: Job) -> str:
 
 
 async def start(
+    pi: ExtensionAPI,
     command: str,
     cwd: str,
     jobs: list[Job],
@@ -74,22 +76,11 @@ async def start(
     jobs.append(job)
 
     async def work() -> None:
-        ended = await _run_process(
-            [shutil.which("/bin/bash") or shutil.which("bash") or "sh", "-c", command],
-            cwd,
-            [job.stop],
-            None,
-            job.output,
-        )
-        job.code, job.how = ended.status, ended.how
-        job.status = (
-            "stopped"
-            if ended.how in ("stopped", "cancelled")
-            else "failed"
-            if ended.status
-            else "done"
-        )
-        job.log = job.output.saved_to
+        shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
+        result = await pi.exec(shell, ["-c", command], signal=job.stop, cwd=cwd)
+        job.code, job.how = result.code, "stopped" if result.killed else "exited"
+        job.stdout = result.stdout
+        job.status = "stopped" if result.killed else "failed" if result.code else "done"
         tell.put_nowait(job)
 
     job.work = asyncio.create_task(work())
@@ -97,10 +88,10 @@ async def start(
 
 
 async def stop(job: Job) -> bool:
-    """Ask it to end, end it the way `_run_process` does, and return whether it ran."""
+    """Ask it to end, and return whether it still ran."""
     if job.status != "running":
         return False
-    job.stop._set()
+    job.stop.set()
     if job.work:
         with contextlib.suppress(asyncio.CancelledError):
             await asyncio.wait([job.work])
