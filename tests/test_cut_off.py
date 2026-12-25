@@ -62,9 +62,10 @@ async def test_cut_off_call_says_so_to_the_model(
     assert result["isError"]
     assert text(result).startswith(f'Tool call "write" was not executed. {INCOMPLETE}')
     assert "quotes are not the cause" in text(result)
-    assert "Send a smaller call" in text(result)
-    assert "in pieces" in text(result)
-    assert MARKER in text(result)
+    assert f"that arrived are:\n{CUT[-80:]}\n\nSend a smaller call" in text(result)
+    # The model would repeat the text itself, and be cut off again.
+    assert '"data: [DO" and "NE]"' in text(result)
+    assert MARKER not in text(result)
     assert "Received arguments:\n" + CUT in text(result)
     assert "Unterminated string" not in text(result)
     assert "Invalid arguments" not in text(result)

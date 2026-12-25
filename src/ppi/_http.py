@@ -397,16 +397,17 @@ def cut_off(error: ValueError | RecursionError, text: str) -> bool:
     )
 
 
-def incomplete_arguments() -> str:
-    """What the model reads first when the server cut its call off."""
+def incomplete_arguments(text: str) -> str:
+    """What the model reads if the server cut its call off."""
     return (
         f"{INCOMPLETE}: the arguments end before their JSON does. The quotes are "
-        "not the cause. These are the last characters that arrived, and they show "
-        "where it stopped:\n\n"
-        "Send a smaller call. If it stops at the same place again, write the text "
-        "that comes there in pieces, because the server may take it for the end of "
-        "its stream: `data: [DO" + "NE]` is one such text.\n\n"
-        "Received arguments:\n"
+        f"not the cause. The last characters that arrived are:\n{text[-80:]}\n\n"
+        "Send a smaller call. If it stops at the same place again, the server may take "
+        "the text that comes there for the end of its stream, such as the word DONE in "
+        'square brackets right after "data: ". Then do not spell that text out, not even '
+        'in your thinking, but let a command join its pieces, such as "data: [DO" and '
+        '"NE]".\n\n'
+        f"Received arguments:\n{text}"
     )
 
 
@@ -429,7 +430,7 @@ def with_arguments(call: ToolCall, text: str) -> ToolCall:
         call["arguments"] = arguments
     except (ValueError, RecursionError) as error:
         if cut_off(error, text):
-            call["argumentsError"] = incomplete_arguments() + text
+            call["argumentsError"] = incomplete_arguments(text)
         else:
             call["argumentsError"] = f"{error}\n\nReceived arguments:\n{text}"
     return call
