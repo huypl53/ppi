@@ -264,7 +264,7 @@ def test_what_is_no_command_goes_to_the_model(server: FakeServer) -> None:
 
 
 def test_tools_are_shown_with_their_outcome(server: FakeServer) -> None:
-    command = "seq 8; until [ -e go ]; do sleep 0.01; done"
+    command = "seq 8; until [ -e go ] || [ $SECONDS -gt 60 ]; do sleep 0.01; done"
     server.reply(
         *anthropic_tools(
             ("bash", {"command": command}), ("read", {"path": "gone", "limit": 5})
@@ -914,7 +914,7 @@ def test_print_mode_does_not_load_the_interface(
 def test_messages_typed_during_a_run_are_queued(
     server: FakeServer, tmp_path: Path
 ) -> None:
-    wait = "until [ -e go ]; do sleep 0.01; done"
+    wait = "until [ -e go ] || [ $SECONDS -gt 60 ]; do sleep 0.01; done"
     server.reply(*anthropic_tools(("bash", {"command": wait})))
     server.reply(*anthropic_reply("Turned"))
     server.reply(*anthropic_reply("Last"))
