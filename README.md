@@ -14,6 +14,8 @@ ppi -p "Which files are in this directory?"
 
 Do not install `ppi` from PyPI: that is another project. This one is called `ppi-agent`.
 
+To get what is not released yet, install from GitHub with `uv tool install --reinstall git+https://github.com/huypl53/ppi`, which needs git. Run it again to update. Add `@BRANCH`, `@TAG` or `@COMMIT` to the address for another version than `master`.
+
 **Nothing asks before a command runs or a file changes**: the model can do whatever your user account can. [Sessions can contain secrets](https://github.com/huypl53/ppi/blob/master/docs/first-use.md#go-on-later), and [packages run with full access to your system](https://github.com/huypl53/ppi/blob/master/docs/packages.md).
 
 ## Guides
