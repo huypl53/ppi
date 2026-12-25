@@ -37,7 +37,7 @@ ppi -e my_extension.py -p "How many words does README.md have?"
 
 - The model is told the name of the function, its docstring and its type hints. Arguments that do not fit the types never reach your code.
 - To report a failure, raise an exception. The model gets its text.
-- There are 21 events, such as `session_start`, `input`, `tool_call`, `tool_result` and `agent_end`. The docstrings of `register_tool` and `on` tell what each one is for and may change. This shows them:
+- There are 22 events, such as `session_start`, `input`, `tool_call`, `tool_result` and `agent_end`. The docstrings of `register_tool` and `on` tell what each one is for and may change. This shows them:
 
 ```sh
 uvx --from ppi-agent python -m pydoc ppi.ExtensionAPI

@@ -50,12 +50,20 @@ Search widely first, then read only what matters. Answer with paths and line num
 ```
 
 - The model chooses by the `description`, which it gets with every request, so keep it short. The text below becomes part of the system prompt of the sub-agent. Without a `name`, that of the file counts.
-- Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo` and `subagent` are never there.
+- Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo`, `subagent` and `subagent_stop` are never there.
 - An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
 - **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, with the number of the sub-agent, which its line shows while it runs, and the start of its task.
-- Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
+- Ctrl-C stops all sub-agents with the commands that they run, also those in the background. What they have changed until then stays.
 
 You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
+
+**In the background**, the conversation goes on while a sub-agent works. The model chooses that with the input `background` of `subagent`, and gets the number of the sub-agent at once. When it ends, the model gets a message with its number and its answer, or the cause of its failure: at the next chance if it works, and otherwise at once, and goes on with that. It can stop one with `subagent_stop`. The status line shows how many run.
+
+- With `background: true` in its Markdown file, an agent always runs there. `"backgroundAgents": false` in the settings takes the choice from the model, and then this line of the file counts for nothing.
+- The limit of four counts all sub-agents together.
+- The questions of your permission gates reach you while the conversation waits for you, too.
+- When nothing else runs, Ctrl-C stops the sub-agents in the background, and does not leave `ppi`. The model reads that with your next message.
+- **They end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, so set `"backgroundAgents": false` where a script needs their answers.
 
 ## Background jobs
 
@@ -65,7 +73,7 @@ When a job ends, the model gets a message with its number, its exit code and its
 
 - At most four jobs run at once. `"backgroundJobs": 2` in the settings changes that. One too many is refused, and the model is told why.
 - A job runs as long as anything that its command has started, so also a server that the command leaves behind with `&`. Stopping it ends all of that at once. Only what puts itself into a process group of its own gets away, as it does from `bash`.
-- Ctrl-C stops the agent, and no job. To end one, ask the model to.
+- Ctrl-C stops the agent and its [sub-agents](#sub-agents), and no job. To end one, ask the model to.
 - **All jobs end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, because a server would never end.
 - The model gets the end of long output, at most as much as from `bash`, and the path of a file with all of it. It is in the temporary directory, only you can read it, and nobody deletes it.
 - If another extension has a `bash` of its own, there are no jobs, because they would go around it. [Child sessions](child-sessions.md), and so sub-agents, have none either.

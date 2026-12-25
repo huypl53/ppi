@@ -707,6 +707,8 @@ class AgentSession:
                 if cancelled:
                     self._hurry = True
                     run.cancel()
+                else:
+                    self._tell_of_interrupt()
                 cancelled = error
                 self._stop_from_outside()
         failure = None if run.cancelled() else run.exception()
@@ -876,11 +878,35 @@ class AgentSession:
         As in pi, queued messages stay queued and are sent with the next prompt. Call
         `clear_queue()` first if the user should decide about theirs. Closing drops all.
 
+        Extensions get `interrupt`, also if no prompt runs, so that they stop what they do
+        in the background. This waits up to two seconds for that.
+
         Do not await this in a tool or a handler: it would wait for itself.
         """
+        told = self._tell_of_interrupt()
         self._stop_from_outside()
         if self._run:
             await asyncio.wait([self._run])
+        if told:
+            await asyncio.wait([told], timeout=GRACE_SECONDS)
+
+    def _tell_of_interrupt(self) -> asyncio.Task[None] | None:
+        """Not part of the run, which ends now, or there may be none."""
+        if self._closed or not self._extensions.handles("interrupt"):
+            return None
+        return self._extensions.start(
+            None, self._extensions.notify({"type": "interrupt"}, self._context())
+        )
+
+    @property
+    def has_running_children(self) -> bool:
+        """Whether a child session works, also if no prompt runs here.
+
+        Such as that of a sub-agent in the background, which `abort()` stops.
+        """
+        return any(child._is_running for child in self._children) or bool(
+            self._creations
+        )
 
     @property
     def is_idle(self) -> bool:

@@ -5,10 +5,13 @@ import itertools
 import logging
 import re
 import time
-from collections.abc import Sequence
-from dataclasses import dataclass
+from collections.abc import Callable, Coroutine, Sequence
+from contextlib import suppress
+from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Any, Literal, get_args
+from typing import Annotated, Any, Literal, get_args
+
+from pydantic import Field
 
 from ppi import (
     AgentEvent,
@@ -17,9 +20,15 @@ from ppi import (
     CommandContext,
     ExtensionAPI,
     ExtensionContext,
+    InterruptEvent,
+    MessageEnd,
     Model,
+    NewCustomMessage,
     PpiError,
+    SessionClosedError,
+    SessionShutdownEvent,
     SessionStartEvent,
+    SettingsError,
     ThinkingLevel,
     ToolContext,
     ToolResult,
@@ -33,7 +42,11 @@ NAME = "subagent"
 
 MAX_RUNNING = 4
 
-NEVER = ("todo", NAME)
+STOP = "subagent_stop"
+
+SETTING = "backgroundAgents"
+
+NEVER = ("todo", NAME, STOP)
 """Tools that no sub-agent gets."""
 
 MAX_CAUSE = 2000
@@ -49,6 +62,16 @@ Several calls in one reply run at the same time, up to {MAX_RUNNING}.
 
 Agents:
 """
+
+BACKGROUND = """\
+Return at once with the number of the sub-agent, and let it run while you work. When it \
+ends, a message brings you its answer, so do not wait or ask for it. End it early with \
+subagent_stop."""
+
+NOTE = "[Automatic message from the subagent extension, not from the user]"
+
+LEAVE_SECONDS = 1.5
+"""How long all in the background may take to stop. A handler has two seconds."""
 
 ROLE = """\
 You are a sub-agent: another agent gave you this task, and gets nothing but your last \
@@ -66,6 +89,8 @@ class Agent:
     model: str | None = None
     thinking: ThinkingLevel | None = None
     path: Path | None = None
+    background: bool = False
+    """Whether it always runs there."""
 
 
 GENERAL = Agent(
@@ -75,7 +100,7 @@ GENERAL = Agent(
 
 def read_agent(path: Path) -> Agent:
     """Raises a PpiError that names the file and the cause."""
-    names = ("name", "description", "tools", "model", "thinking")
+    names = ("name", "description", "tools", "model", "thinking", "background")
     fields, instructions = read_front_matter(path, names)
 
     def refuse(cause: str) -> PpiError:
@@ -114,8 +139,18 @@ def read_agent(path: Path) -> Agent:
         raise refuse(
             f"its thinking is {chosen[:80]!r}. Choose from: {', '.join(levels)}"
         )
+    background = fields.get("background", False)
+    if not isinstance(background, bool):
+        raise refuse("its background is not true or false")
     return Agent(
-        name, description, instructions, tools or None, text("model"), thinking, path
+        name,
+        description,
+        instructions,
+        tools or None,
+        text("model"),
+        thinking,
+        path,
+        background,
     )
 
 
@@ -229,6 +264,42 @@ def outcome(
     return "done", text
 
 
+@dataclass(eq=False)
+class Background:
+    """A sub-agent that the model does not wait for."""
+
+    number: int
+    agent: str
+    task: str
+    stop: asyncio.Event = field(default_factory=asyncio.Event)
+    why: str = ""
+    """How it ended, if somebody has stopped it."""
+    work: asyncio.Task[None] | None = None
+    result: ToolResult | None = None
+    is_told: bool = False
+    """Whether the model knows how it ended."""
+
+    @property
+    def is_running(self) -> bool:
+        return bool(self.work and not self.work.done())
+
+    @property
+    def details(self) -> dict[str, Any]:
+        found = self.result.get("details") if self.result else None
+        return found if isinstance(found, dict) else {}
+
+    @property
+    def title(self) -> str:
+        ways = {"done": "has finished", "error": "has failed"}
+        how = ways.get(self.details.get("status", ""), self.why or "was stopped")
+        return f"Sub-agent #{self.number} ({self.agent}) {how}: {line(self.task, 80)}"
+
+    def describe(self) -> str:
+        content = self.result["content"] if self.result else []
+        text = "".join(block["text"] for block in content if block["type"] == "text")
+        return f"{self.title}\n\n{text or 'What it has changed until then stays.'}"
+
+
 def folder_of(session: Path) -> Path:
     """Where the sub-agents of a session are saved."""
     folder = session.with_suffix("")
@@ -257,6 +328,15 @@ def describe(data: dict[str, Any], status: str, details: dict[str, Any]) -> str:
 
 
 def extension(pi: ExtensionAPI) -> None:
+    has_background = pi.get_settings().get(SETTING, True)
+    if not isinstance(has_background, bool):
+        raise SettingsError(
+            f'"{SETTING}" in the settings must be true or false, not {has_background!r}.'
+        )
+    in_background: dict[int, Background] = {}
+    """All of this process, by number."""
+    lasting: UserInterface | None = None
+    """Dialogs of a tool close with the run, but these stay open until the session ends."""
     agents = {GENERAL.name: GENERAL}
     slots = asyncio.Semaphore(MAX_RUNNING)
     numbers = itertools.count(1)
@@ -286,11 +366,120 @@ def extension(pi: ExtensionAPI) -> None:
                 "sub-agents is missing in the total. Set them in ~/.ppi/settings.json.",
             )
 
-    async def subagent(agent: str, task: str, ctx: ToolContext) -> ToolResult:
+    def choose(agent: str, task: str) -> Agent:
         if not (chosen := agents.get(agent)):
             raise ValueError(f"No agent {agent!r}. Choose from: {', '.join(agents)}")
         if not task.strip():
             raise ValueError("The task is empty. Say what the sub-agent has to do.")
+        return chosen
+
+    async def subagent(agent: str, task: str, ctx: ToolContext) -> ToolResult:
+        chosen = choose(agent, task)
+        return await work_on(
+            chosen, task, ctx, ctx.signal.wait(), ctx.ui, ctx.progress, None
+        )
+
+    async def with_background(
+        agent: str,
+        task: str,
+        ctx: ToolContext,
+        background: Annotated[bool, Field(description=BACKGROUND)] = False,  # noqa: FBT002, the model gives it by name
+    ) -> ToolResult:
+        chosen = choose(agent, task)
+        if not (background or chosen.background):
+            return await subagent(agent, task, ctx)
+        one = Background(next(numbers), chosen.name, task)
+        in_background[one.number] = one
+        one.work = asyncio.create_task(run(one, chosen, ctx))
+        one.work.add_done_callback(lambda _: show_status(ctx.ui))
+        show_status(ctx.ui)
+        text = (
+            f"Started sub-agent #{one.number} in the background. A message brings you "
+            "its answer when it ends."
+        )
+        return {
+            "content": [{"type": "text", "text": text}],
+            "details": {"agent": one.agent, "number": one.number},
+        }
+
+    async def run(one: Background, chosen: Agent, ctx: ToolContext) -> None:
+        try:
+            one.result = await work_on(
+                chosen,
+                one.task,
+                ctx,
+                one.stop.wait(),
+                lasting or ctx.ui,
+                lambda _: None,
+                one.number,
+            )
+        # Nobody waits for this, so it must not get lost.
+        except Exception as error:  # noqa: BLE001
+            one.result = {
+                "content": [{"type": "text", "text": cause_of(error)}],
+                "details": {"agent": one.agent, "status": "error"},
+            }
+        if not one.why:
+            ctx.ui.notify(one.title)
+            # If the session is closing, `session_shutdown` tells of it.
+            with suppress(SessionClosedError):
+                pi.send_message(message(one), trigger_turn=True)
+
+    def message(one: Background) -> NewCustomMessage:
+        return {
+            "customType": pi.name,
+            "content": f"{NOTE}\n{one.describe()}",
+            # The user sees the title, because the answer can be long.
+            "display": False,
+            "details": {**one.details, "number": one.number},
+        }
+
+    def show_status(ui: UserInterface) -> None:
+        count = sum(one.is_running for one in in_background.values())
+        text = f"{count} background sub-agent{'s' if count > 1 else ''}"
+        ui.set_status(NAME, text if count else None)
+
+    async def subagent_stop(number: int) -> ToolResult:
+        """Stop a sub-agent in the background, by the number that subagent returned."""
+        if not (one := in_background.get(number)):
+            raise ValueError(
+                f"There is no sub-agent #{number} in the background. All of them ended "
+                "with the session if it was continued or reloaded since."
+            )
+        if one.is_running:
+            await stop([one], "was stopped")
+        one.is_told = True
+        return {
+            "content": [{"type": "text", "text": one.describe()}],
+            "details": {**one.details, "number": one.number},
+        }
+
+    async def stop_all(
+        why: str, ctx: ExtensionContext, seconds: float | None = None
+    ) -> None:
+        """Without a turn of the model, which would go on although the user stopped it."""
+        running = [one for one in in_background.values() if one.is_running]
+        await stop(running, why, seconds)
+        for one in running:
+            tell_later(one, ctx)
+
+    def tell_later(one: Background, ctx: ExtensionContext) -> None:
+        if not one.is_told:
+            one.is_told = True
+            pi.send_message(message(one), trigger_turn=False)
+            ctx.ui.notify(one.title, "warning")
+
+    async def work_on(
+        chosen: Agent,
+        task: str,
+        ctx: ToolContext,
+        stopping: Coroutine[Any, Any, object],
+        ui: UserInterface,
+        show: Callable[[str], None],
+        number: int | None,
+    ) -> ToolResult:
+        """`number` is for one in the background. The others get theirs when they start."""
+        is_background = number is not None
         child: AgentSession | None = None
         answer: AssistantMessage | None = None
         id_ = file = None
@@ -302,13 +491,13 @@ def extension(pi: ExtensionAPI) -> None:
         def follow(event: AgentEvent) -> None:
             nonlocal answer
             if text := activity(event):
-                ctx.progress(f"{label} {line(text, 200)}")
+                show(f"{label} {line(text, 200)}")
             if event["type"] == "message_end":
                 if event["message"]["role"] == "assistant":
                     answer = event["message"]
 
         async def delegate() -> None:
-            nonlocal child, answer, id_, file, label, began, has_begun
+            nonlocal child, answer, id_, file, label, began, has_begun, number
             async with slots:
                 began = time.perf_counter()
                 tools = [tool for tool in pi.get_active_tools() if tool not in NEVER]
@@ -320,17 +509,17 @@ def extension(pi: ExtensionAPI) -> None:
                             f"{chosen.path} can name these: {', '.join(tools)}."
                         )
                     tools = [tool for tool in tools if tool in wanted]
-                number = next(numbers)
+                number = number or next(numbers)
                 label = f"#{number}"
                 # The user sees the same number in the dialogs and in `/agents`.
-                ctx.progress(f"{label} starting")
+                show(f"{label} starting")
                 started = {
                     "agent": chosen.name,
                     "number": number,
                     "task": cut(task, 100),
                 }
                 about = line(task, 40).replace('"', "'")
-                user = Voice(ctx.ui, f'{chosen.name} {label} "{about}"')
+                user = Voice(ui, f'{chosen.name} {label} "{about}"')
                 has_begun = True
                 try:
                     child = await pi.create_child_session(
@@ -363,7 +552,7 @@ def extension(pi: ExtensionAPI) -> None:
                     await child.prompt(f" {task}" if task.startswith("/") else task)
 
         work = asyncio.create_task(delegate())
-        stop = asyncio.create_task(ctx.signal.wait())
+        stop = asyncio.create_task(stopping)
         try:
             await asyncio.wait([work, stop], return_when=asyncio.FIRST_COMPLETED)
             # At once, or it could send another request. It takes note of the end itself.
@@ -388,6 +577,12 @@ def extension(pi: ExtensionAPI) -> None:
                 )
                 warn_about_price(child.model, ctx)
         status, text = outcome(work, child, answer)
+        if is_background and not has_begun:
+            # For `/agents`, and so that its number is not used again.
+            began_not = {"agent": chosen.name, "number": number, "task": cut(task, 100)}
+            pi.append_entry(
+                NAME, {**began_not, "id": None, "file": None, "error": text}
+            )
         details: dict[str, Any] = {"agent": chosen.name, "status": status}
         if child and id_:
             details |= {
@@ -418,16 +613,20 @@ def extension(pi: ExtensionAPI) -> None:
 
     def register() -> None:
         listed = "\n".join(
-            f"- {one.name}: {one.description}" for one in agents.values()
+            f"- {one.name}: {one.description}"
+            + (" (always in the background)" * (one.background and has_background))
+            for one in agents.values()
         )
-        pi.register_tool(subagent, description=TOOL + listed)
+        tool = with_background if has_background else subagent
+        pi.register_tool(tool, name=NAME, description=TOOL + listed)
 
     # Already now, so that an extension can turn it off in its `session_start`.
     register()
 
     @pi.on("session_start")
     def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
-        nonlocal numbers
+        nonlocal numbers, lasting
+        lasting = ctx.ui
         problems: list[str] = []
         own = Path.home() / ".ppi" / "agents"
         theirs = Path(ctx.cwd) / ".ppi" / "agents"
@@ -436,11 +635,36 @@ def extension(pi: ExtensionAPI) -> None:
         if ctx.is_project_trusted and theirs.resolve() != own.resolve():
             agents.update(read_agents(theirs, problems))
         register()
+        is_ours = any(
+            tool.name == NAME and tool.extension == pi.name
+            for tool in pi.get_all_tools()
+        )
+        if has_background and is_ours and NAME in pi.get_active_tools():
+            pi.register_tool(subagent_stop)
         used = [data.get("number") for data in started_in(ctx)]
         last = max((number for number in used if isinstance(number, int)), default=0)
         numbers = itertools.count(last + 1)
         if problems:
             warn(ctx, "\n".join(printable(problem) for problem in problems))
+
+    @pi.on("message_end")
+    def told(event: MessageEnd, ctx: ExtensionContext) -> None:
+        match event["message"]:
+            case {"customType": pi.name, "details": {"number": int(number)}}:
+                in_background[number].is_told = True
+
+    @pi.on("interrupt")
+    async def interrupted(event: InterruptEvent, ctx: ExtensionContext) -> None:
+        await stop_all("was stopped by the user", ctx)
+
+    @pi.on("session_shutdown")
+    async def finish(event: SessionShutdownEvent, ctx: ExtensionContext) -> None:
+        why = "was reloaded" if event["reason"] == "reload" else "ended"
+        await stop_all(f"was stopped, because the session {why}", ctx, LEAVE_SECONDS)
+        # What still waits there would be lost.
+        pi.clear_queue()
+        for one in in_background.values():
+            tell_later(one, ctx)
 
     def started_in(ctx: ExtensionContext) -> list[dict[str, Any]]:
         return [
@@ -457,10 +681,18 @@ def extension(pi: ExtensionAPI) -> None:
         results = {
             details["id"]: details
             for entry in ctx.session.get_branch()
-            if entry["type"] == "message"
-            and entry["message"].get("toolName") == NAME
-            and isinstance(details := entry["message"].get("details"), dict)
-            and "id" in details
+            if (
+                entry["type"] == "message"
+                and entry["message"].get("toolName") in (NAME, STOP)
+                and isinstance(details := entry["message"].get("details"), dict)
+                and "id" in details
+            )
+            or (
+                entry["type"] == "custom_message"
+                and entry["customType"] == pi.name
+                and isinstance(details := entry.get("details"), dict)
+                and "id" in details
+            )
         }
         lines = []
         for data in started_in(ctx):
@@ -470,4 +702,26 @@ def extension(pi: ExtensionAPI) -> None:
             if "error" in data:
                 status = "did not start"
             lines.append(describe(data, details.get("status", status), details))
+        known = {data.get("number") for data in started_in(ctx)}
+        for one in in_background.values():
+            if one.number not in known:
+                data = {"agent": one.agent, "number": one.number, "task": one.task}
+                lines.append(describe(data, "waiting for another to end", {}))
         ctx.ui.notify("\n".join(lines) or "This session has no sub-agents.")
+
+
+async def stop(
+    several: Sequence[Background], why: str, seconds: float | None = None
+) -> None:
+    """End them with the commands that they run, and wait for that."""
+    for one in several:
+        one.why = one.why or why
+        one.stop.set()
+    works = [one.work for one in several if one.work]
+    if works:
+        _, late = await asyncio.wait(works, timeout=seconds)
+        for work in late:
+            # Its child session must hurry now.
+            work.cancel()
+        if late:
+            await asyncio.wait(late, timeout=0.2)

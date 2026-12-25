@@ -42,7 +42,7 @@ The other one does not record the dialog again, but adds how it ended here.
 
 _SAW_ONLY_WHAT_IS_SAVED = frozenset(
     {
-        *("session_start", "session_shutdown", "session_compact"),
+        *("session_start", "session_shutdown", "session_compact", "interrupt"),
         *("session_before_compact", "agent_start", "agent_end", "agent_settled"),
         *("turn_start", "turn_end", "tool_execution_start", "tool_call"),
     }

@@ -37,7 +37,7 @@ An agent that another agent starts for one task. It has its own context and its 
 _Avoid_: Child process, worker, thread
 
 **Agent File**:
-A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**.
+A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**, and whether it always runs in the background.
 _Avoid_: Profile, persona, role
 
 **Child Session**:
