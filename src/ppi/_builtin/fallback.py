@@ -1,8 +1,8 @@
 """Go on with another model when the present one keeps failing.
 
 A wrong key and a refused request are not switched: that is a mistake to fix, and not an
-outage. ppi sends a failed request again some times before the agent settles, so this
-only acts once it has, and only when failures used all of them up.
+outage. ppi sends a failed request again before the agent settles, so this acts only
+once it has, and only when failures used every retry up.
 """
 
 from ppi import (
@@ -146,39 +146,45 @@ def extension(pi: ExtensionAPI) -> None:
             f'"{SETTING}" in the settings must be a list of models, such as '
             f'["provider/model"], not {given!r}.'
         )
+    retries = max_retries(settings)
     names: list[str] = []
-    """The models of the list as the session knows them, `provider/id`."""
-    broken = ""
-    """Why the list cannot be used, found at each start. No request goes out then."""
+    """The models of the list as the session knows them, `provider/id`. Empty if one is
+    not known: then nothing of the list is used."""
+    broken: list[str] = []
+    """The names that no provider has, found at each start. No request goes out then."""
     last: AssistantMessage | None = None
 
     def read(ctx: ExtensionContext) -> None:
-        """Find every model, so that a typo is found before the user counts on it.
+        """Find every model, so that a typo is found before the user counts on the list.
 
         An extension can add a provider, so this needs the models of a context. A model
         can only be looked up in a handler, and `ppi` goes on after one that fails, so
-        what is broken is kept and the run is stopped in `before_agent_start`.
+        the names that are not known are kept, and the run is stopped in
+        `before_agent_start`.
         """
         nonlocal names, broken
-        names, broken = [], ""
+        names, broken = [], []
         for name in given:
             try:
                 names.append(named(ctx.models.find(name)))
             except ModelNotFoundError as error:
-                broken = (
-                    f'"{SETTING}" in the settings names a model that is not known. '
-                    f"Repair it and reload. {error}"
-                )
+                # Nothing of a list with a typo is guessed at, so all of it is unused.
+                names, broken = [], [f"{name}: {error}"]
+                break
 
     @pi.on("session_start")
     def _(_: SessionStartEvent, ctx: ExtensionContext) -> None:
         read(ctx)
-        if broken:
-            ctx.ui.notify(broken, "warning")
+        for name in broken:
+            ctx.ui.notify(
+                f'"{SETTING}" in the settings names a model that is not known. Repair it '
+                f"and reload. {name}",
+                "warning",
+            )
 
     @pi.on("before_agent_start")
-    def _(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
-        # No request goes out with a model that was not the one the user chose by mistake.
+    def _(_: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
+        # No request goes out with a list that cannot be used as the user wrote it.
         if broken:
             ctx.abort()
 
@@ -193,10 +199,10 @@ def extension(pi: ExtensionAPI) -> None:
     def _(event: AgentSettled, ctx: ExtensionContext) -> None:
         if event["aborted"] or not last or last["stopReason"] != "error":
             return
-        if not used_all_retries(ctx.session.get_branch(), max_retries(settings)):
-            return
         present = named(ctx.model)
-        if present not in names:
+        if broken or present not in names:
+            return
+        if not used_all_retries(ctx.session.get_branch(), retries):
             return
         after = names.index(present) + 1
         if after >= len(names):
