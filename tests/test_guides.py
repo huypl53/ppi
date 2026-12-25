@@ -224,10 +224,14 @@ def test_a_loop_guard_limit_in_the_settings(server: FakeServer) -> None:
     # The limit is four: the fourth same call is the one that is blocked.
     assert len(told) == 4 and "fourth" in told[3] and "loop guard" in told[3]
     (path,) = Path.home().rglob("*.jsonl")
-    blocked = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
-    assert [e["data"] for e in blocked if e.get("customType") == "loop-guard"] == [
-        {"blocked": 4, "tool": "bash", "input": call[1]}
+    lines = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    audit = [
+        e["data"]
+        for e in lines
+        if e.get("customType") == "ppi.audit"
+        and e["data"].get("kind") == "tool_blocked"
     ]
+    assert len(audit) == 1 and audit[0]["extension"] == "builtin:loop_guard"
 
 
 def test_an_agent_file(server: FakeServer) -> None:
