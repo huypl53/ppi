@@ -17,6 +17,7 @@ Scenarios run in a temporary `HOME` and project, against the server in `tests/fa
 
 Until these issues are closed:
 
+- Write code into files, not into your thinking: begin with a small part that runs, and add to it with one edit per answer. An answer that takes more than three minutes is cut off, and everything in it is lost (#35).
 - Send one tool call per answer. Parallel calls can arrive joined into one, and then none runs (#38).
 - Write the text `data: [DONE]` in pieces, such as `"data: [DO" + "NE]"`. The server takes it for its own end and cuts the call off, which looks like an error in your quotes (#39).
 
