@@ -69,7 +69,7 @@ An **Entry** that `ppi` itself adds to tell what an **Extension** changed, block
 _Avoid_: Log, trace, audit log
 
 **Retry**:
-Sending a request again because the provider failed for now. The failed answer stays in the **Session** as an **Entry**, and is left out of the context.
+Sending a request again because the provider failed for now, or because its answer had neither text nor a tool call. The failed answer stays in the **Session** as an **Entry**, and is left out of the context.
 _Avoid_: Resend, reconnect
 
 **Compaction**:

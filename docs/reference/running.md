@@ -37,7 +37,7 @@ A session works in the directory it was started in, also when you continue it fr
 
 ## When a request fails
 
-If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
+If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. An answer that ends normally, but has neither text nor a tool call, counts as such a failure too. The same request would often fail the same way, so the model also gets a message that says so and asks for smaller steps. It stays in the session. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
 
 ## Long conversations
 
