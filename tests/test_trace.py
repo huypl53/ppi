@@ -8,6 +8,7 @@ import signal
 import subprocess
 import sys
 import webbrowser
+from contextlib import closing
 from pathlib import Path
 from typing import Any
 from urllib.parse import urlsplit
@@ -178,6 +179,47 @@ async def test_the_page_needs_only_what_its_policy_allows(server: FakeServer) ->
             wanted += set(re.findall(r"from '\./(.+?)'", body.decode())) - seen
         files = (ROOT / "src/ppi/_builtin/trace/page").iterdir()
         assert seen == {file.name for file in files} - {"index.html"}
+
+
+async def test_only_a_changed_session_is_sent_again(
+    server: FakeServer, tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    """The page asks every second, with the name of the state that it shows."""
+
+    def ask(tag: str) -> tuple[int, str, bytes]:
+        url = urlsplit(address)
+        connection = http.client.HTTPConnection(url.netloc, timeout=10)
+        with closing(connection):
+            connection.request(
+                "GET", url.path + "session", headers={"If-None-Match": tag}
+            )
+            response = connection.getresponse()
+            return response.status, response.headers["ETag"], response.read()
+
+    file = write(tmp_path / "a.jsonl", user("One"))
+    ui = User()
+    async with await create_agent_session(extensions=[NAME], ui=ui) as session:
+        address = await address_of(session, ui, str(file))
+        status, tag, body = ask("")
+        assert (status, said(json.loads(body))) == (200, ["One"])
+        with monkeypatch.context() as patch:
+            patch.setattr(Path, "read_bytes", lambda path: pytest.fail("It was read"))
+            assert ask(tag) == (304, tag, b"")
+        known = {"If-None-Match": tag}
+        assert get(address, "session", Host="evil.example", **known) == (404, b"")
+        assert get(address[:-2] + "/", "session", **known) == (404, b"")
+
+        entry = {"type": "message", "id": "new", "parentId": "e1"}
+        line = json.dumps({**entry, **user("Two")}).encode() + b"\n"
+        for part, texts in ((line[:-9], ["One"]), (line[-9:], ["One", "Two"])):
+            with file.open("ab") as lines:
+                lines.write(part)
+            before = file.read_bytes()
+            status, tag, body = ask(tag)
+            trace = json.loads(body)
+            assert (status, said(trace), trace["warnings"]) == (200, texts, [])
+            assert ask(tag) == (304, tag, b"")
+            assert file.read_bytes() == before
 
 
 async def test_nothing_is_served_before_there_is_a_file(browser: Browser) -> None:
