@@ -57,7 +57,6 @@ from ppi._models import (
     Model,
     Models,
     check_level,
-    compaction_settings,
     is_known,
     total_usage,
     usable_level,
@@ -388,7 +387,6 @@ class AgentSession:
         self._flag_values = extensions.flag_values
         """What the user chose, also for a flag that is gone since a reload."""
         self._resources = resources
-        self._compaction = compaction_settings(resources.settings, model)
         self._check_child = options.check_child
         self._is_child = options.check_child is not None
         self._children: list[AgentSession] = []
@@ -460,8 +458,9 @@ class AgentSession:
     def model(self) -> Model:
         """The model that the next turn uses.
 
-        If its `cost` is None, its prices are not known and zero is recorded. Warn your
-        users about that, also after `set_model`.
+        If its `cost` is None, its prices are not known and zero is recorded. If
+        its `context_window` is None, the conversation is only compacted when the provider
+        refuses it. Warn your users about both, also after `set_model`.
         """
         return self._model
 
@@ -905,7 +904,6 @@ class AgentSession:
 
     def _use(self, model: Model, key: str) -> None:
         self._model, self._key = model, key
-        self._compaction = compaction_settings(self._resources.settings, model)
         level = usable_level(model, self._wanted_level, is_chosen=self._is_level_chosen)
         if level != self._level:
             self._file.append(
@@ -1018,7 +1016,6 @@ class AgentSession:
         self._hurry = False
         supervisor = await self._end_extensions("reload")
         self._models = models
-        self._compaction = compaction_settings(self._resources.settings, self._model)
         new = self._no_extensions()
         # No command or tool of the old ones is there from now on.
         self._extensions = self._no_extensions()
@@ -1998,10 +1995,8 @@ class AgentSession:
 
     async def _compact_if_full(self) -> None:
         # Each try costs as much as a request, so the next prompt is soon enough.
-        if (
-            not self._has_failed_to_compact
-            and self._compaction["enabled"]
-            and _compaction.is_full(self._messages, self._model, self._compaction)
+        if not self._has_failed_to_compact and _compaction.is_full(
+            self._messages, self._model, self._models.compaction(self._model)
         ):
             await self._compact("threshold")
 
@@ -2176,7 +2171,8 @@ class AgentSession:
         await self._end_agent()
         if self._retries:
             self._end_retries(answer)
-        if overflow and not (signal.cancelled or self._has_recovered):
+        compacts = self._models.compaction(self._model)["enabled"]
+        if overflow and compacts and not (signal.cancelled or self._has_recovered):
             # Once for each request, because a second time would not help either.
             self._has_recovered = True
             if await self._compact("overflow", entry_id):

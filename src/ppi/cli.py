@@ -1057,8 +1057,9 @@ def _warn_about_prices(model: Model, warned: set[str]) -> None:
         window = ""
         if model.context_window is None:
             window = (
-                " Neither is its context window, so it is not compacted before it is "
-                f"full: set contextWindow in providers.{model.provider}.models too."
+                " Its context window is not known either, so a long conversation is only "
+                "compacted when the provider refuses it. Set the contextWindow of the "
+                f"model in providers.{model.provider}.models there too."
             )
         _report(
             f"Warning: the prices of {name} are not known, so its "
