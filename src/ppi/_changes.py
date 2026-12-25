@@ -15,6 +15,7 @@ from operator import concat
 from pathlib import Path
 from typing import BinaryIO, Literal
 
+from ppi._nearest import nearest
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult
 
@@ -225,6 +226,7 @@ def apply_edits(
             raise ValueError(
                 f"Could not find {what} in {path}. The {'old text' if single else 'oldText'} "
                 "must match exactly including all whitespace and newlines."
+                + nearest(lines, loose_lines, loose_old.split("\n"))
             )
         if count > 1:
             what = "the text" if single else f"edits[{index}]"
