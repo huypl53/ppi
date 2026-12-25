@@ -13,6 +13,13 @@ You are the **worker** of one round: an installed `ppi` that changes the source 
 
 Scenarios run in a temporary `HOME` and project, against the server in `tests/fake_server.py`, which can also play the failures of a provider. Requests to real models are the verifier's part.
 
+## Known defects of the provider
+
+Until these issues are closed:
+
+- Send one tool call per answer. Parallel calls can arrive joined into one, and then none runs (#38).
+- Write the text `data: [DONE]` in pieces, such as `"data: [DO" + "NE]"`. The server takes it for its own end and cuts the call off, which looks like an error in your quotes (#39).
+
 ## Boundaries
 
 Your work stays in this worktree and in temporary directories. It ends at a local commit: the verifier pushes, merges, installs and writes to GitHub.

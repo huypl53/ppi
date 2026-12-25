@@ -24,13 +24,36 @@ In Claude Code, run this as a background command (`run_in_background`): its end 
 
 The report says where to look. It proves nothing.
 
-1. **Boundaries**: `git diff --stat v1...round-$n`. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
-2. **Red**: run the scenario of the issue, not of the report, on `v1`. It must fail.
-3. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen.
-4. **Diff**: read all of it, for what the scenario does not reach.
-5. **Findings**: reproduce each one in a temporary home. File those that reproduce as [issues](issue-tracker.md) with `bug` and `needs-triage`, after a search for duplicates. The repository is public, so leave out keys, private paths and conversations. Make one `ready-for-agent` once its behaviour is decided and it has an _Acceptance_ section.
+1. **Transcript**: read the session of every round, also of one that is `blocked` or stopped early, as described [below](#read-the-transcript).
+2. **Boundaries**: `git diff --stat v1...round-$n`. Reject the round if it touches existing tests, CI, `AGENTS.md` or `docs/agents/`, and check that nothing was pushed.
+3. **Red**: run the scenario of the issue, not of the report, on `v1`. It must fail.
+4. **Green and counter-case**: run both on the branch with the real `ppi` in a temporary home, and with a real model. Read the session JSONL, the files and the exit status. Use `tmux` if the change can be seen on the screen.
+5. **Diff**: read all of it, for what the scenario does not reach.
+6. **Findings**: reproduce each one, from the report and from the transcript, in a temporary home. File those that reproduce as [issues](issue-tracker.md) with `bug` and `needs-triage`, after a search for duplicates. The repository is public, so leave out keys, private paths and conversations. Make one `ready-for-agent` once its behaviour is decided and it has an _Acceptance_ section.
 
 If it fails, start the worker again with `--continue`, the same `--append-system-prompt` and what you saw, twice at most. Then split the issue, or change the model.
+
+## Read the transcript
+
+The transcript shows what the worker does not report: what `ppi` and its rules cost it. Read it once after about twenty tool calls, while a defect that wastes the round can still be stopped, and in full when the round ends. Begin with the failed calls:
+
+```sh
+jq -rs '[.[].message | select(.role == "assistant") | .content[] | select(.type == "toolCall") | .id] as $ids
+  | .[].message | select(.role == "toolResult" and .isError) | .toolCallId as $id
+  | "#\($ids | index($id) + 1) \(.toolName): \([.content[].text?] | join(" ") | gsub("\n"; " ") | .[:300])"' \
+  ~/.ppi/sessions/*"ppi-round-$n"--/*.jsonl
+```
+
+Then read the calls around them, and look for answers that are empty or end in an error, the same call sent again, and long reading without a change. Give every failure one cause:
+
+| Cause | What to do |
+| --- | --- |
+| `ppi`: it loses something, or its message does not help the model to recover | A finding |
+| Provider: the raw stream, requested without `ppi`, is already wrong | A finding too: `ppi` has to cope with it |
+| Rules: the worker did not know something | Change `self-improvement.md` |
+| Worker: a wrong guess, or a `grep` without a match | Nothing, unless it comes back in other rounds |
+
+Done when every failed call has a cause, and every cause that came up twice has an issue or a rule. Tell the user the number of failed calls and their causes with the verdict, so that the rounds can be compared.
 
 ## Close the loop
 
