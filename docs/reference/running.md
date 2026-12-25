@@ -9,7 +9,7 @@ The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choo
 - `openai` uses OpenAI's Responses API, and every other provider chat completions. `"api": "openai-responses"` or `"api": "openai-completions"` in a provider chooses the other one. OpenAI is asked to store nothing.
 - `ANTHROPIC_BASE_URL` in the environment sends the requests and the key for `anthropic` to another address, such as a proxy. It wins over the settings, but not over an address that an extension gives.
 - `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
-- An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero.
+- An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero. The warning also says so if the `contextWindow` is not known, which [compaction](#long-conversations) needs.
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
 
@@ -37,11 +37,21 @@ A session works in the directory it was started in, also when you continue it fr
 
 ## When a request fails
 
-If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
+If the provider is overloaded, limits the rate or drops the connection, the request is sent again after 2, 4 and 8 seconds. What went wrong is shown on stderr. Text of an answer that broke off stays on stdout, and stderr says that it is incomplete. The session keeps every attempt, but the model does not see the failed ones. An answer that ends normally, but has neither text nor a tool call, counts as such a failure too. The same request would often fail the same way, so the model also gets a message that says so and asks for smaller steps. It stays in the session. A wrong key, a refused request and an empty account are not tried again. A `retry-after` header is not read.
 
 ## Long conversations
 
 A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. The request for the summary also has what a `context` handler of an extension hides from the model. If it cannot be written, the conversation goes on as it was.
+
+`compaction` in `~/.ppi/settings.json`, or in the settings of a project, decides when this happens, as in `"compaction": { "thresholdPercent": 70, "modelOverrides": { "my-service/big-model": { "thresholdPercent": 60 } } }`:
+
+- `thresholdPercent` compacts once the context is fuller than this part of the `contextWindow`. It is a number above 0 and below 100. If it is set, `reserveTokens` does not decide.
+- `reserveTokens` compacts when less than this is left. The default is 16384, but at most half of the `contextWindow`. That is also used if the number is not smaller than the `contextWindow`.
+- `keepRecentTokens` is about how much stays word for word. The default is 20000. It is at most half of the tokens at which the conversation is compacted, or that would happen again before every answer.
+- `modelOverrides` has other values of these three for single models, by `provider/model`. What it leaves out is as for all models.
+- `"enabled": false` turns off what happens by itself, for all models. `/compact` still works. A request that the provider refuses because the conversation is too long then fails.
+
+If the `contextWindow` of a model is not known, `ppi` compacts only when the provider refuses, whatever the settings say. If its prices are known, there is no warning about that. Set it in the entry of the model in `models`.
 
 ## Ctrl-C
 

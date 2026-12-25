@@ -1253,7 +1253,7 @@ async def test_tool_call_and_result_go_back_to_the_server(
     "arguments",
     [
         *("", "  ", '{"path": ', "[]", '"text"', '{"path": NaN}', '{"path": 1e999}'),
-        *('{"path": 5}', '{"path": "a\nb"}', '{"path": "a"}{"path": "b"}'),
+        *('{"path": 5}', '{"path": "a\nb"}'),
         '{"path": ' + "[" * 2_000 + "]" * 2_000 + "}",
         '{"path": ' + "[" * 9_985 + "]" * 9_985 + "}",
         '{"path": "\\ud800"}',

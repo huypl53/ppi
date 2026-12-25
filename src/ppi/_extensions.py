@@ -778,6 +778,20 @@ class ExtensionAPI:
         name = model if isinstance(model, str) else f"{model.provider}/{model.id}"
         self._session._set_model(name, _audit.acting_for(self._name))
 
+    def get_thinking_level(self) -> ThinkingLevel:
+        """The level that the next request asks the model for."""
+        return self._session.thinking_level
+
+    def set_thinking_level(self, level: ThinkingLevel) -> None:
+        """Choose how much the model is asked to think, from the next request on.
+
+        The session records it. A request that runs keeps its level, and the next one
+        uses the new one. If the model does not have the level, it gets the one that
+        `--thinking` would give it. Raises a `ValueError` for a level that is unknown,
+        and changes nothing then.
+        """
+        self._session._set_thinking_level(level, _audit.acting_for(self._name))
+
     def get_active_tools(self) -> list[str]:
         """The names of the tools that the model may call."""
         return list(self._session._active_tools())

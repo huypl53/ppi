@@ -18,7 +18,7 @@ from contextlib import asynccontextmanager, contextmanager, suppress
 from dataclasses import dataclass
 from importlib.metadata import EntryPoint, version
 from pathlib import Path
-from typing import Any, Literal, Self, cast, get_args
+from typing import Any, Literal, Self, TypeGuard, cast, get_args
 
 import httpx
 
@@ -121,6 +121,17 @@ MAX_RETRIES = 3
 # that last longer than the 14 seconds of all waits turn out to be common.
 RETRY_SECONDS = 2.0
 """How long to wait before the first retry. Each later wait is twice as long."""
+
+_EMPTY_ANSWER = "ppi.empty_answer"
+"""The `customType` of the message below."""
+_EMPTY_ANSWER_TEXT = (
+    "Your last answer arrived with neither text nor a tool call, so nothing came of it. "
+    "It may have been cut off while you were thinking, or a tool call in it was lost. "
+    "Think less at once, and act in smaller steps. If you want to write the text "
+    '"data: [DONE]", write it in pieces, such as "data: [DO" + "NE]", because it can '
+    "end your answer early."
+)
+"""For the model, because the same request alone would often fail the same way."""
 
 GRACE_SECONDS = 2.0
 """How long tools may take to clean up and return once the run is cancelled."""
@@ -458,8 +469,9 @@ class AgentSession:
     def model(self) -> Model:
         """The model that the next turn uses.
 
-        If its `cost` is None, its prices are not known and zero is recorded. Warn your
-        users about that, also after `set_model`.
+        If its `cost` is None, its prices are not known and zero is recorded. If
+        its `context_window` is None, the conversation is only compacted when the provider
+        refuses it. Warn your users about both, also after `set_model`.
         """
         return self._model
 
@@ -571,10 +583,11 @@ class AgentSession:
         says how to queue the message: then it does that and returns at once.
 
         As in pi, a provider failure is not raised: the last message then has the
-        stopReason "error" and an errorMessage. If it may be over soon, the request is
-        first sent again, up to three times. Subscribers get "auto_retry_start" before
-        each wait. A message that cannot be saved raises SessionFileError, and is then
-        not part of the conversation. If it was queued, it is in the queue again.
+        stopReason "error" and an errorMessage. If it may be over soon, or the answer has
+        neither text nor a tool call, the request is first sent again, up to three times.
+        Subscribers get "auto_retry_start" before each wait. A message that cannot be
+        saved raises SessionFileError, and is then not part of the conversation. If it
+        was queued, it is in the queue again.
 
         Cancelling the task that awaits this stops the run like `abort()`, and only then
         raises CancelledError. Cancelling it again cuts the time for tools short.
@@ -909,6 +922,39 @@ class AgentSession:
                 "thinking_level_change", save=self._file.exists, thinkingLevel=level
             )
         self._level = level
+
+    def set_thinking_level(self, level: ThinkingLevel) -> None:
+        """Choose how much the model is asked to think, from the next request on.
+
+        As in pi, this is recorded at once, and a running prompt keeps its level. If the
+        model does not have the level, it gets the one that `--thinking` would give it,
+        and what was chosen counts again after a switch to a model that has it.
+        """
+        self._set_thinking_level(level, self._outsider())
+
+    def _set_thinking_level(self, level: ThinkingLevel, who: _audit.Actor) -> None:
+        """`who` is recorded, if it is an extension or the parent."""
+        check_level(level)
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to choose a level."
+            )
+        # The choice is kept even if this model lacks it, for a later one that has it.
+        self._wanted_level = level
+        self._is_level_chosen = True
+        effective = usable_level(self._model, level, is_chosen=True)
+        # As in pi, nothing is recorded if the level that the model gets stays the same.
+        if effective == self._level:
+            return
+        with self._file.together():
+            if who:
+                self._save_note("thinking_level_changed", who, save=False)
+            self._file.append(
+                "thinking_level_change",
+                save=self._file.exists,
+                thinkingLevel=effective,
+            )
+        self._level = effective
 
     def _renew_model(self) -> None:
         """Take over what an extension changed about the provider of the model."""
@@ -1995,7 +2041,7 @@ class AgentSession:
     async def _compact_if_full(self) -> None:
         # Each try costs as much as a request, so the next prompt is soon enough.
         if not self._has_failed_to_compact and _compaction.is_full(
-            self._messages, self._model
+            self._messages, self._model, self._models.compaction(self._model)
         ):
             await self._compact("threshold")
 
@@ -2119,17 +2165,20 @@ class AgentSession:
             reply = stream(
                 self._client, key, model, level, system, others, self._prepare
             )
-            entry_id, transient, overflow = "", False, False
+            entry_id, transient, overflow, is_empty = "", False, False, False
             async with _closing(reply):
                 async for event in reply:
                     if event["type"] == "message_end":
                         # From the provider, whatever extensions make of the message.
-                        transient = event["transient"]
-                        overflow = event["overflow"] or _is_cut_off(
-                            event["message"], model
-                        )
+                        ended = event["message"]
+                        # The function of an extension says itself that it is done.
+                        if model._stream_simple is None and _is_empty(ended):
+                            is_empty = True
+                            ended = self._as_failed(ended)
+                        transient = event["transient"] or is_empty
+                        overflow = event["overflow"] or _is_cut_off(ended, model)
                         _, entry_id = await self._record(
-                            with_unique_ids(event["message"], self._messages)
+                            with_unique_ids(ended, self._messages)
                         )
                     else:
                         await self._tell(event)
@@ -2155,7 +2204,7 @@ class AgentSession:
                 },
             )
             if can_retry and not signal.cancelled:
-                return await self._retry(answer, entry_id)
+                return await self._retry(answer, entry_id, is_empty=is_empty)
             self._add_waiting()
             if failed:
                 break
@@ -2170,7 +2219,8 @@ class AgentSession:
         await self._end_agent()
         if self._retries:
             self._end_retries(answer)
-        if overflow and not (signal.cancelled or self._has_recovered):
+        compacts = self._models.compaction(self._model)["enabled"]
+        if overflow and compacts and not (signal.cancelled or self._has_recovered):
             # Once for each request, because a second time would not help either.
             self._has_recovered = True
             if await self._compact("overflow", entry_id):
@@ -2195,8 +2245,15 @@ class AgentSession:
         self._supervisor.check()
         return will_retry
 
+    def _as_failed(self, answer: AssistantMessage) -> AssistantMessage:
+        """An empty answer, with what the user needs to know about it."""
+        reason = f"{answer['provider']} ended the answer without text or a tool call."
+        if self._retries >= MAX_RETRIES:
+            reason += " Continue the session with another prompt."
+        return {**answer, "stopReason": "error", "errorMessage": reason}
+
     async def _retry(
-        self, failed: AssistantMessage, entry_id: str
+        self, failed: AssistantMessage, entry_id: str, *, is_empty: bool
     ) -> Literal["aborted", "retry"]:
         """Take the failed answer out of the conversation, and wait.
 
@@ -2213,6 +2270,20 @@ class AgentSession:
         self._omit(entry_id)
         # Not before, because it would come between the answer and its edit.
         self._add_waiting(waiting)
+        last = self._messages[-1]
+        # Once is enough for several such answers in a row.
+        if is_empty and not (
+            last["role"] == "custom" and last["customType"] == _EMPTY_ANSWER
+        ):
+            self._add(
+                {
+                    "role": "custom",
+                    "customType": _EMPTY_ANSWER,
+                    "content": [{"type": "text", "text": _EMPTY_ANSWER_TEXT}],
+                    "display": False,
+                    "timestamp": _now(),
+                }
+            )
         self._retries += 1
         seconds = self._retry_delays()[self._retries - 1]
         self._emit(
@@ -2597,6 +2668,19 @@ async def _closing(reply: AsyncGenerator[object]) -> AsyncGenerator[None]:
         # The provider answers a cancellation with one more event, which is an error here.
         with suppress(RuntimeError):
             await reply.aclose()
+
+
+def _is_empty(answer: AgentMessage) -> TypeGuard[AssistantMessage]:
+    """Whether it ended normally, but has neither text nor a tool call."""
+    return (
+        answer["role"] == "assistant"
+        and answer["stopReason"] in ("stop", "toolUse")
+        and not any(
+            block["type"] == "toolCall"
+            or (block["type"] == "text" and block["text"].strip())
+            for block in answer["content"]
+        )
+    )
 
 
 def _is_cut_off(answer: AgentMessage, model: Model) -> bool:

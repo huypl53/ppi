@@ -437,6 +437,11 @@ class CompactionSettings(TypedDict):
     """The conversation is compacted when less than this is left of the context."""
     keepRecentTokens: int
     """About how much of the end of the conversation is kept."""
+    thresholdPercent: NotRequired[float]
+    """Not in pi: compact once the context is fuller than this part of it.
+
+    Above 0 and below 100. It takes the place of `reserveTokens` in the decision.
+    """
 
 
 class CompactionPreparation(TypedDict):

@@ -1,0 +1,32 @@
+<!doctype html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<meta name="color-scheme" content="light dark">
+<title>Session</title>
+<link rel="icon" href="data:,">
+<link rel="stylesheet" href="style.css">
+<script type="module" src="app.js"></script>
+</head>
+<body>
+<header>
+  <h1 id="title">Session</h1>
+  <input id="search" type="search" placeholder="Search ( / )" aria-label="Search" autocomplete="off" spellcheck="false">
+  <label><input type="checkbox" id="errors">Errors only</label>
+  <label title="Off: show the text exactly as written"><input type="checkbox" id="markdown" checked>Markdown</label>
+  <button id="open" type="button">Open all</button>
+  <label title="Show new entries as soon as they are saved"><input type="checkbox" role="switch" id="auto" autocomplete="off" checked>Auto refresh</label>
+  <button id="reload" type="button" title="Read the session again">Reload</button>
+  <span id="status" role="status"></span>
+</header>
+<main>
+  <nav id="outline" aria-label="Turns"></nav>
+  <section id="timeline" tabindex="-1" aria-label="Timeline"></section>
+  <aside aria-label="Details">
+    <div id="event"></div>
+    <div id="overview"></div>
+  </aside>
+</main>
+</body>
+</html>
