@@ -16,6 +16,7 @@ from test_interactive import started as terminal
 from test_sessions import read
 
 NAME = "builtin:fallback"
+SETTING = "fallbackModels"
 FIRST, SECOND, THIRD = "first", "second", "third"
 OVERLOADED = json.dumps({"error": {"message": "Overloaded"}})
 EDIT = {"path": "made.txt", "content": "from the second model\n"}
@@ -192,21 +193,20 @@ def test_a_tool_that_ran_does_not_run_again(
     assert models_asked(server).count(SECOND) == 1
 
 
-def test_a_name_that_is_not_known_is_named_at_the_start(
+def test_a_name_that_is_not_known_is_an_error_at_the_start(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:
-    """The issue asks for an error that stops `ppi`, which the public API cannot do:
-    a model can only be looked up in a handler, and a handler that fails is reported
-    while the agent goes on. See the finding in the report of round 29."""
+    """As `presets` does: the user is told at the start, and no request goes out."""
     put(
         Path.home() / ".ppi" / "settings.json",
-        settings | {"extensions": [NAME], "fallbackModels": ["first", "nonsense"]},
+        settings | {"extensions": [NAME], "fallbackModels": [FIRST, "nonsense"]},
     )
-    server.reply(*openai_reply("Fine"))
+    server.reply(*openai_reply("WRONG"))
     result = run("-p", "Hi")
-    assert "builtin:fallback" in result.stderr
-    assert "Model 'nonsense' is not known" in result.stderr
-    assert models_asked(server) == [FIRST]
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "nonsense" in result.stderr
+    assert SETTING in result.stderr
+    assert server.requests == []
 
 
 def test_ctrl_c_during_the_wait_switches_nothing(
@@ -418,3 +418,58 @@ def test_an_answer_that_does_not_fit_is_not_switched(
     assert [e["modelId"] for e in read(saved()) if e["type"] == "model_change"] == [
         FIRST
     ]
+
+
+def bad_key(server: FakeServer) -> None:
+    server.reply(json.dumps({"error": {"message": "Bad key"}}), status=401)
+
+
+def ran_tool() -> dict[str, Any]:
+    return openai_call("bash", json.dumps({"command": "echo x >> runs"}))
+
+
+def test_a_wrong_key_after_a_tool_ran_does_not_switch(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """One 529, a tool, then a 401. The tool ends the count of the failed request."""
+    down(settings)
+    overloads(server, 1)
+    server.reply(*openai_tools([ran_tool()]))
+    bad_key(server)
+    server.reply(*openai_reply("WRONG"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 401" in result.stderr
+    assert models_asked(server) == [FIRST] * 3
+    assert Path("runs").read_text("utf-8") == "x\n"
+
+
+def test_a_wrong_key_on_a_retry_does_not_switch(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """A 529, then a 401. One retry is not all of them, and the 401 is no outage."""
+    down(settings)
+    overloads(server, 1)
+    bad_key(server)
+    server.reply(*openai_reply("WRONG"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 401" in result.stderr
+    assert models_asked(server) == [FIRST, FIRST]
+    assert [e for e in read(saved()) if e["type"] == "model_change"][-1]["modelId"] == (
+        FIRST
+    )
+
+
+def test_three_overloads_then_a_wrong_key_do_not_switch(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    """Whether that can be told from a used-up outage through the public API."""
+    down(settings)
+    overloads(server, 3)
+    bad_key(server)
+    server.reply(*openai_reply("WRONG"))
+    result = run("-p", "Go")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 401" in result.stderr
+    assert models_asked(server) == [FIRST] * 4
