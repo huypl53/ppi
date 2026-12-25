@@ -21,10 +21,27 @@ GO_ON = (
     "The model {failed} keeps failing, so the work goes on with {next}. "
     "Go on with the same task."
 )
+RETRIED = "request_retried"
+"""The kind of the audit entry that ppi writes before a request is sent again."""
 
 
 def named(model: Model) -> str:
     return f"{model.provider}/{model.id}"
+
+
+def was_retried(branch: list[dict[str, object]]) -> bool:
+    """Whether ppi sent the last request again, so the failure may be over soon.
+
+    A wrong key or a refused request is never sent again, and the session then has no
+    `request_retried` after the last message of the user. Counting failed answers is not
+    enough: three brief ones in an earlier prompt would make a single new one count.
+    """
+    for entry in reversed(branch):
+        if entry["type"] == "message" and entry["message"]["role"] == "user":
+            return False
+        if entry.get("customType") == "ppi.audit" and entry["data"]["kind"] == RETRIED:
+            return True
+    return False
 
 
 def extension(pi: ExtensionAPI) -> None:
@@ -53,6 +70,8 @@ def extension(pi: ExtensionAPI) -> None:
     @pi.on("agent_settled")
     def _(event: AgentSettled, ctx: ExtensionContext) -> None:
         if event["aborted"] or not last or last["stopReason"] != "error":
+            return
+        if not was_retried(ctx.session.get_branch()):
             return
         present = named(ctx.model)
         if present not in names:

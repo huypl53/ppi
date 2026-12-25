@@ -84,3 +84,59 @@ def test_second_model_goes_on_with_the_work(
     assert [request.body["model"] for request in server.requests] == [FIRST] * 4 + [
         SECOND
     ] * 2
+
+
+def down(settings: dict[str, Any]) -> None:
+    put(Path.home() / ".ppi" / "settings.json", settings | ON)
+
+
+def models_asked(server: FakeServer) -> list[str]:
+    return [request.body["model"] for request in server.requests]
+
+
+def test_one_failure_then_an_answer_switches_nothing(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    server.reply(OVERLOADED, status=529)
+    server.reply(*openai_reply("Fine"))
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (0, "Fine\n"), result.stderr
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        f"assistant:{FIRST}:error",
+        f"assistant:{FIRST}:stop",
+    ]
+    assert models_asked(server) == [FIRST, FIRST]
+
+
+def test_a_wrong_key_is_shown_and_switches_nothing(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    server.reply(json.dumps({"error": {"message": "Bad key"}}), status=401)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "401: Bad key" in result.stderr
+    assert "Check the key in LOCAL_KEY" in result.stderr
+    assert outline(saved()) == [f"model_change:{FIRST}", f"assistant:{FIRST}:error"]
+    assert models_asked(server) == [FIRST]
+
+
+def test_all_models_fail_each_is_tried_with_its_retries(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    down(settings)
+    for text in ("Overloaded one", "Overloaded two"):
+        for _ in range(4):
+            server.reply(json.dumps({"error": {"message": text}}), status=529)
+    result = run("-p", "Hi")
+    assert (result.returncode, result.stdout) == (1, ""), result.stderr
+    assert "error 529: Overloaded two" in result.stderr
+    assert models_asked(server) == [FIRST] * 4 + [SECOND] * 4
+    assert outline(saved()) == [
+        f"model_change:{FIRST}",
+        *[f"assistant:{FIRST}:error"] * 4,
+        f"model_change:{SECOND}",
+        *[f"assistant:{SECOND}:error"] * 4,
+    ]
