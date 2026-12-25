@@ -84,6 +84,21 @@ def test_what_cannot_be_seen_is_named(
     assert told.endswith(content.rstrip("\n"))
 
 
+def test_the_nearest_text_is_there_twice(server: FakeServer) -> None:
+    code = "".join(
+        f"def {name}(row):\n    total = row.price * row.count\n    log(total)\n\n"
+        for name in ("buy", "sell")
+    )
+    old = "    total = row.price * row.amount\n    log(total)"
+    told = edit(server, code, old)
+    assert "The most similar text is at lines 2 to 3.\n" in told
+    assert "The same is also at line 6, so check which one you mean.\n" in told
+    # With the line that tells them apart, there is only one.
+    told = edit(server, code, f"def sell(row):\n{old}")
+    assert "The most similar text is at lines 5 to 7.\n" in told
+    assert "also" not in told
+
+
 def test_the_hint_is_for_the_edit_that_failed(server: FakeServer) -> None:
     told = edit(server, CODE, "def fun3(a, b):", "    total5 = a - b * 5")
     assert told.startswith("Could not find edits[1] in code.py.")

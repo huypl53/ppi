@@ -73,6 +73,17 @@ def nearest(lines: Sequence[str], loose: Sequence[str], old: Sequence[str]) -> s
         f"\nThe most similar text is at {_lines(first, last)}.",
         *differences,
     ]
+    # Whole lines only, hence the line breaks around.
+    everything = "\n".join(["", *loose, ""])
+    same = "\n".join(["", *loose[first : last + 1], ""])
+    begin = len("\n".join(["", *loose[:first]]))
+    for at in (everything.find(same), everything.find(same, begin + 1)):
+        if at >= 0 and at != begin:
+            number = everything.count("\n", 0, at) + 1
+            text.append(
+                f"The same is also at line {number}, so check which one you mean."
+            )
+            break
     if shown:
         where = _lines(start, start + len(shown) - 1)
         text += [f"The file has at {where}:", *shown]
