@@ -80,6 +80,8 @@ def describe(
 def extension(pi: ExtensionAPI) -> None:
     pi.register_flag(FLAG, type=str, description="start with this preset")
     presets = read(pi.get_settings())
+    got: dict[str, ThinkingLevel] = {}
+    """The level that the model really got from a preset, if it lacks the wanted one."""
 
     def checked(name: str, models: ModelRegistry) -> tuple[str, ThinkingLevel]:
         """The preset, once all providers are known. Raises a Preset that names it.
@@ -111,6 +113,7 @@ def extension(pi: ExtensionAPI) -> None:
         except PpiError as error:
             raise Preset(name, f"cannot be used: {error}") from None
         pi.set_thinking_level(level)
+        got[name] = pi.get_thinking_level()
 
     broken: list[Preset] = []
     """Why presets cannot be used, found at each start. No request goes out then."""
@@ -151,7 +154,15 @@ def extension(pi: ExtensionAPI) -> None:
         if name:
             apply(name, ctx)
             model, level = presets[name]
-            ctx.ui.notify(f"Now using {name}: {model}, thinking {level}.")
+            note = f"Now using {name}: {model}, thinking {got[name]}."
+            if got[name] != level:
+                note += f" The model does not have the level {level}."
+            ctx.ui.notify(note)
+            return
+        if not presets:
+            ctx.ui.notify(
+                f'There is no preset. Add one under "{SETTING}" in the settings.'
+            )
             return
         lines = [
             "Presets. * marks the one in use. Choose one with /preset NAME:",
@@ -163,5 +174,5 @@ def extension(pi: ExtensionAPI) -> None:
         """Whether the session has the model and the level of this preset now."""
         model, level = presets[name]
         return f"{ctx.model.provider}/{ctx.model.id}" == model and (
-            pi.get_thinking_level() == level
+            pi.get_thinking_level() == got.get(name, level)
         )

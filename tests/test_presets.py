@@ -10,7 +10,10 @@ from typing import Any
 import pytest
 from fake_server import FakeServer, anthropic_reply, openai_reply
 from test_cli import PPI, run
+from test_extension_ui import User
 from test_sessions import read_all
+
+from ppi import create_agent_session
 
 ON = {
     "extensions": ["builtin:presets"],
@@ -311,3 +314,28 @@ def test_a_preset_whose_key_is_missing_names_it_and_sends_no_request(
         "OTHER_KEY environment variable."
     ) in result.stderr
     assert server.requests == []
+
+
+async def test_a_level_that_the_model_lacks_is_said_and_the_preset_is_marked() -> None:
+    ui = User()
+    name = "anthropic/claude-opus-5-6"
+    settings = {"presets": {"low": {"model": name, "thinking": "minimal"}}}
+    async with await create_agent_session(
+        extensions=["builtin:presets"], settings=settings, ui=ui
+    ) as session:
+        await session.prompt("/preset low")
+        level = session.thinking_level
+        assert level != "minimal"
+        said = f"Now using low: {name}, thinking {level}. The model does not have"
+        assert said in ui.seen[-1][1]
+        await session.prompt("/preset")
+        assert "* low: " in ui.seen[-1][1]
+
+
+async def test_without_presets_the_list_says_how_to_add_one() -> None:
+    ui = User()
+    async with await create_agent_session(
+        extensions=["builtin:presets"], ui=ui
+    ) as session:
+        await session.prompt("/preset")
+    assert "There is no preset." in ui.seen[-1][1]
