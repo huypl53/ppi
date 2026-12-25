@@ -1,8 +1,9 @@
 """Stop a model that repeats the same tool call without getting anywhere.
 
 A repetition is the same tool with the same input and the same result, with no
-successful `edit` or `write` in between. The count is kept in the session, so a
-continued one goes on where it stopped, and a prompt of the user starts it again.
+successful `edit` or `write` in between. What was blocked and each stop are kept in
+the session, so that a continued one does not go on by itself after a stop, and a
+prompt of the user starts the count again.
 """
 
 import json
@@ -24,11 +25,11 @@ from ppi import (
 NAME = "loop-guard"
 SETTING = "loopGuardLimit"
 WORK = ("edit", "write")
-"""A call of one of these that runs ends a streak: the model is getting somewhere."""
+"""A call of one of these that succeeds ends a streak: the model is getting somewhere."""
 DEFAULT_LIMIT = 3
 """How many calls in a row of the same kind the guard lets through."""
-MAX_BLOCKS = 2
-"""How often it blocks a call before it stops the run, for each prompt of the user."""
+BLOCKS_WITH_THE_REASON = 2
+"""How often the model is told why before the run is stopped, for each prompt of the user."""
 
 WHY = (
     "The loop guard blocked this call: it is the {when} call in a row that repeats "
@@ -79,25 +80,20 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("session_start")
     def _(event: SessionStartEvent, ctx: ExtensionContext) -> None:
-        """Read the count from the session, so that a continued one goes on."""
+        """Read from the session whether a run was stopped, so that it stays stopped."""
         nonlocal streak, prompts
         streak = Streak()
         prompts = [Prompt()]
         for entry in ctx.session.get_branch():
             match entry:
-                case {
-                    "customType": "loop-guard",
-                    "data": {"tool": str(tool), "blocked": count},
-                }:
-                    # How long the streak was when the file saw it last. The results
-                    # are not kept: what the model gets may differ now.
-                    streak = Streak(tool, "", "", int(count))
                 case {"customType": "loop-guard", "data": {"stopped": True}}:
                     prompts = [Prompt(is_waiting=True)]
 
     @pi.on("input")
     def _(event: InputEvent, _: ExtensionContext) -> None:
         # What the session takes as a prompt of the user starts the count again.
+        nonlocal streak
+        streak = Streak()
         prompts.append(Prompt())
 
     @pi.on("before_agent_start")
@@ -114,14 +110,14 @@ def extension(pi: ExtensionAPI) -> None:
             # of an extension, or the rest of a turn. Nothing may run until the user
             # speaks, and `before_agent_start` lifts the stop when they do.
             return {"block": True, "reason": STOPPED.format(what="the last call")}
-        if streak.tool in WORK:
-            # The change got through, so the model is getting somewhere.
-            streak.tool = ""
         if streak.tool != event["toolName"] or to_json(event["input"]) != streak.given:
             return None
         count = streak.count + 1
         if count < limit:
             return None
+        # A blocked call gets no `tool_result`, so its count is kept here: the next
+        # one of the kind is one more, and is told so.
+        streak.count = count
         what = f'the tool "{event["toolName"]}"'
         reason = WHY.format(what=what, when=which(count))
         pi.append_entry(
@@ -129,8 +125,8 @@ def extension(pi: ExtensionAPI) -> None:
         )
         prompts[-1].blocked += 1
         # The model reads the reason as the result of the call, so it can change its
-        # plan. Twice was enough: it repeats itself whatever it is told.
-        if prompts[-1].blocked < MAX_BLOCKS:
+        # plan. It gets two chances: what repeats itself after that is not listening.
+        if prompts[-1].blocked <= BLOCKS_WITH_THE_REASON:
             return {"block": True, "reason": reason}
         # This also saves the reason and the call, and the prompt then ends as
         # aborted, which the session records.
@@ -139,17 +135,20 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("tool_result")
     def _(event: ToolResultEvent, _: ExtensionContext) -> None:
-        # A result of an edit or write that ran already made `tool_call` forget the
-        # streak, so this begins a new one. The count of one that was blocked comes
-        # from the file, and the result that the model got: without it, a repetition
-        # of the blocked call would be a streak of one, not of one more.
+        # A change that failed did not get the model anywhere, so it ends no streak:
+        # the call that comes after it goes on where the one before it stopped. The
+        # count of one that was blocked comes from the file, and the result that the
+        # model got: without it, a repetition of the blocked call would be a streak of
+        # one, not of one more.
+        if event["toolName"] in WORK and event["isError"]:
+            return
         streak.again(
             event["toolName"], to_json(event["input"]), to_json(event["content"])
         )
 
     @pi.on("agent_end")
     def _(event: Any, _: ExtensionContext) -> None:
-        if prompts[-1].blocked >= MAX_BLOCKS:
+        if prompts[-1].blocked > BLOCKS_WITH_THE_REASON:
             pi.append_entry(NAME, {"stopped": True})
 
 
