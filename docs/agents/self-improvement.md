@@ -19,11 +19,12 @@ How you use your tools is part of what the verifier judges.
 
 - Read files with `read`, with an offset and a limit. `bash` is for searching and running.
 - Give `bash` a `timeout` for whatever may not end by itself: a server, a script that starts one, and every script with `FakeServer`, which keeps the process alive if the script fails before it closes it.
-- Run Python with `uv run python`. There is no `python`, and `python3` does not have `ppi`. Write a script of more than a few lines to a file, and correct it with `edit`.
+- Run Python with `uv run python`. There is no `python`, and `python3` does not have `ppi`. Write a script of more than a few lines to a file with `write`, and correct it with `edit`: these check it at once, and `cat > file` in `bash` does not. One worker made 98 scripts that way, and six of its runs failed for a name or an import that the check would have told.
 - End what you start, also when your script fails: servers, and `tmux`. Give `tmux` a server of its own (`tmux -L name`), and run `kill-server` before you delete its directory. Without its socket, it and the `ppi` in it run on out of reach. Kill by the PID that you kept, or by the name of your own temporary directory: other workers and the user run `ppi` as well.
 - Set `HOME` to a temporary directory before `ppi` is imported or started, also in a short script: otherwise its sessions end up in the real `~/.ppi`.
 - `sed` and `grep` are those of macOS. `sed` has no `,+8p`: use `read`, or `grep -A 8`. A pattern with `{` or a leading `-` needs `grep -F -e`.
 - Look for a path before you use it. `pi-dev` is beside the main checkout: `AGENTS.md` has the command that finds it.
+- Before you run a script that may take minutes, work out how long it needs, and run it with small data first. One that typed a million characters with a pause after each was run ten times until its time was up.
 - After an error, find its cause before you send the call again. The same call fails the same way.
 
 ## Known defects of the provider
