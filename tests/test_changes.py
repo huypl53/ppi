@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import random
 import resource
 import signal
 import subprocess
@@ -498,14 +499,40 @@ async def test_very_large_edits_are_described_quickly(
     assert lines[-3:] == ["+new 19999", " end", "\\ No newline at end of file"]
 
 
+async def test_a_change_between_equal_lines_has_its_context(
+    server: FakeServer, project: Path
+) -> None:
+    (project / "f.txt").write_text("top\n" + "same\n" * 9 + "end\n", encoding="utf-8")
+    edits = [{"oldText": "top\nsame\n", "newText": "top\n"}]
+    (result,) = await call(server, ("edit", {"path": "f.txt", "edits": edits}))
+    details = result.get("details")
+    assert isinstance(details, dict)
+    context = " same\n" * 4
+    hunk = f"@@ -6,6 +6,5 @@\n{context}-same\n end\n"
+    assert details["patch"] == f"--- f.txt\n+++ f.txt\n{hunk}"
+
+
+async def test_an_edit_that_takes_long_to_describe_is_made_without_it(
+    server: FakeServer, project: Path
+) -> None:
+    lines = "same\n" * 60_000
+    (project / "f.txt").write_text(f"first\n{lines}last\n", encoding="utf-8")
+    edits = [{"oldText": name, "newText": "new"} for name in ("first", "last")]
+    (result,) = await call(server, ("edit", {"path": "f.txt", "edits": edits}))
+    assert result["isError"] is False
+    assert "details" not in result
+    assert (project / "f.txt").read_text("utf-8") == f"new\n{lines}new\n"
+
+
 async def test_edit_aborted_before_it_writes_claims_nothing(
     server: FakeServer, project: Path
 ) -> None:
-    old, new = (
-        "".join(f"{name} {n}\n" for n in range(1500)) for name in ("old", "new")
-    )
+    # So many equal lines between two changes take a while to compare.
+    kinds = random.Random(1)
+    lines = "".join(f"line {kinds.randrange(150)}\n" for _ in range(49_000))
+    old = f"first\n{lines}last\n"
     (project / "f.txt").write_text(old, encoding="utf-8")
-    edits = [{"oldText": old, "newText": new}]
+    edits = [{"oldText": name, "newText": "new"} for name in ("first", "last")]
     server.reply(*anthropic_tools(("edit", {"path": "f.txt", "edits": edits})))
     async with await create_agent_session(persist=False) as session:
         started = asyncio.Event()

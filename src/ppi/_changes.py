@@ -9,12 +9,13 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from difflib import SequenceMatcher
 from itertools import accumulate, chain, islice, pairwise
-from operator import add
+from operator import concat
+from os.path import commonprefix
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
-from ppi._diff import Change, edit_details
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult
 
@@ -111,6 +112,14 @@ _PLAIN = str.maketrans(
 type _Place = tuple[int, int]
 """A line and a column."""
 
+type _Tag = Literal["replace", "delete", "insert", "equal"]
+
+CONTEXT = 4
+"""Unchanged lines that are shown on each side of a change, as in pi."""
+
+MAX_COMPARED = 50_000
+"""Lines from the first change to the last one. About two seconds if many are equal."""
+
 
 async def edit(
     cwd: str, signal: CancelSignal, path: str, edits: list[dict[str, str]]
@@ -138,15 +147,14 @@ async def edit(
             # The model does not see a byte order mark, so it cannot be part of a match.
             text = content.removeprefix("\ufeff")
             mark = content[: len(content) - len(text)]
-            changed, changes = apply_edits(text, edits, path)
+            changed = apply_edits(text, edits, path)
             new = (mark + changed).encode()
             done = f"Successfully replaced {len(edits)} block(s) in {path}."
             result: ToolResult = {"content": [{"type": "text", "text": done}]}
             # What only describes the change must not stop it.
             with suppress(Exception):
-                result["details"] = edit_details(
-                    path, _unify(text), _unify(changed), changes
-                )
+                if details := _details(path, _unify(text), _unify(changed)):
+                    result["details"] = details
             # As in pi, because the description may have taken a while.
             if signal.cancelled:
                 raise ValueError("Operation aborted")
@@ -171,9 +179,7 @@ async def write(cwd: str, signal: CancelSignal, path: str, content: str) -> str:
     return await _in_turn(change, signal)
 
 
-def apply_edits(
-    content: str, edits: list[dict[str, str]], path: str
-) -> tuple[str, list[Change]]:
+def apply_edits(content: str, edits: list[dict[str, str]], path: str) -> str:
     """The content with every edit made, each matched against the original content.
 
     The rules are pi's. Line endings do not matter for a match, and the content keeps
@@ -259,25 +265,110 @@ def apply_edits(
 
     for line, content_ in normalized.items():
         lines[line] = content_
-    ended = list(map(add, lines, endings))
+    ended = list(map(concat, lines, endings))
     kept = "".join(ended)
     starts = [0, *accumulate(map(len, ended))]
     result = ""
     done = 0
-    changes: list[Change] = []
     for (line, column), (end_line, end_column), _, new in matches:
-        added = new.count("\n")
         new = new.replace("\n", _ending(endings, line))
         result = _join(_join(result, kept[done : starts[line] + column]), new)
-        last = end_line - (end_line > line and not end_column)
-        changes.append((line, last, added - (end_line - line)))
         done = starts[end_line] + end_column
     result = _join(result, kept[done:])
     if _unify(result) == text:
         raise ValueError(
             f"No changes made to {path}. The replacement produced identical content."
         )
-    return result, changes
+    return result
+
+
+class _Matcher(SequenceMatcher[str]):
+    """Searches only between the first change and the last one.
+
+    Difflib is slow if a long file has many equal lines, and most edits are small.
+    """
+
+    def __init__(self, before: list[str], after: list[str]) -> None:
+        super().__init__()
+        start = len(commonprefix([before, after]))
+        ends = [lines[start:][::-1] for lines in (before, after)]
+        same = len(commonprefix(ends))
+        end, new_end = len(before) - same, len(after) - same
+        self.compared = max(end, new_end) - start
+        self._sides = before[start:end], after[start:new_end]
+        self._start = start
+        self._same = same
+
+    def get_opcodes(self) -> list[tuple[_Tag, int, int, int, int]]:
+        start, (before, after) = self._start, self._sides
+        end, new_end = start + len(before), start + len(after)
+        between = SequenceMatcher(a=before, b=after).get_opcodes()
+        return [
+            ("equal", 0, start, 0, start),
+            *(
+                (tag, start + i, start + i_end, start + j, start + j_end)
+                for tag, i, i_end, j, j_end in between
+            ),
+            ("equal", end, end + self._same, new_end, new_end + self._same),
+        ]
+
+
+def _details(path: str, old: str, new: str) -> dict[str, object] | None:
+    """What an edit changed, in the format that pi stores and shows.
+
+    The texts have plain line feeds. Difflib can pair up other lines than pi does. None
+    if a comparison could take too long.
+    """
+    before, after = _lines(old), _lines(new)
+    matcher = _Matcher(before, after)
+    if matcher.compared > MAX_COMPARED:
+        return None
+    width = len(str(max(old.count("\n"), new.count("\n")) + 1))
+    gap = f" {'':{width}} ..."
+    diff: list[str] = []
+    patch = [f"--- {path}", f"+++ {path}"]
+    first_changed: int | None = None
+    end = 0
+
+    def add(sign: str, lines: list[str], first: int, last: int) -> None:
+        for number, line in enumerate(lines[first:last], first + 1):
+            text = line.removesuffix("\n")
+            diff.append(f"{sign}{number:{width}} {text}")
+            patch.append(sign + text)
+            if text == line:
+                patch.append("\\ No newline at end of file")
+
+    for group in matcher.get_grouped_opcodes(CONTEXT):
+        start, new_start = group[0][1], group[0][3]
+        end, new_end = group[-1][2], group[-1][4]
+        size, new_size = end - start, new_end - new_start
+        if start:
+            diff.append(gap)
+        # An empty range is named by the line before it.
+        patch.append(
+            f"@@ -{start + bool(size)},{size} +{new_start + bool(new_size)},{new_size} @@"
+        )
+        for tag, i, i_end, j, j_end in group:
+            if tag == "equal":
+                add(" ", before, i, i_end)
+                continue
+            if first_changed is None:
+                first_changed = j + 1
+            add("-", before, i, i_end)
+            add("+", after, j, j_end)
+    if end < len(before):
+        diff.append(gap)
+    return {
+        "diff": "\n".join(diff),
+        "patch": "\n".join(patch) + "\n",
+        "firstChangedLine": first_changed,
+    }
+
+
+def _lines(text: str) -> list[str]:
+    """The lines with their line feeds, which the last one may lack."""
+    *lines, last = text.split("\n")
+    return [*(line + "\n" for line in lines), *([last] if last else [])]
 
 
 def _unify(text: str) -> str:
