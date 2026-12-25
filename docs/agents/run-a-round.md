@@ -49,7 +49,7 @@ The transcript shows what the worker does not report: what `ppi` and its rules c
 python3 docs/agents/tool_use.py <session.jsonl>
 ```
 
-It lists the failed calls, those that failed but ended with exit status 0, those that took over two minutes, and how often `bash` only read a file. Then read the calls around them, and look for a wrong use of `bash` that no error shows, answers that are empty or end in an error, the same call sent again, and long reading without a change. Give every failure one cause:
+It lists the failed calls, without those whose answer was no, such as a red test or a `grep` that found nothing, those that failed but ended with exit status 0, those that took over two minutes, and how often `bash` only read a file. Then read the calls around them, and look for a wrong use of `bash` that no error shows, answers that are empty or end in an error, the same call sent again, and long reading without a change. Give every failure one cause:
 
 | Cause | What to do |
 | --- | --- |
@@ -60,7 +60,7 @@ It lists the failed calls, those that failed but ended with exit status 0, those
 
 Done when every failed call has a cause, and every cause that came up twice has an issue or a rule. If a cause comes back although the rules name it, the rule did not work: make it an issue for `ppi`, such as a better description or message of the tool.
 
-**Tool use** is part of the verdict of each round: failed calls of all calls, by cause, beside those of the last round. It does not reject a change that works, but the next round starts only after its causes have been dealt with. The first eight sessions had 124 failed calls of 2,547, 44 of them by the provider.
+**Tool use** is part of the verdict of each round: failed calls of all calls, by cause, beside those of the last round. It does not reject a change that works, but the next round starts only after its causes have been dealt with. By this count, rounds 41 to 50 had 97 failed calls of 2,304, and 51 to 57 without 53 had 85 of 2,011: 4.2 % both.
 
 ## Close the loop
 

@@ -18,6 +18,12 @@ CAUSES = {
     "edit did not match": r"Could not find|No changes made|overlap in",
     "timed out": r"Command timed out",
 }
+SAID_NO = re.compile(
+    r"AssertionError|\b[1-9]\d* fail(ed)?\b|Found \d+ errors?\.|would be reformatted"
+    r"|^\(no output\)\s+Command exited with code 1$"
+)
+"""A command that ran well and whose answer is no: a red test, a linter, a grep that found
+nothing. That is what it is for, and no wrong use of a tool."""
 SLOW = 120
 READS = re.compile(r"\s*(cd \S+ && )?(cat|head|tail|sed -n) [^|;&<>]*$")
 
@@ -28,7 +34,7 @@ def main(path: Path) -> None:
     failed: Counter[str] = Counter()
     hidden: Counter[str] = Counter()
     lines: list[str] = []
-    reads = 0
+    reads = said_no = 0
     for line in path.read_text(encoding="utf-8").splitlines():
         entry = json.loads(line)
         message = entry.get("message") or {}
@@ -53,8 +59,17 @@ def main(path: Path) -> None:
             # The end holds the error, and the middle may quote a file that has such words.
             found = (c for c, words in CAUSES.items() if re.search(words, text[-600:]))
             cause = next(found, None)
-            if message.get("isError"):
-                cause = cause or "other, such as a grep that found nothing"
+            if (
+                message.get("isError")
+                and name == "bash"
+                and SAID_NO.search(text[-600:])
+            ):
+                said_no += 1
+                if seconds < SLOW:
+                    continue
+                cause = "the answer was no"
+            elif message.get("isError"):
+                cause = cause or "other"
                 failed[cause] += 1
             elif cause and name == "bash":
                 hidden[cause] += 1
@@ -68,6 +83,7 @@ def main(path: Path) -> None:
             )
     print(f"{path.name}: {names.total()} calls {dict(names)}")
     print(f"  failed: {failed.total()} {dict(failed)}")
+    print(f"  not counted, because the answer was no: {said_no}")
     print(f"  failed with exit 0, by their words: {hidden.total()} {dict(hidden)}")
     print(f"  bash calls that only read a file: {reads}")
     print("\n".join(lines))
