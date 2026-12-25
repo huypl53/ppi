@@ -52,11 +52,18 @@ def results(session: AgentSession) -> list[str]:
     return [
         message["content"][0]["text"]
         for message in session.messages
-        if message["role"] == "toolResult"
+        if message["role"] == "toolResult" and message["content"][0]["type"] == "text"
     ]
 
 
-def answer(session: AgentSession) -> dict[str, Any]:
+def said(session: AgentSession) -> str:
+    """The text of the last answer of the model."""
+    last = session.messages[-1]
+    assert last["role"] == "assistant" and last["content"][0]["type"] == "text"
+    return last["content"][0]["text"]
+
+
+def answer(session: AgentSession) -> Any:
     return [m for m in session.messages if m["role"] == "assistant"][-1]
 
 
@@ -77,7 +84,7 @@ async def test_the_third_same_call_is_blocked_with_the_reason(
     assert told[:2] == [RESULT, RESULT]
     assert len(told) == 3 and BLOCKED in told[2] and "third" in told[2]
     assert count == [{"blocked": 3, "tool": "bash", "input": CALL[1]}]
-    assert "Done" in session.messages[-1]["content"][0]["text"]
+    assert "Done" in said(session)
 
 
 async def test_the_run_stops_if_the_model_repeats_the_blocked_call(
@@ -144,7 +151,7 @@ async def test_an_edit_between_the_calls_ends_the_count(server: FakeServer) -> N
         RESULT,
         RESULT,
     ]
-    assert "Done" in session.messages[-1]["content"][0]["text"]
+    assert "Done" in said(session)
     assert recorded(session.session_file) == []
 
 

@@ -36,7 +36,7 @@ EXAMPLES = {
     "docs/packages.md": {"sh": 2, "text": 2, "toml": 1},
     "docs/sdk.md": {"python": 4},
     "docs/reference/audit.md": {"sh": 1},
-    "docs/reference/built-in-extensions.md": {"json": 1, "markdown": 1},
+    "docs/reference/built-in-extensions.md": {"json": 2, "markdown": 1},
     "docs/reference/child-sessions.md": {"python": 1},
     "docs/reference/extensions.md": {"python": 2},
     "docs/reference/running.md": {"sh": 1},
@@ -184,13 +184,50 @@ def test_json_mode(server: FakeServer) -> None:
     assert "Only report, change nothing." in json.dumps(server.requests[0].body)
 
 
+def example_with(setting: str) -> str:
+    """The json example of the built-in extensions that sets `setting`, wherever it is."""
+    (found,) = [
+        code
+        for code in examples("docs/reference/built-in-extensions.md", "json")
+        if setting in code
+    ]
+    return found
+
+
 def test_todo_without_reminders(server: FakeServer) -> None:
-    put(settings(), examples("docs/reference/built-in-extensions.md", "json")[0])
+    put(settings(), example_with("todoReminders"))
     open_ = {"todos": [{"text": "Fix", "status": "pending"}]}
     server.reply(*anthropic_tools(("todo", open_)))
     server.reply(*anthropic_reply("Later"))
     done = run("-p", "Go")
     assert (done.returncode, done.stdout) == (0, "Later\n")
+
+
+def test_a_loop_guard_limit_in_the_settings(server: FakeServer) -> None:
+    """The example with `loopGuardLimit`: the fourth same call is blocked, not the third."""
+    put(settings(), example_with("loopGuardLimit"))
+    call = ("bash", {"command": "echo -n hi; echo"})
+    server.reply(*anthropic_tools(call))
+    server.reply(*anthropic_tools(call))
+    server.reply(*anthropic_tools(call))
+    server.reply(*anthropic_tools(call))
+    server.reply(*anthropic_reply("Done"))
+    done = run("-p", "Go")
+    assert (done.returncode, done.stdout, done.stderr) == (0, "Done\n", "")
+    told = [
+        r.body["messages"][-1]["content"][0]["content"]
+        for r in server.requests
+        if r.body["messages"][-1]["role"] == "user"
+        and r.body["messages"][-1]["content"][0]["type"] == "tool_result"
+    ]
+    assert told[:3] == ["hi\n", "hi\n", "hi\n"]
+    # The limit is four: the fourth same call is the one that is blocked.
+    assert len(told) == 4 and "fourth" in told[3] and "loop guard" in told[3]
+    (path,) = Path.home().rglob("*.jsonl")
+    blocked = [json.loads(line) for line in path.read_text("utf-8").splitlines()]
+    assert [e["data"] for e in blocked if e.get("customType") == "loop-guard"] == [
+        {"blocked": 4, "tool": "bash", "input": call[1]}
+    ]
 
 
 def test_an_agent_file(server: FakeServer) -> None:
