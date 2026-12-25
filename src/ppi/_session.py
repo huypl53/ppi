@@ -910,6 +910,39 @@ class AgentSession:
             )
         self._level = level
 
+    def set_thinking_level(self, level: ThinkingLevel) -> None:
+        """Choose how much the model is asked to think, from the next request on.
+
+        As in pi, this is recorded at once, and a running prompt keeps its level. If the
+        model does not have the level, it gets the one that `--thinking` would give it,
+        and what was chosen counts again after a switch to a model that has it.
+        """
+        self._set_thinking_level(level, self._outsider())
+
+    def _set_thinking_level(self, level: ThinkingLevel, who: _audit.Actor) -> None:
+        """`who` is recorded, if it is an extension or the parent."""
+        check_level(level)
+        if self._closed:
+            raise SessionClosedError(
+                "This session is closed. Create a new one to choose a level."
+            )
+        # The choice is kept even if this model lacks it, for a later one that has it.
+        self._wanted_level = level
+        self._is_level_chosen = True
+        effective = usable_level(self._model, level, is_chosen=True)
+        # As in pi, nothing is recorded if the level that the model gets stays the same.
+        if effective == self._level:
+            return
+        with self._file.together():
+            if who:
+                self._save_note("thinking_level_changed", who, save=False)
+            self._file.append(
+                "thinking_level_change",
+                save=self._file.exists,
+                thinkingLevel=effective,
+            )
+        self._level = effective
+
     def _renew_model(self) -> None:
         """Take over what an extension changed about the provider of the model."""
         if not self._is_running:
