@@ -35,17 +35,21 @@ class Handler(BaseHTTPRequestHandler):
     error_message_format = ""
 
     def do_GET(self) -> None:
-        status, kind, body = self._answer()
+        status, kind, body, tag = self._answer()
         self.send_response(status)
         self.send_header("Content-Type", f"{kind}; charset=utf-8")
-        self.send_header("Content-Length", str(len(body)))
+        if status != 304:  # There, it would be the length of what is not sent.
+            self.send_header("Content-Length", str(len(body)))
+        if tag:
+            self.send_header("ETag", tag)
         for name, value in HEADERS.items():
             self.send_header(name, value)
         self.end_headers()
         self.wfile.write(body)
 
-    def _answer(self) -> tuple[int, str, bytes]:
-        nothing = 404, "text/plain", b""
+    def _answer(self) -> tuple[int, str, bytes, str]:
+        """The status, the type, the content, and what names this state of the session."""
+        nothing = 404, "text/plain", b"", ""
         hosts = self.headers.get_all("Host", [])
         if len(hosts) != 1 or not HOST.fullmatch(hosts[0]):
             return nothing
@@ -55,16 +59,23 @@ class Handler(BaseHTTPRequestHandler):
         if path is None:
             return nothing
         if name == "session":
+            # shortcut: each change sends the whole session, send only what is new when
+            # long ones make that slow.
             try:
-                return 200, "application/json", read_trace(path)
+                # Before reading, so that what is written meanwhile is new the next time.
+                stat = path.stat()
+                tag = f'"{stat.st_mtime_ns}-{stat.st_size}"'
+                if self.headers.get("If-None-Match") == tag:
+                    return 304, "application/json", b"", tag
+                return 200, "application/json", read_trace(path), tag
             except Exception as error:  # noqa: BLE001 - the page shows it
                 text = f"Could not read {path}: {error}"
-                return 500, "text/plain", text.encode("utf-8", "replace")
+                return 500, "text/plain", text.encode("utf-8", "replace"), ""
         file = PAGE / (name or "index.html")
         # Only what is right there, so that no name leads out of the directory.
         if file not in PAGE.iterdir() or file.suffix not in TYPES:
             return nothing
-        return 200, TYPES[file.suffix], file.read_bytes()
+        return 200, TYPES[file.suffix], file.read_bytes(), ""
 
     def log_message(self, format: str, *args: object) -> None:
         """The terminal belongs to the conversation."""

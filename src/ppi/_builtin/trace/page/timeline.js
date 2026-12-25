@@ -23,9 +23,9 @@ export const turnName = (t) => (t.n ? `Turn ${t.n}` : 'Start');
 
 function drawHead(turn) {
   const count = turn.events.reduce((n, ev) => n + calls(ev).length, 0);
-  return h('summary', {}, h('strong', {}, turnName(turn)), h('span', {}, fmtClock(turn.start)), h('span', {}, fmtDur(turn.ms)),
+  return h('div', {}, h('strong', {}, turnName(turn)), h('span', {}, fmtClock(turn.start)), h('span', {}, fmtDur(turn.ms)),
     count > 0 && h('span', {}, plural(count, 'tool call')),
-    turn.failures > 0 && h('span', { class: 'error-text' }, plural(turn.failures, 'failure')));
+    turn.failures > 0 && h('span', { class: 'error-text' }, plural(turn.failures, 'failure'))).childNodes;
 }
 
 /** All strings in a value, for the search. Signatures are only noise. */
@@ -54,8 +54,9 @@ export class Timeline {
         this.rows.set(ev.id, row);
         return row.node;
       });
-      const section = this.turns.get(turn.id) ?? h('details', { class: 'turn', open: true });
-      place(section, [drawHead(turn), ...nodes]);
+      const section = this.turns.get(turn.id) ?? h('details', { class: 'turn', open: true }, h('summary'));
+      section.firstChild.replaceChildren(...drawHead(turn));
+      place(section, [section.firstChild, ...nodes]);
       sections.set(turn.id, section);
     }
     this.turns = sections;
@@ -64,8 +65,8 @@ export class Timeline {
     this.filter();
   }
 
-  /** Hide what does not match the filters. */
-  filter() {
+  /** Hide what does not match the filters. Only a new search opens rows: the reader may have closed one since. */
+  filter({ opens = false } = {}) {
     const query = $('search').value.trim().toLowerCase(), onlyErrors = $('errors').checked;
     let shown = 0;
     for (const { ev, text, node } of this.rows.values()) {
@@ -73,12 +74,12 @@ export class Timeline {
       if (!node.hidden) shown++;
     }
     for (const section of this.turns.values()) section.hidden = !section.querySelector('.ev:not([hidden])');
-    this.mark(query);
+    this.mark(query, opens);
     return { shown, total: this.rows.size };
   }
 
-  /** Highlight the matches, and open what hides one. */
-  mark(query) {
+  /** Highlight the matches, and open what hides one if asked to. */
+  mark(query, opens) {
     CSS.highlights?.delete('match');
     if (!query) return;
     const ranges = [];
@@ -90,7 +91,7 @@ export class Timeline {
       for (let at = text.indexOf(query); at !== -1; at = text.indexOf(query, at + query.length)) {
         ranges.push(new StaticRange({ startContainer: node, startOffset: at, endContainer: node, endOffset: at + query.length }));
       }
-      if (text.includes(query) && !node.parentElement.closest('summary')) reveal(node.parentElement);
+      if (opens && text.includes(query) && !node.parentElement.closest('summary')) reveal(node.parentElement);
     }
     CSS.highlights?.set('match', new Highlight(...ranges));
   }
@@ -112,6 +113,17 @@ export class Timeline {
     return row.ev;
   }
 
+  isAtEnd() {
+    const box = $('timeline');
+    return box.scrollHeight - box.clientHeight - box.scrollTop < 5;
+  }
+
+  /** Rows get their real height only once they are in view, so the end moves for some frames. */
+  goToEnd(frames = 5) {
+    $('timeline').scrollTop = $('timeline').scrollHeight;
+    if (frames) requestAnimationFrame(() => this.goToEnd(frames - 1));
+  }
+
   /** The ID of the next visible entry that passes the test, from the selected one on. */
   next(step, test = () => true) {
     const ids = [...this.rows.keys()];
@@ -124,17 +136,21 @@ export class Timeline {
   }
 }
 
-/** Make these the children, and leave alone those that are in place, so that nothing scrolls. */
-function place(parent, nodes) {
+/** Make these the children. Those that stay are not moved, which would lose the focus, marked text and scrolling in them. */
+export function place(parent, nodes) {
+  const kept = new Set(nodes);
+  for (const node of [...parent.childNodes]) if (!kept.has(node)) node.remove();
   nodes.forEach((node, i) => {
     if (parent.childNodes[i] !== node) parent.insertBefore(node, parent.childNodes[i] ?? null);
   });
-  while (parent.childNodes.length > nodes.length) parent.lastChild.remove();
 }
 
 function keepOpen(from, to) {
   const old = from.querySelectorAll('details');
-  to.querySelectorAll('details').forEach((d, i) => { d.open ||= Boolean(old[i]?.open); });
+  to.querySelectorAll('details').forEach((d, i) => {
+    // A call that has just failed is open, even if it was closed while it ran.
+    if (old[i] && (old[i].open || old[i].className === d.className)) d.open = old[i].open;
+  });
 }
 
 function reveal(node) {

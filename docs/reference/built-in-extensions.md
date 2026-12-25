@@ -49,7 +49,7 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 
 ## trace
 
-`/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. You can search in it, and show only the errors. Reload it to see what has come since.
+`/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. You can search in it, and show only the errors. What is saved while the page is open appears within about two seconds, and you keep your place: only at the end of the page does the view go along. _Auto refresh_ turns that off, and _Reload_ then shows what has come since.
 
 | Command | Shows |
 | --- | --- |
@@ -61,5 +61,6 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 
 - The page only reads the file. It loads nothing from the internet.
 - **Who has the address can read the session**, with all that the agent has read. Only programs on your computer can reach it, and it has a random part that they would have to know.
-- It ends with `ppi` and at `/reload`. A page that is still open keeps what it shows. `/trace` gives you a new address.
+- A message appears once it is complete, because the file has it only then. A page that you cannot see asks for nothing until you come back to it.
+- It ends with `ppi` and at `/reload`. A page that is still open says so, and keeps what it shows. `/trace` gives you a new address.
 - Without a prompt there is nothing to show yet, and with `--no-session` there never is.
