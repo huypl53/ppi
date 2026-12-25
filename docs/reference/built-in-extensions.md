@@ -1,6 +1,6 @@
 # Built-in extensions
 
-`ppi` has two extensions of its own, `builtin:todo` and `builtin:subagent`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
+`ppi` has three extensions of its own, `builtin:todo`, `builtin:subagent` and `builtin:trace`. They are off until you [turn them on](../first-use.md#turn-on-more). One that is off is not even imported, and adds nothing to a request. A change of the settings applies at the next start or `/reload`.
 
 They load after all others, also with `-e`, so any extension can replace their tools and commands. A name that does not exist is an error that lists the ones that do, and `ppi` does not start. The settings of a project can turn one on once you [trust](project-trust.md) it, and its list replaces yours. An application passes `"builtin:NAME"` in `extensions=`, or `extensions` in `settings=`.
 
@@ -46,3 +46,20 @@ Search widely first, then read only what matters. Answer with paths and line num
 - Ctrl-C stops all sub-agents with the commands that they run. What they have changed until then stays.
 
 You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
+
+## trace
+
+`/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. You can search in it, and show only the errors. Reload it to see what has come since.
+
+| Command | Shows |
+| --- | --- |
+| `/trace` | this session |
+| `/trace 0199c3f2` | the session whose ID starts with that, of any directory |
+| `/trace path/to/session.jsonl` | the session in this file, such as that of a sub-agent, which `/agents` names |
+| `ppi -p /trace` | a list of all sessions, latest first |
+| `ppi -p "/trace 0199c3f2"` | the same page without a conversation, until you press Ctrl-C |
+
+- The page only reads the file. It loads nothing from the internet.
+- **Who has the address can read the session**, with all that the agent has read. Only programs on your computer can reach it, and it has a random part that they would have to know.
+- It ends with `ppi` and at `/reload`. A page that is still open keeps what it shows. `/trace` gives you a new address.
+- Without a prompt there is nothing to show yet, and with `--no-session` there never is.
