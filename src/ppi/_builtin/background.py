@@ -1,225 +1,263 @@
-"""Commands that run in the background while the conversation goes on.
+"""Commands that run in the background as jobs, while the conversation goes on.
 
-The model starts one with `job_start`, sees what one has written so far with
-`job_output`, and stops one with `job_stop`. When one ends, a message tells the model
-its number, its exit status and the end of its output, whether the agent was working or
-not. `/jobs` shows all of them to the user, and the status line how many run.
+`bash` gets one more input for it. There is no tool of its own that takes a command, so
+that a permission gate for `bash` sees them all.
 """
 
 import asyncio
-import itertools
-from typing import Any
+import os
+import shutil
+import tempfile
+from dataclasses import dataclass
 
 from ppi import (
-    CommandContext,
     ExtensionAPI,
     ExtensionContext,
+    MessageEnd,
     NewCustomMessage,
     SessionShutdownEvent,
     SessionStartEvent,
     SettingsError,
     ToolContext,
+    ToolOutput,
+    UserInterface,
+    create_bash_tool,
 )
-
-from ._background import HOW, Job, cut, label, printable, start, stop
-
-NAME = "background"
-"""Of the extension, and of the message and the entry that tell of a job."""
-
-MAX_RUNNING = 4
-"""How many jobs can run at once, unless `backgroundJobs` in the settings says more."""
 
 SETTING = "backgroundJobs"
+MAX_JOBS = 4
+
+MAX_LINES = 2000
+MAX_BYTES = 50 * 1024
+"""How much of the output the model gets, as from `bash`."""
+
+SCRIPT = """\
+code=$("$0" -c "$1" 9>&1 >"$2" 2>&1; echo $?)
+trap "" TERM
+kill 0
+exit "$code"
+"""
+"""Runs the command $1 with the shell $0, and writes its output to the file $2.
+
+`$(...)` waits until nobody has descriptor 9 open any more. So the job lasts as long as
+what the command has left in the background, which would otherwise outlive the session.
+What has closed the descriptor is ended with the job.
+"""
 
 DESCRIPTION = """\
-Start a bash command that runs in the background, in the directory of the conversation, \
-and return at once with its number. Use it for a command that takes long and whose \
-result is not needed for the next step. Do not start one for a command that the next \
-step needs, or that takes no time. When a job ends, a message tells you its number, its \
-exit status and the end of its output. See what a job has written so far with \
-job_output, and stop it with job_stop. At most {limit} run at once."""
-TOOL_OUTPUT = (
-    "Show what a background job has written so far, and whether it still runs. Give the "
-    "number that job_start returned, or nothing to see the output of every job."
-)
-TOOL_STOP = (
-    "Stop a background job and all that it started, by the number that job_start "
-    "returned. What it has changed stays. Its output is told of as usual."
-)
-END = """\
-[Automatic message from the background tool, not from the user]
-Background job {label} is over: exit code {code}.
-{output}"""
-FAILED = """\
-[Automatic message from the background tool, not from the user]
-Background job {label} failed: exit code {code}.
-{output}"""
-STOPPED = """\
-[Automatic message from the background tool, not from the user]
-Background job {label} was stopped: exit code {code}.
-{output}"""
-STILL = "Job {label} still runs. Its output so far:\n{output}"
+ With background, the command runs on as a job while you work, and this returns at once \
+with its number. When the job ends, a message brings you its exit code and its output, so \
+do not wait or ask for it. See the output so far with job_output, and end it with \
+job_stop. At most {limit} jobs run at once, and all are stopped when the session ends."""
+
+NOTE = "[Automatic message from the background extension, not from the user]"
+
+
+@dataclass(eq=False)
+class Job:
+    number: int
+    command: str
+    log: str
+    state: str = "is running"
+    output: str = ""
+    """Once it has ended. Until then it is only in the log."""
+    work: asyncio.Task[None] | None = None
+    stopped: str = ""
+    """The state that it gets because somebody stops it."""
+    is_told: bool = False
+    """Whether the model knows how it ended."""
+
+    @property
+    def is_running(self) -> bool:
+        return self.state == "is running"
+
+    @property
+    def title(self) -> str:
+        command = " ".join(self.command.split())
+        command = f"{command[:79]}…" if len(command) > 80 else command
+        return f"Background job {self.number} {self.state}: {command}"
+
+    def describe(self) -> str:
+        output = read_end(self.log)[0] if self.is_running else self.output
+        return f"{self.title}\n\n{output or '(no output)'}"
 
 
 def extension(pi: ExtensionAPI) -> None:
-    limit = pi.get_settings().get(SETTING, MAX_RUNNING)
+    limit = pi.get_settings().get(SETTING, MAX_JOBS)
     if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
         raise SettingsError(
-            f'"{SETTING}" in the settings must be a number of at least 1, not {limit!r}.'
+            f'"{SETTING}" in the settings must be a whole number from 1 on, not '
+            f"{limit!r}."
         )
     jobs: list[Job] = []
-    numbers = itertools.count(1)
-    ended: asyncio.Queue[Job] = asyncio.Queue()
-    """The jobs whose end the model has not been told of yet."""
-    watcher: asyncio.Task[None] | None = None
+    bash = create_bash_tool()
+    bash.parameters["properties"]["background"] = {
+        "type": "boolean",
+        "description": "Run the command in the background (optional)",
+    }
 
-    def number_of(argument: str) -> int:
-        try:
-            return int(printable(argument.strip()).removeprefix("#"))
-        except ValueError:
+    async def run_bash(arguments: dict[str, object], ctx: ToolContext) -> ToolOutput:
+        if not arguments.get("background"):
+            return await bash.execute(arguments, ctx)
+        timeout = arguments.get("timeout")
+        assert timeout is None or isinstance(timeout, int | float)
+        if timeout is not None and not timeout > 0:
+            raise ValueError("Invalid timeout: must be more than 0 seconds")
+        if sum(job.is_running for job in jobs) >= limit:
             raise ValueError(
-                f"The number of a job must be a number, not {cut(argument, 40)!r}. "
-                "job_start returns it."
-            ) from None
-
-    def one(argument: str) -> Job:
-        if not (found := [job for job in jobs if job.number == number_of(argument)]):
-            raise ValueError(
-                f"There is no job {cut(argument, 40)!r}. job_start returns the numbers, "
-                "and /jobs shows them to the user."
+                f'{limit} background jobs run already, which is the limit of "{SETTING}" '
+                "in the settings. Wait until one ends, or stop one with job_stop."
             )
-        return found[0]
-
-    def announce(job: Job) -> str:
-        """What the model and the user are told once a job has ended."""
-        text = {"stopped": STOPPED, "failed": FAILED}.get(job.status, END)
-        return text.format(label=label(job), code=job.code, output=job.report())
-
-    def show(job: Job, state: str) -> None:
-        pi.append_entry(
-            NAME, {"number": job.number, "command": job.command, "state": state}
-        )
-
-    def tell_of(job: Job) -> None:
-        """Send the end of a job to the model, and save it for `/jobs`."""
-        if watcher and watcher.done():
-            return
-        show(job, job.status)
-        message: NewCustomMessage = {
-            "customType": NAME,
-            "content": announce(job),
-            "display": True,
-        }
-        # A message that does not make the agent go on would only come with the next
-        # prompt. The end of a job is its answer, so it starts one if none runs.
-        pi.send_message(message, trigger_turn=True)
-
-    async def watch() -> None:
-        while True:
-            tell_of(await ended.get())
-
-    async def job_start(arguments: dict[str, object], ctx: ToolContext) -> str:
-        """Start a command that runs in the background."""
-        command = str(arguments.get("command", ""))
-        if not command.strip():
-            raise ValueError("The command is empty. Say what job_start has to run.")
-        job = await start(pi, command, ctx.cwd, jobs, limit, next(numbers), ended)
-        start_watching()
-        show(job, "started")
-        ctx.progress(f"{label(job)} started")
-        return f"Started background job {label(job)}. It runs now."
-
-    def start_watching() -> None:
-        """Tell the model of the end of a job, also after the tools of a reply."""
-        nonlocal watcher
-        if watcher is None:
-            watcher = asyncio.create_task(watch())
-
-    async def job_output(ctx: ToolContext, argument: str = "") -> str:
-        """Show what a background job has written so far."""
-        if argument.strip():
-            job = one(argument)
-            if job.status != "running":
-                return announce(job)
-            return STILL.format(label=label(job), output=job.report())
-        if not jobs:
-            return "There is no background job."
-        return "\n\n".join(announce_with_state(job) for job in jobs)
-
-    def announce_with_state(job: Job) -> str:
-        if job.status == "running":
-            return STILL.format(label=label(job), output=job.report())
-        return announce(job)
-
-    async def job_stop(argument: str, ctx: ToolContext) -> str:
-        """Stop a background job and all that it started."""
-        job = one(argument)
-        if not await stop(job):
-            return f"Job {label(job)} was already over."
-        if job.work:
-            await job.work
-        return announce(job)
+        # Only the owner can read it.
+        descriptor, log = tempfile.mkstemp(prefix="ppi-job-", suffix=".log")
+        os.close(descriptor)
+        job = Job(len(jobs) + 1, str(arguments["command"]), log)
+        jobs.append(job)
+        job.work = asyncio.create_task(run(job, ctx.cwd, timeout, ctx.ui))
+        show_status(ctx.ui)
+        return f"Started background job {job.number}. A message tells you when it ends."
 
     pi.register_tool(
-        job_start,
-        description=DESCRIPTION.format(limit=limit),
-        parameters={
-            "type": "object",
-            "required": ["command"],
-            "properties": {
-                "command": {"type": "string", "description": "Shell command to execute"}
-            },
-        },
-        prompt_snippet="Start a command that runs in the background",
+        run_bash,
+        name="bash",
+        description=bash.description + DESCRIPTION.format(limit=limit),
+        parameters=bash.parameters,
+        prompt_snippet=bash.prompt_snippet,
     )
-    pi.register_tool(job_output, description=TOOL_OUTPUT)
-    pi.register_tool(job_stop, description=TOOL_STOP)
 
-    @pi.register_command("jobs")
-    def show_jobs(args: str, ctx: CommandContext) -> None:
-        """List the background jobs of this session, those that run first"""
-        lines = []
-        for job in sorted(jobs, key=lambda one: one.status != "running"):
-            state = "running" if job.status == "running" else HOW[job.how].lower()
-            lines.append(f"{label(job)} · {state} · exit code {job.code}")
-            if text := job.report().strip():
-                lines.append(f"  {text.splitlines()[-1]}")
-        ctx.ui.notify("\n".join(lines) or "This session has no background jobs.")
+    async def run(
+        job: Job,
+        cwd: str,
+        timeout: float | None,  # noqa: ASYNC109, the model sets it
+        ui: UserInterface,
+    ) -> None:
+        shell = shutil.which("/bin/bash") or shutil.which("bash") or "sh"
+        args = ["-c", SCRIPT, shell, job.command, job.log]
+        errors = ""
+        try:
+            result = await pi.exec(shell, args, cwd=cwd, timeout=timeout)
+        except asyncio.CancelledError:
+            state = job.stopped or "was stopped"
+        else:
+            errors = result.stderr
+            if result.killed:
+                state = f"timed out after {timeout} seconds"
+            elif result.code:
+                state = f"failed with exit code {result.code}"
+            else:
+                state = "ended with exit code 0"
+        output, is_whole = read_end(job.log)
+        if is_whole:
+            os.unlink(job.log)
+        # Without any output, they can say why the command did not even start.
+        job.state, job.output = state, output or errors
+        show_status(ui)
+        if not job.stopped:
+            ui.notify(job.title)
+            pi.send_message(message(job), trigger_turn=True)
 
-    def statuses(ctx: ExtensionContext) -> None:
-        running = [job for job in jobs if job.status == "running"]
-        ctx.ui.set_status(
-            NAME,
-            f"{len(running)} background job{'s' if len(running) != 1 else ''} running"
-            if running
-            else None,
+    def message(job: Job) -> NewCustomMessage:
+        return {
+            "customType": pi.name,
+            "content": f"{NOTE}\n{job.describe()}",
+            # The user sees the title, because the output can be long.
+            "display": False,
+            "details": {"job": job.number},
+        }
+
+    def show_status(ui: UserInterface) -> None:
+        count = sum(job.is_running for job in jobs)
+        text = f"{count} background job{'s' if count > 1 else ''}" if count else None
+        ui.set_status("background", text)
+
+    def find(number: int) -> Job:
+        if not 1 <= number <= len(jobs):
+            raise ValueError(
+                f"There is no background job {number}. The numbers begin at 1 again "
+                "when a session is continued or reloaded, which has no jobs yet."
+            )
+        return jobs[number - 1]
+
+    async def job_output(number: int) -> str:
+        """Show whether a background job still runs, and the end of its output so far."""
+        return find(number).describe()
+
+    async def job_stop(number: int) -> str:
+        """Stop a background job with all that it started, and show its output."""
+        job = find(number)
+        await stop(job, "was stopped")
+        job.is_told = True
+        return job.describe()
+
+    def has_bash() -> bool:
+        return any(
+            tool.name == "bash" and tool.extension == pi.name
+            for tool in pi.get_all_tools()
         )
 
-    @pi.on("tool_execution_end")
-    def refresh(event: Any, ctx: ExtensionContext) -> None:
-        statuses(ctx)
-
-    @pi.on("message_end")
-    def counted(event: Any, ctx: ExtensionContext) -> None:
-        """The status line follows the end of a job, which comes as a message."""
-        message = event["message"]
-        if message["role"] == "custom" and message.get("customType") == NAME:
-            statuses(ctx)
+    @pi.register_command("jobs")
+    def _(_: str, ctx: ExtensionContext) -> None:
+        """List the background jobs of this session"""
+        lines = []
+        for job in jobs:
+            lines.append(job.title)
+            lines += [f"  {line}" for line in job.describe().splitlines()[-1:]]
+        if not lines and not has_bash():
+            lines = [
+                "There are no background jobs, because bash is that of another "
+                "extension, or --tools or --no-tools leaves it out."
+            ]
+        ctx.ui.notify("\n".join(lines) or "There are no background jobs.")
 
     @pi.on("session_start")
-    def begin(event: SessionStartEvent, ctx: Any) -> None:
-        statuses(ctx)
+    def _(_: SessionStartEvent, __: ExtensionContext) -> None:
+        if has_bash():
+            pi.register_tool(job_output)
+            pi.register_tool(job_stop)
+
+    @pi.on("message_end")
+    def _(event: MessageEnd, _: ExtensionContext) -> None:
+        match event["message"]:
+            case {"customType": pi.name, "details": {"job": int(number)}}:
+                jobs[number - 1].is_told = True
 
     @pi.on("session_shutdown")
-    async def finish(event: SessionShutdownEvent, ctx: Any) -> None:
-        """Stop every job that still runs, with all that it started."""
-        if watcher:
-            watcher.cancel()
-        running = [job for job in jobs if job.status == "running"]
-        for job in running:
-            job.stop.set()
-        if running:
-            await asyncio.wait([job.work for job in running if job.work])
-        for job in running:
-            # Not with tell_of: the session is closing, and the model is not asked again.
-            show(job, "stopped")
+    async def _(event: SessionShutdownEvent, ctx: ExtensionContext) -> None:
+        why = "was reloaded" if event["reason"] == "reload" else "ended"
+        state = f"was stopped, because the session {why}"
+        await asyncio.gather(*(stop(job, state) for job in jobs if job.is_running))
+        # What still waits there would be lost.
+        pi.clear_queue()
+        for job in jobs:
+            if not job.is_told:
+                pi.send_message(message(job), trigger_turn=False)
+                ctx.ui.notify(job.title, "warning")
+
+
+async def stop(job: Job, state: str) -> None:
+    """End it with all that it started, unless it is over, and wait until that is done."""
+    if job.work and not job.work.done():
+        if not job.stopped:
+            job.stopped = state
+            job.work.cancel()
+        # Cancelling it again would cut short how it ends its processes.
+        await asyncio.wait([job.work])
+
+
+def read_end(log: str) -> tuple[str, bool]:
+    """The end of what a job has written, and whether that is all of it."""
+    try:
+        with open(log, "rb") as file:
+            size = file.seek(0, os.SEEK_END)
+            file.seek(max(size - MAX_BYTES, 0))
+            text = file.read(MAX_BYTES).decode("utf-8", "replace")
+    except OSError as error:
+        return f"(Could not read the output: {error.strerror})", False
+    lines = text.splitlines(keepends=True)
+    if size <= MAX_BYTES and len(lines) <= MAX_LINES:
+        return text, True
+    if size > MAX_BYTES:
+        # The first one is cut, but it can be all there is.
+        lines = lines[1:] or lines
+    end = "".join(lines[-MAX_LINES:]).rstrip("\n")
+    return f"{end}\n\n[Only the end is shown. Full output: {log}]", False

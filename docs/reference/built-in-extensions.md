@@ -49,23 +49,16 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 
 ## Background jobs
 
-The model can start a command that runs while you talk on: a build, a long test, a
-server. `job_start` starts it and returns at once with its number, `job_output` shows
-what a job has written so far, and `job_stop` stops it, with everything that it
-started. `/jobs` lists the jobs of the session, and the status line how many run.
+With `background`, the model can start a command that runs on while the conversation does: a build, a long test, a server. Its tool `bash` gets one more input for it, `background`. So your permission gates for `bash` see such a command like any other, and so does the [audit](audit.md). Without that input, `bash` does what it always does.
 
-When a job ends, the model gets a message with its number, its exit status and the end
-of its output, whether the agent was working or idle. It then goes on with that.
+When a job ends, the model gets a message with its number, its exit code and its output, at the next chance if it works, and otherwise at once. It then goes on with that. Until then it can look at the output so far with `job_output`, and stop the job with `job_stop`. You see how many jobs run in the status line, and `/jobs` lists them all with the last line that each has written.
 
-- At most four jobs run at once; one more is refused with the reason. `"backgroundJobs"`
-  in the settings chooses the number: `{ "extensions": ["builtin:background"], "backgroundJobs": 2 }`.
-- A job runs in the directory of the conversation, and is ended with everything that it
-  started when you stop it, when you interrupt, and at the latest when `ppi` ends.
-- Output that is too long for the model is cut, and the whole of it is kept in a
-  `ppi-job-*.log` file in the temporary directory, which only you can read.
-- A command of a job goes through the same checks as one of `bash`: your permission
-  gates see it, and can refuse it. A command that ends by itself leaves the processes
-  that it started in the background running, as `bash` does.
+- At most four jobs run at once. `"backgroundJobs": 2` in the settings changes that. One too many is refused, and the model is told why.
+- A job runs as long as anything that its command has started, so also a server that the command leaves behind with `&`. Stopping it ends all of that at once. Only what puts itself into a process group of its own gets away, as it does from `bash`.
+- Ctrl-C stops the agent, and no job. To end one, ask the model to.
+- **All jobs end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, because a server would never end.
+- The model gets the end of long output, at most as much as from `bash`, and the path of a file with all of it. It is in the temporary directory, only you can read it, and nobody deletes it.
+- If another extension has a `bash` of its own, there are no jobs, because they would go around it. [Child sessions](child-sessions.md), and so sub-agents, have none either.
 
 ## trace
 

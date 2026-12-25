@@ -24,6 +24,10 @@ _Avoid_: Task list, plan, checklist
 A **Custom Message** of the extension `todo` that tells the model it has forgotten to make, update or finish its **Todo List**.
 _Avoid_: Nudge, warning, notification
 
+**Background Job**:
+A command that `bash` has started with `background`, from the **Built-in Extension** of that name. It runs on while the agent works or waits, has a number, and ends with the **Session** at the latest.
+_Avoid_: Task, background process, daemon
+
 **Sub-agent**:
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
