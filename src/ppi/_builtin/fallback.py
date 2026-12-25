@@ -12,6 +12,7 @@ from ppi import (
     ExtensionAPI,
     ExtensionContext,
     Model,
+    SessionStartEvent,
     SettingsError,
 )
 
@@ -59,8 +60,10 @@ def extension(pi: ExtensionAPI) -> None:
     last: AssistantMessage | None = None
 
     @pi.on("session_start")
-    def _(_: object, ctx: ExtensionContext) -> None:
-        # Resolved once, so that an unknown name is an error at the start that names it.
+    def _(_: SessionStartEvent, ctx: ExtensionContext) -> None:
+        # Resolved once, with the models as the session knows them, so that "id" and
+        # "provider/id" are the same below. An unknown name raises here, which is
+        # reported and leaves the list empty: a model can only be looked up in a handler.
         nonlocal names
         names = [named(ctx.models.find(name)) for name in given]
 
