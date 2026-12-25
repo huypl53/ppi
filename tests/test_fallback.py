@@ -5,15 +5,15 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_server import FakeServer, anthropic_reply, anthropic_tools
-from test_builtin import entries, put
+from fake_server import FakeServer, openai_call, openai_reply, openai_tools
+from test_builtin import put
 from test_cli import run
 from test_sessions import read
 
 NAME = "builtin:fallback"
 FIRST, SECOND = "first", "second"
 OVERLOADED = json.dumps({"error": {"message": "Overloaded"}})
-EDIT = ("write", {"path": "made.txt", "content": "from the second model\n"})
+EDIT = {"path": "made.txt", "content": "from the second model\n"}
 ON = {"extensions": [NAME], "fallbackModels": [FIRST, SECOND]}
 
 
@@ -54,14 +54,23 @@ def outline(path: Path) -> list[str]:
     return found
 
 
-def test_second_model_goes_on_with_the_work(server: FakeServer, settings: dict[str, Any]) -> None:
+def writing(server: FakeServer) -> None:
+    """Let the model write the file, then answer."""
+    server.reply(*openai_tools([openai_call("write", json.dumps(EDIT))]))
+    server.reply(*openai_reply("Done by the second"))
+
+
+def test_second_model_goes_on_with_the_work(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
     put(Path.home() / ".ppi" / "settings.json", settings | ON)
     for _ in range(4):
         server.reply(OVERLOADED, status=529)
-    server.reply(*anthropic_tools(EDIT))
-    server.reply(*anthropic_reply("Done by the second"))
+    writing(server)
     result = run("-p", "Write made.txt")
-    assert (result.returncode, result.stdout) == (0, "Done by the second\n"), result.stderr
+    assert (result.returncode, result.stdout) == (0, "Done by the second\n"), (
+        result.stderr
+    )
     assert Path("made.txt").read_text("utf-8") == "from the second model\n"
     found = outline(saved())
     assert found == [
@@ -72,4 +81,6 @@ def test_second_model_goes_on_with_the_work(server: FakeServer, settings: dict[s
         "toolResult",
         f"assistant:{SECOND}:stop",
     ]
-    assert [request.body["model"] for request in server.requests] == [FIRST] * 4 + [SECOND] * 2
+    assert [request.body["model"] for request in server.requests] == [FIRST] * 4 + [
+        SECOND
+    ] * 2
