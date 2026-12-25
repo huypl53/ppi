@@ -1063,8 +1063,7 @@ def _warn_about_prices(model: Model, warned: set[str]) -> None:
         _report(
             f"Warning: the prices of {name} are not known, so its "
             "cost is recorded as zero. Set them in ~/.ppi/settings.json, or in the "
-            "extension that adds the provider."
-            + window
+            "extension that adds the provider." + window
         )
 
 

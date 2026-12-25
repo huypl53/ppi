@@ -1998,8 +1998,10 @@ class AgentSession:
 
     async def _compact_if_full(self) -> None:
         # Each try costs as much as a request, so the next prompt is soon enough.
-        if not self._has_failed_to_compact and self._compaction["enabled"] and _compaction.is_full(
-            self._messages, self._model, self._compaction
+        if (
+            not self._has_failed_to_compact
+            and self._compaction["enabled"]
+            and _compaction.is_full(self._messages, self._model, self._compaction)
         ):
             await self._compact("threshold")
 

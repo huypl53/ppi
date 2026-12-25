@@ -460,16 +460,14 @@ def compaction_settings(
             given, per_model, "keepRecentTokens", KEEP_RECENT_TOKENS, place
         ),
     }
-    for where, source in (("compaction", given), (place, per_model)):
+    for source in (given, per_model):
         if "thresholdPercent" in source:
             result["thresholdPercent"] = _percent(source["thresholdPercent"])
             break
     return result
 
 
-def _boolean(
-    given: Mapping[str, object], name: str, where: str, default: bool
-) -> bool:
+def _boolean(given: Mapping[str, object], name: str, where: str, default: bool) -> bool:
     value = given.get(name, default)
     if not isinstance(value, bool):
         raise SettingsError(f"{where} must be true or false.")

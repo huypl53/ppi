@@ -299,7 +299,10 @@ def prepare(
     if reason == "overflow":
         # Unlike in pi, whose user can set how much is kept. The model may be a small one,
         # and then the usual amount would be the whole conversation.
-        settings = {**settings, "keepRecentTokens": min(settings["keepRecentTokens"], sum(sizes) // 2)}
+        settings = {
+            **settings,
+            "keepRecentTokens": min(settings["keepRecentTokens"], sum(sizes) // 2),
+        }
 
     # Never a tool's result, because the answer with its call has to come before it.
     cuts = [
