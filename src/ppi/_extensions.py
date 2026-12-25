@@ -964,6 +964,9 @@ _DECIDING = (
 )
 """The events whose handlers can prevent or change something, and not only watch."""
 
+_ADDS_TO_BASH = "builtin:background"
+"""Its `bash` runs a command as that of ppi does, so a child session may have that one."""
+
 
 class ExtensionHost:
     def __init__(
@@ -1164,6 +1167,8 @@ class ExtensionHost:
         ours, theirs = self._owners(), child._owners()
         for name in tools:
             owner, other = ours.get(name), theirs.get(name)
+            if owner and owner._source is None and owner._name == _ADDS_TO_BASH:
+                owner = None
             if other is not copies.get(owner, owner):
                 raise PpiError(
                     f'The tool "{name}" is that of {_described(owner)} in the parent, '

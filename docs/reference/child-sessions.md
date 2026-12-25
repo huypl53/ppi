@@ -46,7 +46,7 @@ What the child session gets from its parent:
 - did not load in the parent, or does not load or fails in `session_start` in the child session (an `ExtensionError`);
 - needs a helper module that the parent has not imported so far. If that shows only later, when a handler imports it, the handler fails, and one of `tool_call` blocks the call, also if it hides the error. So import helpers at the top of the file;
 - has fewer handlers than in the parent of an event that can prevent or change something: `input`, `before_agent_start`, `context`, `before_provider_request`, `message_end`, `tool_call`, `tool_result` or `session_before_compact`;
-- has replaced a tool in the parent, such as `bash` with a sandboxed one, and in the child session that name belongs to another extension or to `ppi`. A tool that is missing altogether is no error;
+- has replaced a tool in the parent, such as `bash` with a sandboxed one, and in the child session that name belongs to another extension or to `ppi`. A tool that is missing altogether is no error, and neither is `bash` of `builtin:background`, for which the child session has the plain one;
 - has changed the provider of the model since the start.
 
 So register all that when `extension` is called or in `session_start`, and not once for the process or in a command.
