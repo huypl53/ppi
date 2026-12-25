@@ -9,12 +9,12 @@ import unicodedata
 from collections.abc import Callable
 from concurrent.futures import ThreadPoolExecutor
 from contextlib import suppress
+from difflib import SequenceMatcher
 from itertools import accumulate, chain, islice, pairwise
-from operator import add
+from operator import concat
 from pathlib import Path
-from typing import BinaryIO
+from typing import BinaryIO, Literal
 
-from ppi._diff import Change, edit_details
 from ppi._signal import CancelSignal
 from ppi._types import Tool, ToolResult
 
@@ -111,6 +111,14 @@ _PLAIN = str.maketrans(
 type _Place = tuple[int, int]
 """A line and a column."""
 
+type Change = tuple[int, int, int]
+"""The first line that an edit touches, the one after the last, and how many it adds."""
+type _Tag = Literal["replace", "delete", "insert", "equal"]
+type _Code = tuple[_Tag, int, int, int, int]
+
+CONTEXT = 4
+"""Unchanged lines that are shown on each side of a change, as in pi."""
+
 
 async def edit(
     cwd: str, signal: CancelSignal, path: str, edits: list[dict[str, str]]
@@ -144,7 +152,7 @@ async def edit(
             result: ToolResult = {"content": [{"type": "text", "text": done}]}
             # What only describes the change must not stop it.
             with suppress(Exception):
-                result["details"] = edit_details(
+                result["details"] = _details(
                     path, _unify(text), _unify(changed), changes
                 )
             # As in pi, because the description may have taken a while.
@@ -259,18 +267,21 @@ def apply_edits(
 
     for line, content_ in normalized.items():
         lines[line] = content_
-    ended = list(map(add, lines, endings))
+    ended = list(map(concat, lines, endings))
     kept = "".join(ended)
     starts = [0, *accumulate(map(len, ended))]
     result = ""
     done = 0
     changes: list[Change] = []
     for (line, column), (end_line, end_column), _, new in matches:
-        added = new.count("\n")
+        first, added = line, new.count("\n") - (end_line - line)
+        if changes and line <= changes[-1][1]:
+            # Edits of neighbouring lines are one change.
+            first, _, before = changes.pop()
+            added += before
+        changes.append((first, end_line + 1, added))
         new = new.replace("\n", _ending(endings, line))
         result = _join(_join(result, kept[done : starts[line] + column]), new)
-        last = end_line - (end_line > line and not end_column)
-        changes.append((line, last, added - (end_line - line)))
         done = starts[end_line] + end_column
     result = _join(result, kept[done:])
     if _unify(result) == text:
@@ -278,6 +289,96 @@ def apply_edits(
             f"No changes made to {path}. The replacement produced identical content."
         )
     return result, changes
+
+
+class _Matcher(SequenceMatcher[str]):
+    """Searches only in the lines that an edit touches, because the others are equal.
+
+    In a whole file, difflib would pair up nothing where many lines are the same.
+    """
+
+    def __init__(
+        self, before: list[str], after: list[str], changes: list[Change]
+    ) -> None:
+        super().__init__()
+        self._codes: list[_Code] = []
+        at = new_at = 0
+        for first, last, added in changes:
+            new_first = new_at + first - at
+            end = min(last, len(before))
+            new_end = min(new_first + last - first + added, len(after))
+            self._add("equal", at, first, new_at, new_first)
+            touched = SequenceMatcher(a=before[first:end], b=after[new_first:new_end])
+            for tag, i, i_end, j, j_end in touched.get_opcodes():
+                self._add(
+                    tag, first + i, first + i_end, new_first + j, new_first + j_end
+                )
+            at, new_at = end, new_end
+        self._add("equal", at, len(before), new_at, len(after))
+
+    def _add(self, tag: _Tag, i: int, i_end: int, j: int, j_end: int) -> None:
+        # Equal lines have to be in one piece to be counted as context.
+        if tag == "equal" and self._codes and self._codes[-1][0] == tag:
+            _, i, _, j, _ = self._codes.pop()
+        self._codes.append((tag, i, i_end, j, j_end))
+
+    def get_opcodes(self) -> list[_Code]:
+        return [*self._codes]
+
+
+def _details(path: str, old: str, new: str, changes: list[Change]) -> dict[str, object]:
+    """What an edit changed, in the format that pi stores and shows.
+
+    The texts have plain line feeds. Difflib can pair up other lines than pi does.
+    """
+    before, after = _lines(old), _lines(new)
+    matcher = _Matcher(before, after, changes)
+    width = len(str(max(old.count("\n"), new.count("\n")) + 1))
+    gap = f" {'':{width}} ..."
+    diff: list[str] = []
+    patch = [f"--- {path}", f"+++ {path}"]
+    first_changed: int | None = None
+    end = 0
+
+    def add(sign: str, lines: list[str], first: int, last: int) -> None:
+        for number, line in enumerate(lines[first:last], first + 1):
+            text = line.removesuffix("\n")
+            diff.append(f"{sign}{number:{width}} {text}")
+            patch.append(sign + text)
+            if text == line:
+                patch.append("\\ No newline at end of file")
+
+    for group in matcher.get_grouped_opcodes(CONTEXT):
+        start, new_start = group[0][1], group[0][3]
+        end, new_end = group[-1][2], group[-1][4]
+        size, new_size = end - start, new_end - new_start
+        if start:
+            diff.append(gap)
+        # An empty range is named by the line before it.
+        patch.append(
+            f"@@ -{start + 1},{size} +{new_start + bool(new_size)},{new_size} @@"
+        )
+        for tag, i, i_end, j, j_end in group:
+            if tag == "equal":
+                add(" ", before, i, i_end)
+                continue
+            if first_changed is None:
+                first_changed = j + 1
+            add("-", before, i, i_end)
+            add("+", after, j, j_end)
+    if end < len(before):
+        diff.append(gap)
+    return {
+        "diff": "\n".join(diff),
+        "patch": "\n".join(patch) + "\n",
+        "firstChangedLine": first_changed,
+    }
+
+
+def _lines(text: str) -> list[str]:
+    """The lines with their line feeds, which the last one may lack."""
+    *lines, last = text.split("\n")
+    return [*(line + "\n" for line in lines), *([last] if last else [])]
 
 
 def _unify(text: str) -> str:

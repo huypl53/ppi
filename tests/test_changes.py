@@ -3,6 +3,7 @@
 import asyncio
 import json
 import os
+import random
 import resource
 import signal
 import subprocess
@@ -498,14 +499,78 @@ async def test_very_large_edits_are_described_quickly(
     assert lines[-3:] == ["+new 19999", " end", "\\ No newline at end of file"]
 
 
+@pytest.mark.parametrize(
+    ("old", "edits", "diff", "hunks", "first"),
+    [
+        (  # Difflib alone would pair up nothing among so many equal lines.
+            "id\n" + "0,0\n" * 1000 + "end\n",
+            [("id", "ID"), ("end", "END")],
+            "-   1 id\n+   1 ID\n"
+            + "".join(f"    {n} 0,0\n" for n in range(2, 6))
+            + "      ...\n"
+            + "".join(f" {n:4} 0,0\n" for n in range(998, 1002))
+            + "-1002 end\n+1002 END",
+            ["@@ -1,5 +1,5 @@", "@@ -998,5 +998,5 @@"],
+            1,
+        ),
+        ("a\nb\n", [("a\nb\n", "")], "-1 a\n-2 b", ["@@ -1,2 +0,0 @@"], 1),
+        (  # Neighbours are one change, and what follows is left out.
+            "a\nb\n1\n2\n3\n4\n5\n",
+            [("a", "x\ny"), ("b", "z\f\u2028")],
+            "-1 a\n-2 b\n+1 x\n+2 y\n+3 z\f\u2028\n 3 1\n 4 2\n 5 3\n 6 4\n   ...",
+            ["@@ -1,6 +1,7 @@"],
+            1,
+        ),
+        (
+            "".join(f"{n}\n" for n in range(1, 10)),
+            [("1\n", ""), ("9\n", "x\ny\nz\n")],
+            "- 1 1\n"
+            + "".join(f"  {n} {n}\n" for n in range(2, 9))
+            + "- 9 9\n+ 8 x\n+ 9 y\n+10 z",
+            ["@@ -1,9 +1,10 @@"],
+            1,
+        ),
+        (
+            "".join(f"{n}\n" for n in range(1, 13)),
+            [("1\n2\n", "1\nnew\n2\n"), ("12", "x")],
+            "  1 1\n+ 2 new\n"
+            + "".join(f"  {n} {n}\n" for n in range(2, 6))
+            + "    ...\n"
+            + "".join(f" {n:2} {n}\n" for n in range(8, 12))
+            + "-12 12\n+13 x",
+            ["@@ -1,5 +1,6 @@", "@@ -8,5 +9,5 @@"],
+            2,
+        ),
+    ],
+)
+async def test_what_the_result_of_an_edit_shows(
+    server: FakeServer,
+    project: Path,
+    old: str,
+    edits: list[tuple[str, str]],
+    diff: str,
+    hunks: list[str],
+    first: int,
+) -> None:
+    (project / "f.txt").write_text(old, encoding="utf-8")
+    asked = [{"oldText": before, "newText": after} for before, after in edits]
+    (result,) = await call(server, ("edit", {"path": "f.txt", "edits": asked}))
+    details = result.get("details")
+    assert isinstance(details, dict)
+    assert details["diff"] == diff
+    assert [x for x in details["patch"].split("\n") if x.startswith("@@")] == hunks
+    assert details["firstChangedLine"] == first
+
+
 async def test_edit_aborted_before_it_writes_claims_nothing(
     server: FakeServer, project: Path
 ) -> None:
-    old, new = (
-        "".join(f"{name} {n}\n" for n in range(1500)) for name in ("old", "new")
-    )
+    # So many equal lines take a while to compare.
+    kinds = random.Random(1)
+    lines = "".join(f"line {kinds.randrange(150)}\n" for _ in range(30_000))
+    old = f"first\n{lines}last\n"
     (project / "f.txt").write_text(old, encoding="utf-8")
-    edits = [{"oldText": old, "newText": new}]
+    edits = [{"oldText": old, "newText": f"new\n{lines}new\n"}]
     server.reply(*anthropic_tools(("edit", {"path": "f.txt", "edits": edits})))
     async with await create_agent_session(persist=False) as session:
         started = asyncio.Event()

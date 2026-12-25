@@ -27,3 +27,5 @@ ppi -p "Which files are in this directory?"
 All the details are in the reference: [how ppi runs](docs/reference/running.md), [instructions, skills and prompt templates](docs/reference/guidance.md), [Project Trust](docs/reference/project-trust.md), [built-in extensions](docs/reference/built-in-extensions.md), [extensions](docs/reference/extensions.md), [child sessions](docs/reference/child-sessions.md), [packages](docs/reference/packages.md) and the [audit](docs/reference/audit.md).
 
 Contributors and coding agents start with [AGENTS.md](AGENTS.md). `uv sync` prepares a checkout, `uv run ppi` runs it, and `uv tool install .` installs it.
+
+[MIT License](LICENSE). Some texts and data come from pi, which has the same license.
