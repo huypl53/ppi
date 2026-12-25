@@ -20,7 +20,7 @@ from pydantic.json_schema import GenerateJsonSchema
 from pydantic_core import PydanticSerializationError
 from referencing import Registry
 
-from ppi._models import Model
+from ppi._models import Model, ThinkingLevel
 from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
 from ppi._types import CompactionResult, PpiError, Tool, ToolResult, describe
@@ -90,6 +90,8 @@ class ExtensionContext:
     Check it before you use files of the project that can do harm. It is also False if
     nobody was asked, because the project has nothing that ppi itself would load.
     """
+    thinking_level: ThinkingLevel
+    """How much the model of the next request is asked to think."""
 
 
 @dataclass(frozen=True)
