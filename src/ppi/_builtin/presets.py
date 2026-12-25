@@ -70,20 +70,11 @@ def read(settings: dict[str, object]) -> dict[str, tuple[str, ThinkingLevel]]:
 
 
 def describe(
-    name: str,
-    presets: dict[str, tuple[str, ThinkingLevel]],
-    ctx: ExtensionContext,
-    pi: ExtensionAPI,
-    *,
-    mark: bool = False,
+    name: str, presets: dict[str, tuple[str, ThinkingLevel]], in_use: bool
 ) -> str:
-    """One line about a preset: its model, its level, and whether it is the one in use."""
+    """One line of the list: the preset, its model and level, marked if it is in use."""
     model, level = presets[name]
-    in_use = f"{ctx.model.provider}/{ctx.model.id}" == model and (
-        pi.get_thinking_level() == level
-    )
-    line = f"{'* ' if mark and in_use else '  '}{name}: {model}, thinking {level}"
-    return line if mark else f"{line}.{' (in use)' if in_use else ''}"
+    return f"{'* ' if in_use else '  '}{name}: {model}, thinking {level}"
 
 
 def extension(pi: ExtensionAPI) -> None:
@@ -151,10 +142,18 @@ def extension(pi: ExtensionAPI) -> None:
         name = arguments.strip()
         if name:
             apply(name)
-            ctx.ui.notify(describe(name, presets, ctx, pi))
+            model, level = presets[name]
+            ctx.ui.notify(f"Now using {name}: {model}, thinking {level}.")
             return
         lines = [
-            "Presets, with the one in use marked. Choose one with /preset NAME:",
-            *(describe(one, presets, ctx, pi, mark=True) for one in presets),
+            "Presets. * marks the one in use. Choose one with /preset NAME:",
+            *(describe(one, presets, is_in_use(one, ctx)) for one in presets),
         ]
         ctx.ui.notify("\n".join(lines))
+
+    def is_in_use(name: str, ctx: ExtensionContext) -> bool:
+        """Whether the session has the model and the level of this preset now."""
+        model, level = presets[name]
+        return f"{ctx.model.provider}/{ctx.model.id}" == model and (
+            pi.get_thinking_level() == level
+        )

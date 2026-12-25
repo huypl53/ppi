@@ -1,12 +1,15 @@
 """`builtin:presets` switches the model and the thinking level together."""
 
 import json
+import re
+import time
+from collections.abc import Callable
 from pathlib import Path
 from typing import Any
 
 import pytest
 from fake_server import FakeServer, anthropic_reply, openai_reply
-from test_cli import run
+from test_cli import PPI, run
 from test_sessions import read_all
 
 ON = {
@@ -222,3 +225,72 @@ def test_after_the_settings_are_repaired_the_preset_is_used(
     assert (result.returncode, result.stdout) == (0, "Hello\n"), result.stderr
     assert requests(server) == [("flash", "low", "Bearer local-secret")]
     assert "The preset" not in result.stderr
+
+
+def test_in_a_conversation_the_command_switches_for_the_next_message(
+    server: FakeServer, settings: dict, tmp_path: Path
+) -> None:
+    from test_interactive import started
+
+    server.reply(*openai_reply("One"))
+    server.reply(*openai_reply("Two"))
+    with started(PPI, columns=120) as window:
+
+        def shown(wanted: str | Callable[[str], bool], *, busy: bool = True) -> str:
+            """The screen once it shows the text, or `wanted` holds for it.
+
+            `Window.wait` only ends on a status line of a built-in model, and these are
+            of other providers.
+            """
+
+            def is_there() -> bool:
+                holds = wanted if callable(wanted) else lambda text: wanted in text
+                return holds(window.text) and (busy or "Ctrl-C to" not in window.text)
+
+            limit = time.monotonic() + 10
+            while not is_there():
+                if time.monotonic() > limit or not window._read(
+                    max(0.1, limit - time.monotonic())
+                ):
+                    raise AssertionError(f"{wanted!r} did not appear:\n{window.text}")
+            return window.text
+
+        def shown_idle_with_model(model: str) -> str:
+            """The screen once it is idle and its status line names the model."""
+            return shown(
+                lambda text: text.rpartition("\n")[2].startswith(model), busy=False
+            )
+
+        # The terminal is ready once it has drawn its prompt and the model.
+        shown("local/plain", busy=False)
+        window.send("Hi")
+        shown("One", busy=False)
+        window.send("/preset strong")
+        text = shown("Now using strong: other/mighty, thinking high.", busy=False)
+        # Once the screen is drawn again, the status line names the model of the preset.
+        text = shown_idle_with_model("other/mighty")
+        assert text.rpartition("\n")[2].startswith("other/mighty")
+        window.send("/preset")
+        text = shown("* strong: other/mighty, thinking high", busy=False)
+        # The one in use is marked, and the other one is not.
+        assert "Presets. * marks the one in use." in text
+        assert re.search(r"^\s{2}cheap: local/flash, thinking low$", text, re.MULTILINE)
+        assert not re.search(r"^\s+\* cheap", text, re.MULTILINE)
+        window.send("And now")
+        shown("Two", busy=False)
+        window.send("/quit")
+        assert window.leave() == 0
+    assert requests(server) == [
+        ("plain", None, "Bearer local-secret"),
+        ("mighty", "high", "Bearer other-secret"),
+    ]
+    [path] = (tmp_path / "home").rglob("*.jsonl")
+    changes = [
+        (e["type"], e.get("modelId") or e.get("thinkingLevel"))
+        for e in read_all(path)
+        if e["type"] in ("model_change", "thinking_level_change")
+    ]
+    assert changes[-2:] == [
+        ("model_change", "mighty"),
+        ("thinking_level_change", "high"),
+    ]
