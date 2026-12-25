@@ -14,6 +14,8 @@ docs/agents/worker.sh "$n" claude-fable-5
 
 [`worker.sh`](worker.sh) runs the installed `ppi`, so the worker cannot break itself while it edits, in a sandbox of macOS: it can write only to its worktree, git, a home of its own in `../ppi-homes/$n`, and temporary directories. Always start a worker with it. Without a sandbox, one of seven workers deleted the real `~/.ppi`, although its rules named it. Git has to stay writable, so run `git bundle create` to a directory beside the worktrees before a round.
 
+Models: `claude-fable-5` and `glm-5.4`, about half of the workers each, since the proxy limits each provider by itself. `glm-5.3-flash` only for small issues: on #29 it read for 45 minutes and wrote nothing.
+
 Thinking stays at `low`, because the local proxy cuts an answer off after about three minutes and still calls it complete. After an answer without a `RESULT`, the script lets the worker go on, three times at most.
 
 In Claude Code, run this as a background command (`run_in_background`): its end wakes the session, which then verifies. Without a `RESULT` in its output the worker did not finish, whatever the exit status is, so read the end of its session before you start again. The sandbox does not hide anything: the worker can read the key.
