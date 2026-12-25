@@ -12,6 +12,7 @@ from uuid import uuid4
 
 from ppi._http import check_address
 from ppi._local import enabled_extensions
+from ppi._names import misspelled
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
@@ -373,22 +374,30 @@ class Models:
 
 def load_settings() -> dict[str, object]:
     """Read the user's settings, `~/.ppi/settings.json`. Without a file they are empty."""
+    return user_settings([])
+
+
+def user_settings(warnings: list[str]) -> dict[str, object]:
     path = Path.home() / ".ppi" / "settings.json"
     try:
-        return _read_settings(path, {})
+        return _read_settings(path, {}, warnings)
     except (FileNotFoundError, NotADirectoryError):
         return {}
 
 
-def project_settings(settings: Mapping[str, object], path: Path) -> dict[str, object]:
+def project_settings(
+    settings: Mapping[str, object], path: Path, warnings: list[str]
+) -> dict[str, object]:
     """The settings of the user, with those in the file of a project on top."""
     try:
-        return _read_settings(path, settings)
+        return _read_settings(path, settings, warnings)
     except (FileNotFoundError, NotADirectoryError) as error:
         raise SettingsError(f"Could not use {path}: {error}") from error
 
 
-def _read_settings(path: Path, base: Mapping[str, object]) -> dict[str, object]:
+def _read_settings(
+    path: Path, base: Mapping[str, object], warnings: list[str]
+) -> dict[str, object]:
     try:
         given = _object(json.loads(path.read_text(encoding="utf-8")), "The settings")
         settings = _merged(base, given)
@@ -397,6 +406,7 @@ def _read_settings(path: Path, base: Mapping[str, object]) -> dict[str, object]:
         for name in ("defaultProvider", "defaultModel"):
             _text(settings, name)
         enabled_extensions(settings)
+        warnings += misspelled(given, str(path))
     except (FileNotFoundError, NotADirectoryError):
         raise
     except RecursionError:

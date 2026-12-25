@@ -34,7 +34,8 @@ from ppi._local import (
     enabled_extensions,
     find_extensions,
 )
-from ppi._models import Models, load_settings, project_settings
+from ppi._models import Models, project_settings, user_settings
+from ppi._names import misspelled
 from ppi._types import PpiError, SettingsError
 from ppi_launcher import normal_name
 from ppi_launcher._contents import (
@@ -109,6 +110,8 @@ class Resources:
         """Whether the user has approved the project, as of the last start or reload."""
         self._found: Mapping[str, object] = {}
         """The settings of then."""
+        self.misspelled: list[str] = []
+        """A warning for each setting of then whose name is nearly right."""
         self.guidance = Guidance()
         """Without `discover` it stays as it is, for a session that got it from another."""
 
@@ -121,10 +124,11 @@ class Resources:
         settings = self._settings
         is_trusted = self.is_trusted
         guidance = self.guidance
+        wrong = misspelled(settings, "The settings")
         if self._discover:
             if settings is None:
                 # First, because if they are damaged the question would be in vain.
-                settings = load_settings()
+                settings = user_settings(wrong)
             guidance = Guidance()
             project, problem = _look_into(
                 self._cwd, guidance, with_settings=self._settings is None
@@ -139,7 +143,7 @@ class Resources:
             resources = project.resources if is_trusted else ()
             # None if the settings were given.
             for path in _of_kind(resources, "settings"):
-                settings = project_settings(settings, path)
+                settings = project_settings(settings, path, wrong)
             found += self._local(_of_kind(resources, "extension"))
             self._load(guidance, project.path, resources)
         elif self._packages:
@@ -153,6 +157,7 @@ class Resources:
         # The last step, because after a failure the session goes on as it was.
         self.is_trusted = is_trusted
         self._found = settings
+        self.misspelled = wrong
         self.guidance = guidance
         # Last, so that any other extension can replace their tools.
         return models, [*found, *builtin]
