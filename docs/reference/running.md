@@ -57,7 +57,7 @@ If the `contextWindow` of a model is not known, `ppi` compacts only when the pro
 
 ## Ctrl-C
 
-Ctrl-C stops the agent, also while it waits to try again, and in a conversation you can go on typing. For a second after the agent has stopped, Ctrl-C does nothing there, so that one press too many neither clears your text nor ends `ppi`. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. A process that a command started in a session of its own, for example with `setsid`, is not stopped.
+Ctrl-C stops the agent and its [sub-agents](built-in-extensions.md#sub-agents), also while it waits to try again, and in a conversation you can go on typing. For a second after the agent has stopped, Ctrl-C does nothing there, so that one press too many neither clears your text nor ends `ppi`. Tools get two seconds to clean up, and the session then holds the answer so far and a result for every call, so that it can be continued. A second Ctrl-C does not wait for them. Only a change to a file that has begun gets up to five seconds more. If it hangs even then, the session says that it may still take effect. A process that a command started in a session of its own, for example with `setsid`, is not stopped.
 
 ## JSON mode
 
