@@ -1054,10 +1054,17 @@ def _warn_about_prices(model: Model, warned: set[str]) -> None:
     name = f"{model.provider}/{model.id}"
     if model.cost is None and name not in warned:
         warned.add(name)
+        window = ""
+        if model.context_window is None:
+            window = (
+                " Neither is its context window, so it is not compacted before it is "
+                f"full: set contextWindow in providers.{model.provider}.models too."
+            )
         _report(
             f"Warning: the prices of {name} are not known, so its "
             "cost is recorded as zero. Set them in ~/.ppi/settings.json, or in the "
             "extension that adds the provider."
+            + window
         )
 
 
