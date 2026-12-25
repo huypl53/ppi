@@ -7,8 +7,7 @@ from collections.abc import Callable
 class CancelSignal:
     """Tells a tool or a handler to stop. Code in threads can check `cancelled`.
 
-    Only ppi sets it, once, when the user interrupts the run. An extension can make one
-    of its own and `set()` it to stop what runs with it, such as a command of `exec`.
+    Only ppi sets it, once, when the user interrupts the run.
     """
 
     def __init__(self, on_set: Callable[[], None] = lambda: None) -> None:
@@ -24,16 +23,11 @@ class CancelSignal:
     async def wait(self) -> None:
         await self._event.wait()
 
-    def set(self) -> None:
-        """Stop what waits for this signal. It stays set, and nobody unsets it."""
+    def _set(self) -> None:
         if not self._event.is_set():
             self._event.set()
             self._on_set()
         self._end()
-
-    def _set(self) -> None:
-        # The name ppi itself uses, for the signal of a run.
-        self.set()
 
     def _end(self) -> None:
         self._ended.set()
