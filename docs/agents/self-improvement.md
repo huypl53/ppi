@@ -8,7 +8,7 @@ You are the **worker** of one round: an installed `ppi` that changes the source 
 2. **See it red.** Run the scenario on the unchanged code, and keep the output. If it already passes, end as `blocked`: the issue or the scenario is wrong.
 3. **Make the smallest change** that turns it green. A feature is a built-in extension in `src/ppi/_builtin/`, like `todo` and `subagent`: off until the settings turn it on, with its options as keys in the settings, and described in `docs/reference/built-in-extensions.md`. If the public extension API cannot do it, end as `blocked` and name the missing part: a change to the core needs an issue that asks for it.
 4. **See it green.** Run the scenario and the counter-case with `uv run ppi` from this worktree: plain `ppi` is the installed version, without your change. Done when the session JSONL, the files on disk and the exit status show it. What the model said about itself is no evidence.
-5. **Make the pass** of checks in `AGENTS.md`, then commit to the branch of this worktree, with the number of the issue in the message.
+5. **Leave a test** of the scenario and the counter-cases, through the public SDK or the real `ppi`, in a new test or file. Then **make the pass** of checks in `AGENTS.md` and commit to the branch of this worktree, with the number of the issue in the message.
 6. **Report**, as below.
 
 Scenarios run in a temporary `HOME` and project, against the server in `tests/fake_server.py`, which can also play the failures of a provider. Requests to real models are the verifier's part.
