@@ -24,6 +24,10 @@ _Avoid_: Task list, plan, checklist
 A **Custom Message** of the extension `todo` that tells the model it has forgotten to make, update or finish its **Todo List**.
 _Avoid_: Nudge, warning, notification
 
+**Loop Guard**:
+The **Built-in Extension** `loop_guard`. It blocks a tool call that repeats the one before it with the same input and the same result, and stops the run if the model keeps repeating it.
+_Avoid_: Loop detection, repetition guard, watchdog
+
 **Sub-agent**:
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
