@@ -31,6 +31,7 @@ def settings(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, A
     return {
         "defaultProvider": "local",
         "defaultModel": FIRST,
+        "retry": {"baseDelayMs": 20},
         "providers": {
             "local": {
                 "baseUrl": f"{server.url}/v1",
@@ -214,7 +215,8 @@ def test_a_name_that_is_not_known_is_an_error_at_the_start(
 def test_ctrl_c_during_the_wait_switches_nothing(
     server: FakeServer, settings: dict[str, Any]
 ) -> None:
-    down(settings)
+    # Long enough to press the keys.
+    down(settings | {"retry": {}})
     server.reply(OVERLOADED, status=529)
     server.reply(*openai_reply("Fine"))
     with subprocess.Popen(
@@ -352,6 +354,7 @@ def test_the_setting_as_the_guide_gives_it(
         Path.home() / ".ppi" / "settings.json",
         {
             "defaultProvider": "proxy",
+            "retry": {"baseDelayMs": 20},
             "defaultModel": models[0].split("/")[1],
             "providers": {
                 "proxy": {
@@ -391,16 +394,15 @@ def test_the_terminal_tells_of_the_switch_and_goes_on(
                 assert time.monotonic() < limit, window.text
             return window.text
 
-        # The three waits of the retries take 2, 4 and 8 seconds in a real ppi, and the
-        # status line is drawn last, after what moved up above the prompt.
+        # The status line is drawn last, after what moved up above the prompt.
         read_until(lambda text: "local/first" in text.rpartition("\n")[2], 10)
         window.send("Hi")
         read_until(lambda text: "Going on with local/second" in text, 30)
-        text = read_until(lambda text: "Done by the second" in text, 30)
-        read_until(lambda text: "Ctrl-C to" not in text.rpartition("\n")[2], 30)
+        read_until(lambda text: "Done by the second" in text, 30)
+        text = read_until(lambda text: "Ctrl-C to" not in text.rpartition("\n")[2], 30)
         window.send("/quit")
     assert "Done by the second" in text, text
-    assert "Retrying in 2 s (1 of 3)" in text
+    assert "Retrying in 0.02 s (1 of 3)" in text
     assert "local/first keeps failing. Going on with local/second." in text
     assert "[builtin:fallback]" in text
     assert outline(saved())[-2:] == [
@@ -492,7 +494,7 @@ def test_it_switches_after_as_many_retries_as_the_settings_say(
     server: FakeServer, settings: dict[str, Any], retry: dict[str, Any], tries: int
 ) -> None:
     """The second failure is an empty answer, which ppi takes for an outage too."""
-    down(settings | {"retry": retry})
+    down(settings | {"retry": {"baseDelayMs": 20, **retry}})
     for number in range(tries):
         if number == 1:
             server.reply(*openai_reply(""))
@@ -511,3 +513,15 @@ def test_a_wrong_key_without_retries_does_not_switch(
     bad_key(server)
     assert run("-p", "Go").returncode == 1
     assert models_asked(server) == [FIRST]
+
+
+def test_a_model_that_is_twice_in_the_list_is_tried_once(
+    server: FakeServer, settings: dict[str, Any]
+) -> None:
+    models = {"fallbackModels": [FIRST, SECOND, f"local/{FIRST}", THIRD]}
+    down(settings | {"retry": {"maxRetries": 0}})
+    path = Path.home() / ".ppi" / "settings.json"
+    put(path, json.loads(path.read_text("utf-8")) | models)
+    overloads(server, 6)
+    assert run("-p", "Go").returncode == 1
+    assert models_asked(server) == [FIRST, SECOND, THIRD]

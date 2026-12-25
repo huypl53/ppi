@@ -56,6 +56,8 @@ def extension(pi: ExtensionAPI) -> None:
                 # Nothing of a list with a typo is guessed at, so all of it is unused.
                 names, broken = [], [f"{name}: {error}"]
                 break
+        # Going back to one that has failed would never end.
+        names = list(dict.fromkeys(names))
 
     @pi.on("session_start")
     def _(_: SessionStartEvent, ctx: ExtensionContext) -> None:
