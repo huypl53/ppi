@@ -16,12 +16,14 @@ from ppi._http import (
     Prepare,
     ProviderError,
     ReplyEnd,
+    arguments_text,
     events,
     explain,
     failure_kind,
     is_overflow,
     is_transient,
     with_arguments,
+    with_block,
 )
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
@@ -97,7 +99,7 @@ async def stream(
                     if block["type"] == "toolCall" and (
                         item.get("arguments") or position not in arguments
                     ):
-                        arguments[position] = item.get("arguments") or ""
+                        arguments[position] = arguments_text(item.get("arguments"))
                     if kind == "response.output_item.done":
                         del positions[index]
                         if block["type"] == "thinking":
@@ -109,7 +111,7 @@ async def stream(
                         elif block["type"] == "text":
                             if item.get("id"):
                                 block["textSignature"] = _text_signature(item)
-                    message = _with_block(message, position, block)
+                    message = with_block(message, position, block)
                 elif index in positions:
                     position = positions[index]
                     block = message["content"][position]
@@ -117,7 +119,7 @@ async def stream(
                         if kind == "response.function_call_arguments.delta":
                             arguments[position] += event["delta"]
                         elif kind == "response.function_call_arguments.done":
-                            arguments[position] = event["arguments"]
+                            arguments[position] = arguments_text(event["arguments"])
                     elif block["type"] == "thinking":
                         text = ""
                         if kind in (
@@ -129,14 +131,14 @@ async def stream(
                             text = "\n\n"
                         block = block.copy()
                         block["thinking"] += text
-                        message = _with_block(message, position, block)
+                        message = with_block(message, position, block)
                     elif kind in (
                         "response.output_text.delta",
                         "response.refusal.delta",
                     ):
                         block = block.copy()
                         block["text"] += event["delta"]
-                        message = _with_block(message, position, block)
+                        message = with_block(message, position, block)
                         yield {
                             "type": "message_update",
                             "message": message,
@@ -185,7 +187,7 @@ async def stream(
     for position, text in arguments.items():
         block = message["content"][position]
         if block["type"] == "toolCall":
-            message = _with_block(message, position, with_arguments(block, text))
+            message = with_block(message, position, with_arguments(block, text))
     if not started:
         yield {"type": "message_start", "message": message}
     yield {
@@ -266,15 +268,6 @@ def _from_item(item: dict[str, Any]) -> _Block | None:
     return None
 
 
-def _with_block(
-    message: AssistantMessage, position: int, block: _Block
-) -> AssistantMessage:
-    # Replace, never mutate: subscribers may keep earlier messages.
-    content = list(message["content"])
-    content[position : position + 1] = [block]
-    return {**message, "content": content}
-
-
 def _with_encrypted(
     message: AssistantMessage, output: list[dict[str, Any]]
 ) -> AssistantMessage:
@@ -291,7 +284,7 @@ def _with_encrypted(
                 item["encrypted_content"] = encrypted[item["id"]]
                 block = block.copy()
                 block["thinkingSignature"] = _compact(item)
-                message = _with_block(message, position, block)
+                message = with_block(message, position, block)
     return message
 
 

@@ -11,7 +11,15 @@ from typing import Any, Literal
 
 import httpx
 
-from ppi._types import APIKeyError, MessageEnd, SettingsError, ToolCall
+from ppi._types import (
+    APIKeyError,
+    AssistantMessage,
+    MessageEnd,
+    SettingsError,
+    TextContent,
+    ThinkingContent,
+    ToolCall,
+)
 
 type FailureKind = Literal["transient", "quota", "overflow", "key", "proxy", "refused"]
 
@@ -411,6 +419,13 @@ def incomplete_arguments(text: str) -> str:
     )
 
 
+def arguments_text(arguments: object) -> str:
+    """The JSON text of a tool call's arguments. Some servers send the object itself."""
+    if isinstance(arguments, str):
+        return arguments
+    return json.dumps(arguments) if arguments else ""
+
+
 def with_arguments(call: ToolCall, text: str) -> ToolCall:
     """Give a tool call the arguments that the model sent as JSON text."""
     if not text.strip():
@@ -446,3 +461,14 @@ def _finite(number: str) -> float:
     if not math.isfinite(value := float(number)):
         raise ValueError(f"{number} is not a number that JSON can hold")
     return value
+
+
+def with_block(
+    message: AssistantMessage,
+    position: int,
+    block: TextContent | ThinkingContent | ToolCall,
+) -> AssistantMessage:
+    # Replace, never mutate: subscribers may keep earlier messages.
+    content = list(message["content"])
+    content[position : position + 1] = [block]
+    return {**message, "content": content}

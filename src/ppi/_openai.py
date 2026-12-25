@@ -16,6 +16,7 @@ from ppi._http import (
     Prepare,
     ProviderError,
     ReplyEnd,
+    arguments_text,
     events,
     explain,
     failure_kind,
@@ -317,9 +318,7 @@ def _add_call_part(
     call.id = call.id or id_
     call.name = call.name or name
     if arguments:
-        # Some servers send an object instead of its JSON text.
-        is_text = isinstance(arguments, str)
-        call.arguments += arguments if is_text else json.dumps(arguments)
+        call.arguments += arguments_text(arguments)
     return message
 
 

@@ -1,7 +1,6 @@
 """Anthropic Messages API, streamed over plain HTTP."""
 
 import asyncio
-import json
 import os
 import time
 from collections.abc import AsyncGenerator
@@ -16,6 +15,7 @@ from ppi._http import (
     Prepare,
     ProviderError,
     ReplyEnd,
+    arguments_text,
     check_address,
     events,
     explain,
@@ -23,6 +23,7 @@ from ppi._http import (
     is_transient,
     stream_error,
     with_arguments,
+    with_block,
 )
 from ppi._models import Model, cost, output_limit
 from ppi._types import (
@@ -64,20 +65,19 @@ async def stream(
         "stopReason": "pending",
         "timestamp": time.time_ns() // 1_000_000,
     }
-    started = transient = overflow = False
-    tool_input: list[str] = []
+    started = transient = overflow = is_complete = False
+    positions: dict[object, int] = {}
+    """Where the content has each block that is open. There can be several."""
+    tool_input: dict[int, list[str]] = {}
+    """The JSON text of each open tool call, by its position in the content."""
     try:
         usage: dict[str, int | None] = {}
-        open_index = None
         async with aclosing(
             _events(client, key, model, level, messages, prepare)
         ) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
                 kind = event["type"]
-                if tool_input and kind not in ("content_block_delta", "ping"):
-                    message = _with_input(message, "".join(tool_input))
-                    tool_input = []
                 if kind == "message_start":
                     usage |= event["message"].get("usage") or {}
                     message = {
@@ -92,29 +92,39 @@ async def stream(
                     yield {"type": "message_start", "message": message}
                 elif kind == "content_block_start":
                     block = _from_anthropic(event["content_block"])
-                    open_index = event["index"] if block else None
+                    positions.pop(event["index"], None)
                     if block:
-                        message = {**message, "content": [*message["content"], block]}
-                        if given := event["content_block"].get("input"):
-                            message = _with_input(message, json.dumps(given))
-                elif kind == "content_block_delta" and event["index"] == open_index:
-                    # Replace, never mutate: subscribers may keep earlier messages.
-                    *done, block = message["content"]
+                        position = positions[event["index"]] = len(message["content"])
+                        if block["type"] == "toolCall":
+                            given = event["content_block"].get("input")
+                            block = with_arguments(block, arguments_text(given))
+                        message = with_block(message, position, block)
+                elif kind == "content_block_delta" and event["index"] in positions:
+                    position = positions[event["index"]]
+                    block = message["content"][position]
                     delta = event["delta"]
                     if delta["type"] == "input_json_delta":
-                        tool_input.append(str(delta["partial_json"]))
+                        text = str(delta["partial_json"])
+                        tool_input.setdefault(position, []).append(text)
                         continue
-                    message = {**message, "content": [*done, _extend(block, delta)]}
+                    message = with_block(message, position, _extend(block, delta))
                     if delta["type"] == "text_delta":
                         yield {
                             "type": "message_update",
                             "message": message,
                             "assistantMessageEvent": {
                                 "type": "text_delta",
-                                "contentIndex": len(done),
+                                "contentIndex": position,
                                 "delta": delta["text"],
                             },
                         }
+                elif kind == "content_block_stop":
+                    position = positions.pop(event.get("index"), -1)
+                    if position in tool_input:
+                        text = "".join(tool_input.pop(position))
+                        message = _with_input(message, position, text)
+                elif kind == "message_stop":
+                    is_complete = True
                 elif kind == "message_delta":
                     # Counts are cumulative, and null where nothing new is known.
                     for name, count in (event.get("usage") or {}).items():
@@ -126,7 +136,7 @@ async def stream(
                         message = {**message, "stopReason": reason}
                 elif kind == "error":
                     raise stream_error(_name(model), event.get("error") or event)
-        if message["stopReason"] == "pending":
+        if message["stopReason"] == "pending" or not is_complete:
             raise ProviderError(
                 f"The {_name(model)} stream ended before the reply did.",
                 kind="transient",
@@ -141,8 +151,8 @@ async def stream(
         overflow = is_overflow(error)
     except asyncio.CancelledError:
         message = {**message, "stopReason": "aborted", "errorMessage": ABORTED}
-    if tool_input:
-        message = _with_input(message, "".join(tool_input))
+    for position, parts in tool_input.items():
+        message = _with_input(message, position, "".join(parts))
     if not started:
         yield {"type": "message_start", "message": message}
     yield {
@@ -249,12 +259,13 @@ def _stop_reason(delta: dict[str, Any]) -> Literal["stop", "length", "toolUse"]:
             raise ProviderError("Unhandled stop reason: ", reason)
 
 
-def _with_input(message: AssistantMessage, text: str) -> AssistantMessage:
-    """Give the tool call that ends the message the arguments the model sent."""
-    *done, block = message["content"]
-    if block["type"] == "toolCall":
-        block = with_arguments(block, text)
-    return {**message, "content": [*done, block]}
+def _with_input(
+    message: AssistantMessage, position: int, text: str
+) -> AssistantMessage:
+    block = message["content"][position]
+    if block["type"] != "toolCall":
+        return message
+    return with_block(message, position, with_arguments(block, text))
 
 
 def _extend(

@@ -721,7 +721,7 @@ async def test_last_event_needs_no_line_break(
 ) -> None:
     server.reply(openai_chunk({"content": "Hello"}, "stop").rstrip())
     assert (await ask(settings))["stopReason"] == "stop"
-    *start, stop = anthropic_reply("Hello")[:-1]
+    *start, stop = anthropic_reply("Hello")
     server.reply(*start, str(stop).rstrip())
     assert (await ask({}, "claude-opus-5-6"))["stopReason"] == "stop"
 
