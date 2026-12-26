@@ -88,6 +88,10 @@ _Avoid_: Resend, reconnect
 Going on with the next model of a list that the user gives, after the present one failed for now and no **Retry** is left. The **Built-in Extension** `fallback` does it. A wrong key, a refused request and an interrupt are not a Fallback. A model whose key is missing is left out with a warning.
 _Avoid_: Failover, switching, rerouting
 
+**Context Usage**:
+How much of the model's context window the conversation takes now: the last count of the provider, and an estimate of what came later. It decides when a **Compaction** happens. The usage of a **Session** is something else: all tokens and costs so far, also those of **Sub-agents**.
+_Avoid_: Context size, fill level
+
 **Compaction**:
 Replacing the older part of a conversation with a summary in what the model gets. The **Session** keeps all **Entries**, and a new one holds the summary and names the first that is kept.
 _Avoid_: Truncation, pruning, compression

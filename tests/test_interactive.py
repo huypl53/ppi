@@ -235,7 +235,10 @@ def test_talk_and_leave(server: FakeServer, tmp_path: Path) -> None:
         assert "\n> Hi\n\nOne\nTw\n\n>\nWorking" in shown
         barrier.release()
         shown = window.wait_until_idle()
-        assert "One\nTwo\n\n>\nanthropic/claude-opus-5-6 · 45 tokens · $0.0004" in shown
+        assert (
+            "One\nTwo\n\n>\nanthropic/claude-opus-5-6 · medium · context 0% of 1.0M · 45 tokens · $0.0004"
+            in shown
+        )
         # Up gets the last message back, and the cursor is at its end.
         window.type(UP)
         window.wait(lambda text: text.count("> Hi") == 2)
@@ -530,7 +533,7 @@ def test_run_that_an_extension_starts_is_shown_and_can_be_stopped(
         shown = window.wait("Hel")
         assert "\n[note]\nlate\n\n[starts.py]\nBy itself\n" in shown
         assert "hidden" not in shown
-        assert "Working, Ctrl-C to stop" in shown
+        assert " s, Ctrl-C to stop" in shown
         window.send("Queued")
         window.wait("Steering: Queued")
         window.type(CTRL_C + CTRL_C + CTRL_C)
@@ -886,7 +889,9 @@ def test_window_can_be_resized_during_an_answer(server: FakeServer) -> None:
         shown = window.wait_until_idle()
         # Once, and without a rest of how it looked before.
         assert f">Go{'word' * 30}{'more' * 20}end>anthropic" in "".join(shown.split())
-        assert shown.endswith("\n>\nanthropic/claude-opus-5-6 · 45 tokens · $0.0004")
+        assert shown.endswith(
+            "\n>\nanthropic/claude-opus-5-6 · medium · context 0% of 1.0M · 45 tokens · $0.0004"
+        )
 
 
 def test_quick_changes_of_the_window_keep_finished_lines(
@@ -1123,7 +1128,9 @@ def test_extension_can_provide_and_change_the_model(tmp_path: Path) -> None:
     with started(PPI, "-e", "acme.py", "--model", "acme/one") as window:
         window.wait("/help lists the commands")
         window.send("Hi")
-        window.wait("one was asked: Hi\n\n>\nacme/one · 1,000 tokens · $0.0010")
+        window.wait(
+            "one was asked: Hi\n\n>\nacme/one · context 1.0k · 1,000 tokens · $0.0010"
+        )
         window.send("Switch")
         shown = window.wait("stop · acme/two")
         assert "one was\n" in shown
@@ -1132,7 +1139,9 @@ def test_extension_can_provide_and_change_the_model(tmp_path: Path) -> None:
         window.wait("> draft")
         Path("go").touch()
         window.wait(warning)
-        window.wait("\n\n> draft\nacme/two · 2,000 tokens · unknown cost")
+        window.wait(
+            "\n\n> draft\nacme/two · context 1.0k · 2,000 tokens · unknown cost"
+        )
         assert "one was asked: Switch\n" in window.text
         window.send(" more")
         window.wait("two was asked: draft more")
@@ -1149,7 +1158,7 @@ def test_compact_with_instructions(server: FakeServer, tmp_path: Path) -> None:
     with opened("--session", path) as window:
         window.send("/compact Keep the  names")
         shown = window.wait("… Summarizing the older part")
-        assert "Working, Ctrl-C to stop" in shown
+        assert " s, Ctrl-C to stop" in shown
         # What is typed meanwhile is sent afterwards.
         window.send("Fourth")
         window.wait("Steering: Fourth")

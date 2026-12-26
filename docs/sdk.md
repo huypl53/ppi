@@ -33,6 +33,7 @@ asyncio.run(main())
 - The agent works in the current directory with the same four tools as the command, and nothing asks before it uses them. `tools=["read"]` allows only some, and `tools=[]` none.
 - `session.set_model()` and `session.set_thinking_level()` choose the model and the level of thinking from the next request on, as a command of an extension can. A continued session has the level again.
 - `prompt` returns once the agent is done. While it works, `steer` and `follow_up` queue a message, `abort` stops it and sub-agents in the background, and a second `prompt` raises a `SessionBusyError`.
+- `session.context_usage` tells how full the context is now, with `tokens`, `contextWindow` and `percent`. What is not known is None, such as the tokens before the first request, or the share if the model's window is not known. It is the number that decides when the conversation is compacted. `session.usage` counts the tokens and the cost of the whole session, also those of sub-agents.
 - The session is saved like those of the command, and [can contain secrets](first-use.md#go-on-later). `persist=False` saves nothing. `session_file=next(list_sessions()).path` continues the latest one of the current directory: `list_sessions()` is an iterator of `SessionInfo`, latest first. `fork_session` and `import_session` make new ones.
 - All errors that `ppi` raises on purpose are a `PpiError`.
 

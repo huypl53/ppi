@@ -70,6 +70,18 @@ class Usage(TypedDict):
     cost: Cost
 
 
+class ContextUsage(TypedDict):
+    """How full the context is, in pi's shape. What is not known is None."""
+
+    tokens: int | None
+    """What the next request would have: the last count of the provider, and an estimate
+    of what came later. ppi compacts by this number. None before the first request."""
+    contextWindow: int | None
+    """How many tokens the model can have."""
+    percent: float | None
+    """The share of the window that is used. It can be more than 100."""
+
+
 @_open
 class ToolReference(TypedDict):
     name: str

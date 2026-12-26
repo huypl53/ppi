@@ -57,6 +57,7 @@ from ppi._models import (
     Model,
     Models,
     check_level,
+    input_tokens,
     is_known,
     total_usage,
     usable_level,
@@ -78,6 +79,7 @@ from ppi._types import (
     CompactionReason,
     CompactionResult,
     ContextEvent,
+    ContextUsage,
     CustomMessage,
     ExtensionError,
     InputEvent,
@@ -513,6 +515,20 @@ class AgentSession:
     def usage(self) -> Usage:
         """Tokens and cost of the whole session, in USD, with all that its file holds."""
         return total_usage([self._usage])
+
+    @property
+    def context_usage(self) -> ContextUsage:
+        """How much of the model's context window the conversation takes now.
+
+        Unlike `usage`, it leaves out what sub-agents and summaries have used.
+        """
+        tokens = input_tokens(self._messages) if self._messages else None
+        window = self._model.context_window
+        return {
+            "tokens": tokens,
+            "contextWindow": window,
+            "percent": tokens / window * 100 if tokens is not None and window else None,
+        }
 
     @property
     def name(self) -> str | None:
@@ -1618,6 +1634,7 @@ class AgentSession:
             ui,
             has_ui,
             self._resources.is_trusted,
+            lambda: self.context_usage,
         )
 
     def _can_redact_results(self) -> bool:

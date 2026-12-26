@@ -8,6 +8,7 @@ First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one promp
 - While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done.
 - Ctrl-C stops the agent and gives you back those of your messages that it has not been sent yet.
 - `/model provider/model` uses another model from the next request on, and `/model` alone shows the present one.
+- The line at the bottom shows the model, its thinking level unless that is `off`, how full its context window is, and the tokens and cost of the whole session. The share turns yellow at 70 % and red at 90 %. If the size of the window is not known, you see the number of tokens in it instead. While the agent works, the line also counts the seconds, but not those in which a question waits for you. A narrow window leaves out the tokens and the cost first.
 - `/compact` summarizes the older part of the conversation, with what you write after it as instructions. A long one is [compacted by itself](reference/running.md#long-conversations).
 - Of tool output you see the last five lines. The session holds all that the model got.
 

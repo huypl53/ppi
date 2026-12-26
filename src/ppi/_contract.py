@@ -23,7 +23,14 @@ from referencing import Registry
 from ppi._models import Model
 from ppi._session_file import ReadonlySession
 from ppi._signal import CancelSignal
-from ppi._types import CompactionResult, PpiError, Tool, ToolResult, describe
+from ppi._types import (
+    CompactionResult,
+    ContextUsage,
+    PpiError,
+    Tool,
+    ToolResult,
+    describe,
+)
 from ppi._ui import UserInterface
 
 if TYPE_CHECKING:
@@ -90,6 +97,12 @@ class ExtensionContext:
     Check it before you use files of the project that can do harm. It is also False if
     nobody was asked, because the project has nothing that ppi itself would load.
     """
+    _context_usage: Callable[[], ContextUsage]
+
+    @property
+    def context_usage(self) -> ContextUsage:
+        """How full the context is now, like `AgentSession.context_usage`."""
+        return self._context_usage()
 
 
 @dataclass(frozen=True)

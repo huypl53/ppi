@@ -48,6 +48,7 @@ from prompt_toolkit.layout import (
 from prompt_toolkit.output.vt100 import Vt100_Output
 from prompt_toolkit.renderer import Renderer, print_formatted_text
 from prompt_toolkit.styles import Style
+from prompt_toolkit.utils import get_cwidth
 from prompt_toolkit.widgets import TextArea
 from wcwidth import grapheme_boundary_before, iter_graphemes
 
@@ -416,6 +417,8 @@ class Dialogs(UserInterface):
         """For the open dialog, what the user types, or None without an answer."""
         self._dismissed = float("-inf")
         """When the user last closed one without an answer."""
+        self._asked = self._waited = 0.0
+        """When the open one began, and how long all earlier ones were open."""
         self.is_ready = False
         """Whether what the user types is the answer."""
         self._timer: asyncio.TimerHandle | None = None
@@ -461,6 +464,10 @@ class Dialogs(UserInterface):
     def is_just_dismissed(self) -> bool:
         """Whether Ctrl-C can still be meant for the last one."""
         return time.monotonic() - self._dismissed < STOP_SECONDS
+
+    def clock(self) -> float:
+        """Seconds that stand still while a question waits for the user."""
+        return (self._asked if self.is_open else time.monotonic()) - self._waited
 
     def notify(
         self, message: str, type: Literal["info", "warning", "error"] = "info"
@@ -515,6 +522,7 @@ class Dialogs(UserInterface):
         self._label, self._parse = label, parse
         self._hint = "What you type now is not the answer yet. Ctrl-C to give no answer"
         self.field.text = ""
+        self._asked = time.monotonic()
         self._answer = asyncio.get_running_loop().create_future()
         answer = None
         self._wait_for_rest()
@@ -529,6 +537,7 @@ class Dialogs(UserInterface):
             # Somebody may wait for it.
             self._answer.cancel()
             self._answer = None
+            self._waited += time.monotonic() - self._asked
             self.is_ready = False
             if self._timer:
                 self._timer.cancel()
@@ -669,7 +678,11 @@ class Conversation:
         """What each tool that runs now does, by the ID of the call."""
         self._progress: dict[str, str] = {}
         self._is_compacting = False
-        self._cost = ""
+        self._started: float | None = None
+        """When the run began, by the clock of the dialogs, or None without one."""
+        self._ticking: asyncio.TimerHandle | None = None
+        self._tokens = self._cost = ""
+        """Empty before the first answer."""
 
         self._editor = dialogs.draft
         self._editor.completer = ConditionalCompleter(
@@ -893,6 +906,7 @@ class Conversation:
                 task.add_done_callback(self._end_command)
             else:
                 self._prompting = task
+                self._start_clock()
                 task.add_done_callback(self._settle)
         self._app.invalidate()
 
@@ -927,6 +941,22 @@ class Conversation:
 
         if not self._prompting and not self._waiting:
             self._waiting = asyncio.create_task(wait())
+            self._start_clock()
+
+    def _start_clock(self) -> None:
+        self._started = self._dialogs.clock()
+        if self._ticking:
+            self._ticking.cancel()
+        self._tick()
+
+    def _tick(self) -> None:
+        """Show each new second, also while nothing arrives."""
+        if self._started is not None:
+            rest = 1 - (self._dialogs.clock() - self._started) % 1
+            loop = asyncio.get_running_loop()
+            # A bit later, because the clock of the event loop is not exact.
+            self._ticking = loop.call_later(rest + 0.02, self._tick)
+            self._app.invalidate()
 
     def _end_run(self) -> None:
         self._is_stopping = False
@@ -935,6 +965,7 @@ class Conversation:
             # An extension, or the user, has already started another one.
             self._wait_for_extension()
             return
+        self._started = None
         self._finish_line()
         self._tools.clear()
         self._progress.clear()
@@ -1152,7 +1183,8 @@ class Conversation:
         usage = self._session.usage
         known = self._session.model.cost is not None
         cost = f"${usage['cost']['total']:.4f}" if known else "unknown cost"
-        self._cost = f" · {usage['totalTokens']:,} tokens · {cost}"
+        self._tokens = f" · {usage['totalTokens']:,} tokens"
+        self._cost = f" · {cost}"
 
     def _size(self) -> Size:
         return self._terminal.output.get_size()
@@ -1193,6 +1225,7 @@ class Conversation:
         return [("dim", " · ".join(map(_flat, texts)))]
 
     def _status(self) -> StyleAndTextTuples:
+        hint = ""
         if self._dialogs.is_open:
             state = "Waiting for you · "
         elif self._is_stopping:
@@ -1200,15 +1233,56 @@ class Conversation:
             # The session offers that only to whoever sent the prompt.
             state = state if self._prompting else "Stopping · "
         elif self._prompting or not self._session.is_idle:
-            state = "Working, Ctrl-C to stop · "
+            started = self._started
+            seconds = 0 if started is None else self._dialogs.clock() - started
+            state, hint = f"Working {int(seconds)} s", ", Ctrl-C to stop · "
         elif self._running_commands:
             state = "Running a command, Ctrl-C to stop · "
         else:
             state = ""
-        model = self._session.model
-        if name := self._session.name:
-            state += f"{name} · "
-        return [("dim", printable(f"{state}{model.provider}/{model.id}{self._cost}"))]
+        model, level = self._session.model, self._session.thinking_level
+        used = self._session.context_usage
+        tokens, window, percent = used["tokens"], used["contextWindow"], used["percent"]
+        context = of_window = ""
+        style = "dim"
+        if self._cost and tokens is not None:
+            context = f" · context {_short_count(tokens)}"
+            if window and percent is not None:
+                # Rounded down, so that it never shows a limit that is not reached.
+                context = f" · context {int(percent)}%"
+                of_window = f" of {_short_count(window)}"
+                if percent >= 70:
+                    style = "ansired" if percent >= 90 else "ansiyellow"
+        name = self._session.name
+        parts = {
+            "state": state,
+            "hint": hint,
+            "name": printable(f"{name} · ") if name else "",
+            "model": printable(f"{model.provider}/{model.id}"),
+            "level": "" if level == "off" else f" · {level}",
+            "context": context,
+            "of_window": of_window,
+            "tokens": self._tokens,
+            "cost": self._cost,
+        }
+        # The least important first. What is still too long then is cut off.
+        for part in ("tokens", "cost", "name", "level", "of_window", "hint", "context"):
+            if get_cwidth("".join(parts.values())) <= self._size().columns:
+                break
+            parts[part] = " · " if part == "hint" and hint else ""
+        return [
+            (style if part in ("context", "of_window") else "dim", text)
+            for part, text in parts.items()
+        ]
+
+
+def _short_count(count: int) -> str:
+    """As in pi's footer: 950, 4.6k, 46k, 1.0M."""
+    if count < 1000:
+        return str(count)
+    if count < 1_000_000:
+        return f"{count / 1000:.{int(count < 10_000)}f}k"
+    return f"{count / 1_000_000:.{int(count < 10_000_000)}f}M"
 
 
 def _cancel(task: asyncio.Task[None]) -> None:
