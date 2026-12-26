@@ -66,7 +66,11 @@ from ppi import (
     UserInterface,
     UserMessage,
 )
+from ppi._files import FileSearch, Found, complete_path, quoted
 from ppi.cli import as_typed, printable
+
+ESCAPE_SECONDS = 0.1
+"""After that it is the key, and not the start of what another key sends."""
 
 DOUBLE_PRESS_SECONDS = 0.5
 """How soon a second Ctrl-C has to follow to leave, as in pi."""
@@ -93,6 +97,9 @@ KEYS = {
     "Enter": "Send the message. During an answer, it steers the agent",
     "Alt-Enter": "During an answer, send the message once the agent is done",
     "Ctrl-J": "Start a new line",
+    "@": "Search for a file to name. Enter or Tab takes the marked one",
+    "Tab": "Complete a command or a path",
+    "Escape": "Close the menu",
     "Up, Down": "Go through earlier messages",
     "Ctrl-C": "Close a question, or stop all agents. Once more to not wait for their tools",
     "": "When it is idle: clear the message, and twice in a row to leave",
@@ -679,6 +686,26 @@ class _Options(Completer):
             )
 
 
+class _Path(NamedTuple):
+    """The word at the cursor, as the start of a path."""
+
+    draft: Document
+    """With the cursor at the end of the word, because all of the word is replaced."""
+    start: int
+    folder: str
+    """The directory that was chosen before, or nothing."""
+    typed: str
+    is_search: bool
+
+
+class _Files(NamedTuple):
+    """The menu with files."""
+
+    state: CompletionState
+    path: _Path
+    paths: list[str]
+
+
 class Conversation:
     """Shows one session, and sends it what the user types."""
 
@@ -739,6 +766,12 @@ class Conversation:
         """Whether the user wrote the draft as it is. One from the history or that was
         given back gets no menu, which would take the next Up or Down."""
         self._before_key = self._draft()
+        self._search: FileSearch | None = None
+        self._files: _Files | None = None
+        self._menu_note = ""
+        """Is shown below the menu."""
+        self._folder: _Path | None = None
+        """The last directory that was chosen, in which the search goes on."""
         activity = Window(
             FormattedTextControl(self._activity),
             wrap_lines=True,
@@ -764,6 +797,15 @@ class Conversation:
                         dialogs.container,
                         CompletionsMenu(max_height=8),
                         ConditionalContainer(
+                            Window(
+                                FormattedTextControl(
+                                    lambda: [("dim", f" {self._menu_note}")]
+                                ),
+                                height=1,
+                            ),
+                            Condition(lambda: bool(self._menu_note)),
+                        ),
+                        ConditionalContainer(
                             statuses, Condition(lambda: bool(dialogs.status))
                         ),
                         Window(FormattedTextControl(self._status), height=1),
@@ -785,6 +827,7 @@ class Conversation:
             output=terminal.output,
             erase_when_done=True,
         )
+        self._app.ttimeoutlen = ESCAPE_SECONDS
         self._app.key_processor.before_key_press += self._note_draft
         self._app.key_processor.after_key_press += self._update_menu
 
@@ -864,15 +907,28 @@ class Conversation:
 
         @keys.add("enter")
         def _(_: object) -> None:
-            self._submit("steer")
+            files = self._open_files()
+            if files and files.state.complete_index is not None:
+                self._choose_file(files, files.state.complete_index)
+            else:
+                self._submit("steer")
 
         @keys.add("escape", "enter")
         def _(_: object) -> None:
             self._submit("followUp")
 
+        @keys.add("escape", filter=Condition(lambda: bool(buffer.complete_state)))
+        def _(_: object) -> None:
+            buffer.cancel_completion()
+            self._menu_note = ""
+            # The draft may be as it was before the choice, which is no edit.
+            self._note_draft(None)
+
         @keys.add("tab")
         def _(_: object) -> None:
-            if buffer.complete_state:
+            if files := self._open_files():
+                self._choose_file(files, files.state.complete_index or 0)
+            elif buffer.complete_state:
                 buffer.complete_next()
             elif (
                 buffer.text.strip()
@@ -893,6 +949,8 @@ class Conversation:
                 # already there.
                 buffer.complete_state = CompletionState(Document(buffer.text), found)
                 buffer.go_to_completion(0)
+            elif path := self._path():
+                self._look_up(path, is_asked=True)
 
         @keys.add("c-j")
         def _(_: object) -> None:
@@ -954,18 +1012,140 @@ class Conversation:
         return self._editor.text, self._editor.buffer.working_index
 
     def _note_draft(self, _: object) -> None:
+        # How long an Escape waits for the rest of Alt-Enter, which comes with it.
+        is_open = self._editor.buffer.complete_state
+        self._app.timeoutlen = ESCAPE_SECONDS if is_open else 1
         self._before_key = self._draft()
 
     def _update_menu(self, _: object) -> None:
         """Offer again what fits, after a key that changed the draft in any way."""
         (before, was_at), (text, is_at) = self._before_key, self._draft()
         buffer = self._editor.buffer
+        if not buffer.complete_state:
+            self._menu_note = ""
         # Choosing in the menu changes the draft too, but leaves the menu open.
         if (before, was_at) == (text, is_at) or buffer.complete_state:
             return
         self._is_edited = was_at == is_at
+        path = self._path()
+        if path and path.is_search:
+            # What was pasted opens no menu, because Enter would choose from it.
+            if self._is_edited and len(text) - len(before) < 2:
+                self._look_up(path)
+            return
+        if self._search:
+            self._search.stop()
+            self._search = None
         if self._is_edited and text:
             buffer.start_completion()
+
+    def _path(self) -> _Path | None:
+        """What the user types of a path, if the cursor is in or after a word."""
+        document = self._editor.buffer.document
+        before = document.current_line_before_cursor
+        after = document.current_line_after_cursor
+        if not before or before[-1].isspace():
+            return None
+        rest = "" if not after or after[0].isspace() else after.split(None, 1)[0]
+        end = document.cursor_position + len(rest)
+        draft = Document(document.text, end)
+        if (folder := self._folder) and draft.text.startswith(folder.draft.text):
+            typed = draft.text[len(folder.draft.text) : end]
+            if end >= len(folder.draft.text) and not any(map(str.isspace, typed)):
+                return folder._replace(draft=draft, typed=typed)
+        self._folder = None
+        quote = before.rfind('"')
+        is_open = before.count('"') % 2 and f" {before}"[quote].isspace()
+        word = before[quote:] if is_open else before.split()[-1]
+        word += rest
+        is_search = word.startswith("@")
+        return _Path(
+            draft, end - len(word), "", word[is_search or bool(is_open) :], is_search
+        )
+
+    def _look_up(self, path: _Path, is_asked: bool = False) -> None:
+        """Offer the files that fit once they are found.
+
+        If the user has asked with Tab, take the best one that a search finds, and the
+        only one that completes a path.
+        """
+
+        async def offer() -> None:
+            draft = path.draft
+            if self._editor.text != draft.text:
+                return
+            paths, note = await self._find(path)
+            options = [
+                Completion(
+                    quoted(found),
+                    path.start - draft.cursor_position,
+                    display=self._cut(_flat(found)),
+                )
+                for found in paths
+            ]
+            if is_asked and self._open_files():
+                self._editor.buffer.complete_state = None
+            if not (state := self._open_menu(draft, options, note)):
+                return
+            self._files = files = _Files(state, path, paths)
+            if is_asked and (path.is_search or len(paths) == 1):
+                self._choose_file(files, 0)
+            elif is_asked or any(map(str.isalnum, path.typed)):
+                # Marks it. The draft stays as it is until the user takes it.
+                state.go_to_index(0)
+
+        self._app.create_background_task(offer())
+
+    async def _find(self, path: _Path) -> Found:
+        # Where the session is, and its tools too.
+        directory = "."
+        if not path.is_search:
+            typed = path.folder + path.typed
+            return await asyncio.to_thread(complete_path, directory, typed)
+        if not self._search or self._search.folder != path.folder:
+            if self._search:
+                self._search.stop()
+            self._search = FileSearch(directory, path.folder)
+        return await self._search.find(path.typed)
+
+    def _open_menu(
+        self, draft: Document, options: list[Completion], note: str = ""
+    ) -> CompletionState | None:
+        """Offer what was found late, unless the draft or the menu is another one now."""
+        buffer = self._editor.buffer
+        if buffer.text != draft.text or buffer.complete_state:
+            return None
+        self._menu_note = note
+        self._app.invalidate()
+        if options:
+            buffer.complete_state = CompletionState(draft, options)
+        return buffer.complete_state
+
+    def _open_files(self) -> _Files | None:
+        state = self._editor.buffer.complete_state
+        return self._files if self._files and self._files.state is state else None
+
+    def _choose_file(self, files: _Files, index: int) -> None:
+        buffer = self._editor.buffer
+        buffer.go_to_completion(index)
+        buffer.complete_state = None
+        self._menu_note = ""
+        folder = files.paths[index]
+        if folder.endswith("/"):
+            draft = Document(buffer.text[: buffer.cursor_position])
+            self._folder = files.path._replace(draft=draft, folder=folder, typed="")
+            if files.path.is_search and (path := self._path()):
+                self._look_up(path)
+
+    def _cut(self, path: str) -> str:
+        """The end of the path, which tells more than its start, as far as it fits."""
+        room = self._terminal.output.get_size().columns - 4
+        if get_cwidth(path) <= room:
+            return path
+        start = len(path)
+        while (room := room - get_cwidth(path[start - 1])) > 0:
+            start -= 1
+        return f"…{path[start:]}"
 
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
         buffer = self._editor.buffer
