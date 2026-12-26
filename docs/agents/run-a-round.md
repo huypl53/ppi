@@ -9,14 +9,14 @@ Take an issue that is `ready-for-agent` and has an _Acceptance_ section: command
 ```sh
 n=27
 git worktree add -b "round-$n" "../ppi-round-$n"
-docs/agents/worker.sh "$n" claude-fable-5
+docs/agents/worker.sh "$n" glm-5.4
 ```
 
 [`worker.sh`](worker.sh) runs the `ppi` that is first in `PATH`, so the worker cannot break itself while it edits, in a sandbox of macOS: it can write only to its worktree, git, a home of its own in `../ppi-homes/$n`, and temporary directories. Always start a worker with it. Without a sandbox, one of seven workers deleted the real `~/.ppi`, although its rules named it. Git has to stay writable, so run `git bundle create` to a directory beside the worktrees before a round.
 
 Start each worker with the newest `v1`, or it fails from defects that are already fixed. While others run, do not reinstall `ppi` under them: install the wheel into a virtual environment of its own in `../ppi-homes`, and put its `bin` first in `PATH`.
 
-Models: `claude-fable-5` and `glm-5.4`, about half of the workers each, since the proxy limits each provider by itself. `glm-5.3-flash` only for small issues: on #29 it read for 45 minutes and wrote nothing.
+Models: `glm-5.4` for `ppi`, and Claude sub-agents for the other half of the issues, each in its own worktree. Do not run `ppi` with `claude-fable-5` through the proxy: the user has seen it work badly. `glm-5.3-flash` only for small issues: on #29 it read for 45 minutes and wrote nothing.
 
 Thinking stays at `low`, because the local proxy cuts an answer off after about three minutes and still calls it complete. After an answer without a `RESULT`, the script lets the worker go on, three times at most.
 

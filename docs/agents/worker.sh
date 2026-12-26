@@ -13,7 +13,7 @@ cache=$(uv cache dir)
 cat > "$home/.ppi/settings.json" <<JSON
 {"extensions": ["builtin:loop_guard", "builtin:background", "builtin:todo", "builtin:fallback", "builtin:check"],
  "checkCommands": {"*.py": "uv run ruff check --quiet --output-format concise --select E9,F63,F7,F82 \\"\$FILE\\""},
- "fallbackModels": ["proxy/$model", "proxy/claude-fable-5", "proxy/glm-5.4"],
+ "fallbackModels": ["proxy/$model", "proxy/glm-5.4"],
  "providers": {"proxy": {"baseUrl": "http://localhost:8317/v1", "apiKey": "\$CLIPROXY_API_KEY"}}}
 JSON
 # The worker has no access to GitHub.
