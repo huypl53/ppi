@@ -11,19 +11,22 @@ import termios
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Sequence
+from collections.abc import Callable, Coroutine, Iterable, Sequence
 from contextlib import suppress
 from importlib.metadata import version
 from typing import Literal, NamedTuple, TextIO, cast
 
 from prompt_toolkit.application import Application
-from prompt_toolkit.buffer import Buffer
+from prompt_toolkit.buffer import Buffer, CompletionState
 from prompt_toolkit.completion import (
+    CompleteEvent,
+    Completer,
+    Completion,
     ConditionalCompleter,
     DynamicCompleter,
-    WordCompleter,
 )
 from prompt_toolkit.data_structures import Size
+from prompt_toolkit.document import Document
 from prompt_toolkit.filters import Condition, has_selection
 from prompt_toolkit.formatted_text import StyleAndTextTuples
 from prompt_toolkit.history import DummyHistory
@@ -415,6 +418,8 @@ class Dialogs(UserInterface):
         self.status: dict[str, str] = {}
         self._answer: asyncio.Future[str | None] | None = None
         """For the open dialog, what the user types, or None without an answer."""
+        self._turn = asyncio.Lock()
+        """Held while one is open: an extension can ask while the user chooses a model."""
         self._dismissed = float("-inf")
         """When the user last closed one without an answer."""
         self._asked = self._waited = 0.0
@@ -437,6 +442,8 @@ class Dialogs(UserInterface):
                 min=1, max=max(1, terminal.output.get_size().rows // 2)
             ),
             dont_extend_height=True,
+            # The conversation opens the menu itself, also after a deletion.
+            complete_while_typing=False,
         )
         """The next message, which the user can already write before the conversation."""
         is_ready = Condition(lambda: self.is_ready)
@@ -514,6 +521,12 @@ class Dialogs(UserInterface):
             await asyncio.wait([self._answer])
 
     async def _ask(
+        self, question: str, label: str, parse: Callable[[str], str | None]
+    ) -> str | None:
+        async with self._turn:
+            return await self._ask_now(question, label, parse)
+
+    async def _ask_now(
         self, question: str, label: str, parse: Callable[[str], str | None]
     ) -> str | None:
         app = self.terminal.app
@@ -633,6 +646,28 @@ class Command(NamedTuple):
     description: str
     run: Callable[[str], None]
     """Gets what follows the name."""
+    options: Callable[[], dict[str, str]] | None = None
+    """What can follow the name, each with its description."""
+
+
+class _Options(Completer):
+    """Offers texts with their descriptions, each for the end of the draft."""
+
+    def __init__(self, options: dict[str, str], replaced: int) -> None:
+        self._options = options
+        self._replaced = replaced
+        """How many characters at the end it replaces."""
+
+    def get_completions(
+        self, document: Document, complete_event: CompleteEvent
+    ) -> Iterable[Completion]:
+        for text, description in self._options.items():
+            yield Completion(
+                text,
+                -self._replaced,
+                display=_flat(text),
+                display_meta=_flat(description),
+            )
 
 
 class Conversation:
@@ -646,8 +681,9 @@ class Conversation:
             ),
             "/help": Command("Show the commands and keys", lambda _: self._help()),
             "/model": Command(
-                "Use another model, as provider/id. Without one, show which is used",
+                "Use another model, as provider/id. Without one, choose from a list",
                 self._choose_model,
+                self._models,
             ),
             "/quit": Command("Leave", lambda _: self._quit()),
             "/reload": Command(
@@ -686,15 +722,14 @@ class Conversation:
 
         self._editor = dialogs.draft
         self._editor.completer = ConditionalCompleter(
-            DynamicCompleter(
-                lambda: WordCompleter(
-                    list(commands := self._descriptions()),
-                    meta_dict=commands,
-                    sentence=True,
-                )
-            ),
-            Condition(lambda: self._editor.text.startswith("/")),
+            DynamicCompleter(self._completer),
+            Condition(lambda: self._is_edited and self._editor.text.startswith("/")),
         )
+        self._editor.buffer.on_completions_changed += _replace_all
+        self._is_edited = False
+        """Whether the user wrote the draft as it is. One from the history or that was
+        given back gets no menu, which would take the next Up or Down."""
+        self._before_key = self._draft()
         activity = Window(
             FormattedTextControl(self._activity),
             wrap_lines=True,
@@ -741,6 +776,8 @@ class Conversation:
             output=terminal.output,
             erase_when_done=True,
         )
+        self._app.key_processor.before_key_press += self._note_draft
+        self._app.key_processor.after_key_press += self._update_menu
 
     async def run(self) -> int:
         """Talk until the user leaves, and return the exit status."""
@@ -836,6 +873,17 @@ class Conversation:
                 # The menu is not there yet.
                 buffer.text = name
                 buffer.cursor_position = len(name)
+            elif buffer.text.startswith("/") and (
+                found := list(
+                    self._completer().get_completions(
+                        buffer.document, CompleteEvent(completion_requested=True)
+                    )
+                )
+            ):
+                # Not by `start_completion`, which would come after an Enter that is
+                # already there.
+                buffer.complete_state = CompletionState(Document(buffer.text), found)
+                buffer.go_to_completion(0)
 
         @keys.add("c-j")
         def _(_: object) -> None:
@@ -872,6 +920,43 @@ class Conversation:
             for info in self._session.commands
         }
         return ours | {name: found[name] for name in found if name not in ours}
+
+    def _completer(self) -> Completer:
+        """For the name of a command, or for what follows it."""
+        text = self._editor.text
+        name, space, typed = text.partition(" ")
+        command = self.commands.get(name)
+        if space and command and command.options:
+            parts = typed.casefold().split()
+            options = {
+                option: description
+                for option, description in command.options().items()
+                if all(part in option.casefold() for part in parts)
+            }
+            return _Options(options, len(typed))
+        commands = self._descriptions()
+        return _Options(
+            {name: commands[name] for name in commands if name.startswith(text)},
+            len(text),
+        )
+
+    def _draft(self) -> tuple[str, int]:
+        """The text, and which one of the history it is."""
+        return self._editor.text, self._editor.buffer.working_index
+
+    def _note_draft(self, _: object) -> None:
+        self._before_key = self._draft()
+
+    def _update_menu(self, _: object) -> None:
+        """Offer again what fits, after a key that changed the draft in any way."""
+        (before, was_at), (text, is_at) = self._before_key, self._draft()
+        buffer = self._editor.buffer
+        # Choosing in the menu changes the draft too, but leaves the menu open.
+        if (before, was_at) == (text, is_at) or buffer.complete_state:
+            return
+        self._is_edited = was_at == is_at
+        if self._is_edited and text:
+            buffer.start_completion()
 
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
         buffer = self._editor.buffer
@@ -980,6 +1065,9 @@ class Conversation:
             texts += [self._editor.text] if self._editor.text.strip() else []
             self._editor.text = "\n\n".join(texts)
             self._editor.buffer.cursor_position = len(self._editor.text)
+            self._is_edited = False
+            # Ctrl-C does this, and is no edit.
+            self._note_draft(None)
 
     def _interrupt(self) -> None:
         now = time.monotonic()
@@ -1019,21 +1107,54 @@ class Conversation:
         self._start(self._session.compact(instructions or None))
 
     def _choose_model(self, name: str) -> None:
+        if not name:
+            self._start(self._ask_for_model(), is_command=True)
+            return
         level = self._session.thinking_level
-        if len(name.split()) > 1:
+        if len(name.split()) > 1 and name not in self._models():
             self._show_error("Give only one model, as /model provider/id.")
             return
-        if name:
-            try:
-                self._session.set_model(name)
-            except PpiError as error:
-                self._show_error(str(error))
-                return
+        try:
+            self._session.set_model(name)
+        except PpiError as error:
+            self._show_error(str(error))
+            return
         model = self._session.model
         text = f"\nModel: {model.provider}/{model.id}"
         if self._session.thinking_level != level:
             text += f", thinking level: {self._session.thinking_level}"
         self._terminal.show(text)
+
+    async def _ask_for_model(self) -> None:
+        models = self._models()
+        present = f"{self._session.model.provider}/{self._session.model.id}"
+        # Last, right above the question, where a long list leaves it in view.
+        models[present] = models.pop(present)
+        names = {f"{name}  {facts}".rstrip(): name for name, facts in models.items()}
+        title = "Which model? Prices are per million tokens"
+        if choice := await self._dialogs.select(title, list(names)):
+            self._choose_model(names[choice])
+
+    def _models(self) -> dict[str, str]:
+        """What is known about each model. Those that could be used now come first."""
+        present = self._session.model
+        found: dict[str, str] = {}
+        without_key: dict[str, str] = {}
+        # The present one can be in no list.
+        for model in [*self._session.known_models, present]:
+            key = model.key_variable
+            has_key = not key or bool(os.environ.get(key, "").strip())
+            is_present = (model.provider, model.id) == (present.provider, present.id)
+            facts = ["current"] if is_present else []
+            if not has_key:
+                facts.append("no API key")
+            if model.context_window:
+                facts.append(f"{model.context_window:,} tokens")
+            if cost := model.cost:
+                facts.append(f"${cost['input']:g} in, ${cost['output']:g} out")
+            name = f"{model.provider}/{model.id}"
+            (found if has_key else without_key)[name] = " · ".join(facts)
+        return found | without_key
 
     def _help(self) -> None:
         commands = self._descriptions()
@@ -1283,6 +1404,12 @@ def _short_count(count: int) -> str:
     if count < 1_000_000:
         return f"{count / 1000:.{int(count < 10_000)}f}k"
     return f"{count / 1_000_000:.{int(count < 10_000_000)}f}M"
+
+
+def _replace_all(buffer: Buffer) -> None:
+    """Let a choice replace the draft to its end, also if the cursor is further left."""
+    if (state := buffer.complete_state) and state.complete_index is None:
+        state.original_document = Document(state.original_document.text)
 
 
 def _cancel(task: asyncio.Task[None]) -> None:

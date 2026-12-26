@@ -153,7 +153,7 @@ A command-line option that an **Extension** adds to `ppi`. The user sets it for 
 _Avoid_: Setting, parameter
 
 **Dialog**:
-A question of an **Extension** to the user: a choice, yes or no, or a line of text.
+A question to the user, of an **Extension** or of `ppi` itself: a choice, yes or no, or a line of text.
 _Avoid_: Prompt, popup, modal
 
 **No Answer**:

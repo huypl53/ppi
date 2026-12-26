@@ -6,13 +6,14 @@ import math
 import re
 from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
+from difflib import SequenceMatcher
 from pathlib import Path
 from typing import TYPE_CHECKING, NotRequired, TypedDict, get_args
 from uuid import uuid4
 
 from ppi._http import check_address
 from ppi._local import enabled_extensions
-from ppi._names import misspelled
+from ppi._names import NEAR, misspelled
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
@@ -364,12 +365,31 @@ class Models:
         provider = max(providers, key=len, default="")
         if id_ := name.removeprefix(f"{provider}/") if provider else "":
             return self._model(provider, id_)
+        near = self._nearest(name)
+        hint = f"Did you mean {' or '.join(near)}? " if near else ""
         raise ModelNotFoundError(
-            f"Model {name!r} is not known. Write it as provider/model, where the "
+            f"Model {name!r} is not known. {hint}Write it as provider/model, where the "
             f"provider is one of: {', '.join(self._providers)}. Other providers can "
             "be added in the settings, or by an extension: load it with -e, or with "
             "extensions= in the SDK."
         )
+
+    def _nearest(self, name: str) -> list[str]:
+        """Up to three known models that have most of the name in them, in its order."""
+
+        def likeness(known: str) -> float:
+            # Not the ratio, because `haiku` is a small part of the name that it means.
+            blocks = SequenceMatcher(
+                None, name.casefold(), known.casefold()
+            ).get_matching_blocks()
+            return sum(block.size for block in blocks) / max(1, len(name))
+
+        found = {
+            known: likeness(known)
+            for known in (f"{model.provider}/{model.id}" for model in self.known())
+        }
+        near = [known for known in found if found[known] >= NEAR]
+        return sorted(near, key=lambda known: -found[known])[:3]
 
 
 def load_settings() -> dict[str, object]:

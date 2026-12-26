@@ -496,6 +496,15 @@ class AgentSession:
         return self._model
 
     @property
+    def known_models(self) -> list[Model]:
+        """The models that are built in, in the settings or from an extension.
+
+        A reload can change them. `set_model` also accepts others of their providers. It
+        refuses a model whose `key_variable` names an environment variable that is not set.
+        """
+        return self._models.known()
+
+    @property
     def thinking_level(self) -> ThinkingLevel:
         """How much the model is asked to think. It can change with `set_model`.
 
