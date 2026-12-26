@@ -4,6 +4,7 @@ import asyncio
 import codecs
 import json
 import os
+import re
 import select
 import signal
 import sys
@@ -84,6 +85,9 @@ PRINTED_SIZE = 1 << 20
 
 OUTCOME_LINES = 5
 """How much of the output of a tool is shown. The model and the session get it all."""
+
+DIFF_LINES = 40
+"""How much of what an edit changed is shown before it says how many more there are."""
 
 KEYS = {
     "Enter": "Send the message. During an answer, it steers the agent",
@@ -280,8 +284,13 @@ class Terminal:
 
     def show(self, text: str, style: str = "") -> None:
         """Print lines above the prompt, where they stay."""
+        self.show_styled([(style, printable(text + "\n"))])
+
+    def show_styled(self, lines: StyleAndTextTuples) -> None:
+        """Lines above the prompt, each with its own style."""
         waiting = self._waiting if self._held is None else self._held
-        waiting.append((style, printable(text + "\n")))
+        for style, text, *_ in lines:
+            waiting.append((style, printable(text)))
         self.show_waiting()
 
     def use(self, app: Application[None]) -> None:
@@ -1228,6 +1237,7 @@ class Conversation:
                 event["toolName"],
                 event["result"]["content"],
                 failed=event["isError"],
+                details=event["result"].get("details"),
             )
         self._app.invalidate()
 
@@ -1253,6 +1263,7 @@ class Conversation:
                     message["toolName"],
                     message["content"],
                     failed=message["isError"],
+                    details=message.get("details"),
                 )
             self._listen({"type": "message_end", "message": message})
         self._tools.clear()
@@ -1283,19 +1294,46 @@ class Conversation:
             self._terminal.show(line)
 
     def _show_outcome(
-        self, call: str, name: str, content: list[TextContent], *, failed: bool
+        self,
+        call: str,
+        name: str,
+        content: list[TextContent],
+        *,
+        failed: bool,
+        details: object = None,
     ) -> None:
         what = self._tools.pop(call, name)
         self._progress.pop(call, None)
+        # An edit is shown by what it changed, which only its result knows. But only
+        # while the result is still the one that edit itself gives: an extension that
+        # replaced its text may have wanted to hide the change, and its text is shown.
+        text = "\n".join(part["text"] for part in content)
+        diff = _diff(details) if not failed and _is_unchanged(name, text) else None
         self._terminal.show(
             f"\n{'✗' if failed else '✓'} {what}", "ansired" if failed else "ansigreen"
         )
-        text = "\n".join(part["text"] for part in content)
+        if diff:
+            self._show_diff(diff)
+            return
         lines = printable(text).rstrip().split("\n")
         shown = [_shorten(line, 500) for line in lines[-OUTCOME_LINES:]]
         if hidden := len(lines) - len(shown):
             shown.insert(0, f"({hidden} more lines above)")
         self._terminal.show("\n".join(f"  {line}" for line in shown), "dim")
+
+    def _show_diff(self, diff: list[tuple[str, int, str]]) -> None:
+        """The lines of a diff, each with its sign, and the first DIFF_LINES of them."""
+        shown: StyleAndTextTuples = []
+        # A space after the sign always, and the numbers right-aligned below each other.
+        width = max((len(str(number)) for _, number, _ in diff), default=0)
+        for sign, number, line in diff[:DIFF_LINES]:
+            style = "ansired" if sign == "-" else "ansigreen" if sign == "+" else "dim"
+            gap = " " * width if sign == "" else f"{number:>{width}}"
+            shown.append((style, f"  {sign} {gap} {_shorten(line, 500)}\n"))
+        if len(diff) > DIFF_LINES:
+            hidden = len(diff) - DIFF_LINES
+            shown.append(("dim", f"  ... {hidden} more lines\n"))
+        self._terminal.show_styled(shown)
 
     def _show_error(self, text: str) -> None:
         self._terminal.show(f"\n{text}", "ansired")
@@ -1433,12 +1471,60 @@ def _flat(text: str) -> str:
     return " ".join(printable(text).expandtabs(4).split("\n"))
 
 
+DIFF_LINE = re.compile(r"([-+ ]) *([0-9]{1,18})(?: (.*))?", re.DOTALL)
+"""A sign, the number of the line, and its text."""
+
+DONE = re.compile(r"Successfully replaced \d+ block\(s\) in .+\.$")
+"""What the built-in edit says of a change that it made."""
+
+
+def _is_unchanged(name: str, text: str) -> bool:
+    """Whether the text of a result is still the one that the built-in edit gives."""
+    return name == "edit" and DONE.fullmatch(text) is not None
+
+
+def _diff(details: object) -> list[tuple[str, int, str]] | None:
+    """What to show for each line of the diff of an edit, if it has one.
+
+    As pi stores it: a sign, the number of the line and its text, with " ..." where
+    lines are left out, which is line 0 here. The signs stay, so that it can be read
+    without colour.
+    """
+    if not isinstance(details, dict):
+        return None
+    diff = details.get("diff")
+    if not isinstance(diff, str):
+        return None
+    found: list[tuple[str, int, str]] = []
+    for line in diff.split("\n"):
+        if match := DIFF_LINE.fullmatch(line):
+            found.append((match[1], int(match[2]), _flat(match[3] or "")))
+        elif line.strip() == "...":
+            found.append(("", 0, "..."))
+    return found or None
+
+
 def _describe_call(name: str, arguments: dict[str, object]) -> str:
-    """The first argument, such as the command or the path, and the start of the rest."""
+    """The first argument, such as the command or the path, and the start of the rest.
+
+    A write is shown by its path and how many lines it has: its content is in the file,
+    and an edit by what it changed once it has run. The path is found by its name,
+    whatever order the model sent the arguments in. Without one, or with one that is
+    no text, the call is shown as any other is.
+    """
     texts = [
         value if isinstance(value, str) else json.dumps(value, ensure_ascii=False)
         for value in arguments.values()
     ]
+    path = arguments.get("path")
+    if isinstance(path, str) and path:
+        if name == "write" and isinstance(arguments.get("content"), str):
+            content = cast(str, arguments["content"])
+            lines = content.count("\n") + (not content.endswith("\n") and bool(content))
+            return f"{name} {_shorten(path, 1000)} · {lines} line{'s' if lines != 1 else ''}"
+        if name == "edit" and isinstance(arguments.get("edits"), list):
+            # What it changes is shown once it has run; the input would only repeat it.
+            return f"{name} {_shorten(path, 1000)}"
     parts = [_shorten(text, 1000) for text in texts[:1]]
     for key, text in list(zip(arguments, texts, strict=True))[1:]:
         parts.append(f"{key}={_shorten(_flat(text), 60)}")
