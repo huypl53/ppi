@@ -552,7 +552,8 @@ class ExtensionAPI:
           Ctrl-C or a termination signal. Release processes and connections there. All
           handlers of it together get two seconds. A reload ends the extensions with the
           one and starts the new ones with the other, and both then have the `reason`
-          "reload".
+          "reload". So does the user who leaves the session for another one, with the
+          `reason` "new" or "resume". Otherwise it is "startup" and "quit".
         - `interrupt`: the user has pressed Ctrl-C, or an application has stopped a prompt
           or called `abort()`. Stop what you do in the background, if the user expects
           that. What belongs to a run has `ctx.signal` for this. It also comes if no

@@ -26,6 +26,8 @@ An extension can import the modules next to its file, with `from . import helper
 - If the settings cannot be used, nothing changes. **If an extension does not load any more, there are no extensions at all**, and `ppi` sends nothing to the model until a `/reload` succeeds, because the missing one may be your permission gate. Ctrl-C during the reload has the same effect.
 - A command of an extension can call `await ctx.reload()`, with a `ctx` of the type `CommandContext`. It should return right after that.
 
+`/new` and `/resume` in a conversation also replace all instances, with the `reason` "new" or "resume" in both events. The values of flags stay. The new instances load before the old ones get `session_shutdown`, so open ports and files only in `session_start`. If one does not load, the user stays in the old session, and its extensions go on.
+
 ## Acting on its own
 
 Besides the events of tools, there are those of the session, the user's input, the agent, its turns and messages, and each request to the model. An extension also acts on its own:

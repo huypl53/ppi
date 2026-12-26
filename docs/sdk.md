@@ -36,6 +36,7 @@ asyncio.run(main())
 - `prompt` returns once the agent is done. While it works, `steer` and `follow_up` queue a message, `abort` stops it and sub-agents in the background, and a second `prompt` raises a `SessionBusyError`.
 - `session.context_usage` tells how full the context is now, with `tokens`, `contextWindow` and `percent`. What is not known is None, such as the tokens before the first request, or the share if the model's window is not known. It is the number that decides when the conversation is compacted. `session.usage` counts the tokens and the cost of the whole session, also those of sub-agents.
 - The session is saved like those of the command, and [can contain secrets](first-use.md#go-on-later). `persist=False` saves nothing. `session_file=next(list_sessions()).path` continues the latest one of the current directory: `list_sessions()` is an iterator of `SessionInfo`, latest first. `fork_session` and `import_session` make new ones.
+- `await create_agent_session(replaces=session)` leaves a session for a new one, as `/new` does, and together with `session_file` for that one, as `/resume` does. It closes the old one only once the new one has loaded. If it raises, you can go on in the old one unless its `is_closed` is true.
 - All errors that `ppi` raises on purpose are a `PpiError`.
 
 The docstrings of `create_agent_session` and `AgentSession` have the rest.

@@ -41,12 +41,12 @@ class SessionInfo:
     """For those of `user_messages` that an extension sent: which one, by entry ID."""
 
 
-def list_sessions() -> Iterator[SessionInfo]:
-    """The saved sessions of the current directory, latest first.
+def list_sessions(cwd: str | os.PathLike[str] | None = None) -> Iterator[SessionInfo]:
+    """The saved sessions of the current directory, or of `cwd`, latest first.
 
     Each file is read when it is its turn. One that is not a session is left out.
     """
-    cwd = current_directory()
+    cwd = current_directory() if cwd is None else _normalized(os.fspath(cwd))
     for path in _files(cwd):
         try:
             info = session_info(path)

@@ -430,7 +430,7 @@ type AgentEvent = (
 
 class SessionStartEvent(TypedDict):
     type: Literal["session_start"]
-    reason: Literal["startup", "reload"]
+    reason: Literal["startup", "reload", "new", "resume"]
 
 
 class InterruptEvent(TypedDict):
@@ -439,7 +439,7 @@ class InterruptEvent(TypedDict):
 
 class SessionShutdownEvent(TypedDict):
     type: Literal["session_shutdown"]
-    reason: Literal["quit", "reload"]
+    reason: Literal["quit", "reload", "new", "resume"]
 
 
 class FileOperations(TypedDict):

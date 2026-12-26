@@ -12,9 +12,10 @@ import termios
 import threading
 import time
 from collections import deque
-from collections.abc import Callable, Coroutine, Iterable, Sequence
+from collections.abc import Awaitable, Callable, Coroutine, Iterable, Sequence
 from contextlib import suppress
 from importlib.metadata import version
+from pathlib import Path
 from typing import Literal, NamedTuple, TextIO, cast
 
 from prompt_toolkit.application import Application
@@ -65,9 +66,10 @@ from ppi import (
     TextContent,
     UserInterface,
     UserMessage,
+    list_sessions,
 )
 from ppi._files import FileSearch, Found, complete_path, quoted
-from ppi.cli import as_typed, printable
+from ppi.cli import as_typed, printable, session_title
 
 ESCAPE_SECONDS = 0.1
 """After that it is the key, and not the start of what another key sends."""
@@ -707,9 +709,15 @@ class _Files(NamedTuple):
 
 
 class Conversation:
-    """Shows one session, and sends it what the user types."""
+    """Shows one session at a time, and sends it what the user types."""
 
-    def __init__(self, dialogs: Dialogs, session: AgentSession) -> None:
+    def __init__(
+        self,
+        dialogs: Dialogs,
+        session: AgentSession,
+        change: Callable[[Path | None], Awaitable[AgentSession]],
+    ) -> None:
+        """`change` leaves the session for the one in a file, or for a new one."""
         self.commands = {
             "/compact": Command(
                 "Summarize the older part. What follows says what matters",
@@ -721,15 +729,34 @@ class Conversation:
                 self._choose_model,
                 self._models,
             ),
+            "/name": Command(
+                "Name the session, to find it later. Without a name, show it",
+                self._name,
+            ),
+            "/new": Command("Go on in a new session", lambda _: self._begin_new()),
             "/quit": Command("Leave", lambda _: self._quit()),
             "/reload": Command(
                 "Load settings, extensions, skills, templates and instructions again",
                 lambda _: self._start(self._reload()),
             ),
+            "/resume": Command(
+                "Choose another session of this directory to go on in",
+                lambda _: self._choose_session(),
+            ),
+            "/session": Command(
+                "Show the file, ID, name, messages, tokens and cost of the session",
+                lambda _: self._describe_session(),
+            ),
         }
         self._dialogs = dialogs
         self._terminal = terminal = dialogs.terminal
         self._session = session
+        self._change = change
+        self._unsubscribe: Callable[[], None] = lambda: None
+        self._is_leaving = False
+        """Whether the next session is being started."""
+        self._is_cut_short = False
+        """Whether Ctrl-C came before the last session had ended."""
         self._prompting: asyncio.Task[None] | None = None
         """Runs the agent for a message of the user."""
         self._waiting: asyncio.Task[None] | None = None
@@ -795,7 +822,7 @@ class Conversation:
                         ),
                         Window(height=1),
                         dialogs.container,
-                        CompletionsMenu(max_height=8),
+                        CompletionsMenu(max_height=12),
                         ConditionalContainer(
                             Window(
                                 FormattedTextControl(
@@ -837,7 +864,7 @@ class Conversation:
         if signal.getsignal(signal.SIGINT) != signal.SIG_IGN:
             # The key does not send it while we read the keyboard, but others may.
             loop.add_signal_handler(signal.SIGINT, self._interrupt)
-        self._session.subscribe(self._listen)
+        self._unsubscribe = self._session.subscribe(self._listen)
         # Extensions may have asked something without waiting for the answer.
         await self._dialogs.wait_until_closed()
         self._terminal.show(f"ppi {version('ppi-agent')}. /help lists the commands.")
@@ -1150,8 +1177,9 @@ class Conversation:
     def _submit(self, behavior: Literal["steer", "followUp"]) -> None:
         buffer = self._editor.buffer
         text = buffer.text.strip()
-        if not text or self._dialogs.is_open:
-            # What was meant to be sent when a question came up stays in the draft.
+        if not text or self._dialogs.is_open or self._is_leaving:
+            # What was meant to be sent when a question came up stays in the draft. So
+            # does what is for the next session.
             return
         buffer.append_to_history()
         buffer.reset()
@@ -1267,6 +1295,7 @@ class Conversation:
             _cancel(command)
         if self._prompting or not self._session.is_idle:
             self._is_stopping = True
+            self._is_cut_short = not self._session.is_closed
             self._give_back()
             if not self._prompting:
                 self._wait_for_extension()
@@ -1344,6 +1373,113 @@ class Conversation:
             name = f"{model.provider}/{model.id}"
             (found if has_key else without_key)[name] = " · ".join(facts)
         return found | without_key
+
+    def _name(self, name: str) -> None:
+        if name:
+            try:
+                self._session.set_name(name)
+            except PpiError as error:
+                self._show_error(str(error))
+                return
+        name = self._session.name or "(none). To give it one, use /name NAME"
+        self._terminal.show(f"\nName: {name}")
+
+    def _describe_session(self) -> None:
+        session = self._session
+        file = session.session_file
+        count = sum(message["role"] != "system" for message in session.messages)
+        where = str(file) if file else "(none, because ppi runs with --no-session)"
+        if file and not file.exists():
+            where += " (not there before your first message)"
+        self._terminal.show(
+            f"\nFile: {where}\n"
+            f"ID: {session.header['id']}\n"
+            f"Name: {session.name or '(none)'}\n"
+            f"Messages: {count:,}\n"
+            f"Tokens: {session.usage['totalTokens']:,}\n"
+            f"Cost: {self._price()}"
+        )
+
+    def _can_leave(self) -> bool:
+        """Whether nothing runs that the user should stop first."""
+        what = ""
+        if self._prompting or not self._session.is_idle:
+            what = "The agent is still working"
+        elif self._running_commands - {asyncio.current_task()}:
+            what = "A command is still running"
+        if what:
+            self._show_error(f"{what}. Stop it first with Ctrl-C, or wait for its end.")
+        return not what
+
+    def _begin_new(self) -> None:
+        if self._can_leave():
+            self._start(self._go_to(None))
+
+    def _choose_session(self) -> None:
+        if not self._session.session_file:
+            self._show_error(
+                "With --no-session nothing is saved, so no session can go on here. Use "
+                "ppi --resume."
+            )
+        elif self._can_leave():
+            self._start(self._ask_for_session(), is_command=True)
+
+    async def _ask_for_session(self) -> None:
+        cwd, present = str(self._session.header["cwd"]), self._session.session_file
+        found = await asyncio.to_thread(lambda: list(list_sessions(cwd)))
+        # The latest one last, where the user is looking.
+        titles = {
+            session_title(info): info.path
+            for info in reversed(found)
+            if not present or info.path.resolve() != present.resolve()
+        }
+        if not titles:
+            self._show_error("This directory has no other session yet.")
+            return
+        choice = await self._dialogs.select("Which session?", list(titles))
+        if choice and self._can_leave():
+            self._start(self._go_to(titles[choice]))
+
+    async def _go_to(self, file: Path | None) -> None:
+        """Leave the session for the one in the file, or for a new one."""
+        self._is_leaving = True
+        try:
+            session = await self._replace_session(file)
+        except BaseException as error:
+            if not self._app.is_running or self._app.is_done:
+                raise
+            if self._session.is_closed:
+                # There is none to go on in.
+                if isinstance(error, asyncio.CancelledError):
+                    error = PpiError(
+                        "You stopped the start of the next session, and the last one "
+                        "has ended. If it was saved, ppi --resume goes on in it."
+                    )
+                self._app.exit(exception=error)
+                return
+            if isinstance(error, asyncio.CancelledError):
+                self._show_error("Stopped, so this session goes on.")
+            raise
+        finally:
+            self._is_leaving = False
+        self._unsubscribe()
+        self._session = session
+        self._unsubscribe = session.subscribe(self._listen)
+        self._tokens = self._cost = ""
+        self._terminal.show(f"\n{'Resumed a' if file else 'New'} session.", "dim")
+        self._warn_about_commands()
+        self._show_earlier_messages()
+
+    async def _replace_session(self, file: Path | None) -> AgentSession:
+        try:
+            return await self._change(file)
+        except asyncio.CancelledError:
+            is_ended = self._session.is_closed and self._is_cut_short
+            if not is_ended or not self._app.is_running or self._app.is_done:
+                raise
+            # The user has only waited too long for the end of the last one.
+            self._is_stopping = False
+            return await self._change(file)
 
     def _help(self) -> None:
         commands = self._descriptions()
@@ -1447,6 +1583,8 @@ class Conversation:
                 )
             self._listen({"type": "message_end", "message": message})
         self._tools.clear()
+        # The history is only read again after this. The draft stays.
+        self._editor.buffer.reset(self._editor.document)
         if self._session.usage["totalTokens"]:
             self._count()
 
@@ -1519,11 +1657,13 @@ class Conversation:
         self._terminal.show(f"\n{text}", "ansired")
 
     def _count(self) -> None:
-        usage = self._session.usage
+        self._tokens = f" · {self._session.usage['totalTokens']:,} tokens"
+        self._cost = f" · {self._price()}"
+
+    def _price(self) -> str:
         known = self._session.model.cost is not None
-        cost = f"${usage['cost']['total']:.4f}" if known else "unknown cost"
-        self._tokens = f" · {usage['totalTokens']:,} tokens"
-        self._cost = f" · {cost}"
+        total = self._session.usage["cost"]["total"]
+        return f"${total:.4f}" if known else "unknown cost"
 
     def _size(self) -> Size:
         return self._terminal.output.get_size()

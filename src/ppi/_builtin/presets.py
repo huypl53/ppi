@@ -129,7 +129,9 @@ def extension(pi: ExtensionAPI) -> None:
                 broken.append(error)
         for error in broken:
             ctx.ui.notify(str(error), "warning")
-        chosen = pi.get_flag(FLAG)
+        # Another session keeps the model in use, or has one of its own.
+        is_start = event["reason"] in ("startup", "reload")
+        chosen = pi.get_flag(FLAG) if is_start else None
         if chosen is not None and not broken:
             try:
                 apply(str(chosen), ctx)

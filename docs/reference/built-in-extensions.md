@@ -93,7 +93,7 @@ When a job ends, the model gets a message with its number, its exit code and its
 - The page only reads the file. It loads nothing from the internet.
 - **Who has the address can read the session**, with all that the agent has read. Only programs on your computer can reach it, and it has a random part that they would have to know.
 - A message appears once it is complete, because the file has it only then. A page that you cannot see asks for nothing until you come back to it.
-- It ends with `ppi` and at `/reload`. A page that is still open says so, and keeps what it shows. `/trace` gives you a new address.
+- It ends with `ppi`, and at `/reload`, `/new` and `/resume`. A page that is still open says so, and keeps what it shows. `/trace` gives you a new address.
 - Without a prompt there is nothing to show yet, and with `--no-session` there never is.
 
 ## Fallback
@@ -142,4 +142,4 @@ A preset is a model and a thinking level that you switch to together, for exampl
 - A name that is not in the settings is an error that lists the ones that are, and nothing changes.
 - A preset whose model is unknown is named in an error at the start, and **no request goes out** until you fix it, also when you did not choose that preset: repair the settings and `/reload`. A provider that takes any model name, such as an OpenAI-compatible endpoint, knows every model as far as `ppi` can tell, so the server's error tells you then.
 
-Nothing chooses a preset by itself. A new session starts with the default model, and a continued one with the model and level it had, unless you give `--preset`. A preset sets only the model and the level: tools and instructions are not part of it.
+Nothing chooses a preset by itself. A new session starts with the default model, and a continued one with the model and level it had, unless you give `--preset`. That counts only at the start: in a conversation, `/new` keeps the present model and level, and `/resume` takes those of the session. A preset sets only the model and the level: tools and instructions are not part of it.

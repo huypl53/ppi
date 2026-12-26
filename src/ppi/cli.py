@@ -20,6 +20,7 @@ from typing import TYPE_CHECKING, NoReturn, TextIO, get_args
 
 from ppi import (
     AgentEvent,
+    AgentSession,
     AssistantMessage,
     ExtensionError,
     FlagInfo,
@@ -579,7 +580,7 @@ def _session(args: argparse.Namespace) -> Path | Callable[[], Path] | None:
             raise PpiError("This directory has no session yet.")
         # The latest one last, where the user is looking.
         found.reverse()
-        return found[_choose("session", [_title(info) for info in found])].path
+        return found[_choose("session", [session_title(info) for info in found])].path
     if args.latest and (latest := latest_session()):
         return latest.path
     return None
@@ -602,7 +603,7 @@ def _find_session(name: str) -> Path:
     return found[0].path
 
 
-def _title(info: SessionInfo) -> str:
+def session_title(info: SessionInfo) -> str:
     first = next(iter(info.user_messages), None)
     title = _said(info, first) if first else "(no messages)"
     if info.name:
@@ -871,22 +872,59 @@ async def _run_prompt(
         # Only now, because from here on a signal cannot leave the copy behind.
         session_file = source()
         unused[session_file] = session_file.stat().st_size
-    async with await create_agent_session(
-        model=model,
+    create = partial(
+        create_agent_session,
         persist=persist,
-        session_file=session_file,
         extensions=extensions,
         on_extension_error=report,
         tools=tools,
-        thinking_level=thinking_level,
         append_system_prompt=append_system_prompt,
         on_event=write if as_json else None,
         ui=dialogs or _Reports(),
-        flags=choose_flags,
         discover=True,
         trust_project=approve or partial(_choose_trust, dialogs, set()),
         packages=installed_packages(),
-    ) as session:
+    )
+    warned: set[str] = set()
+
+    def warn(session: AgentSession) -> None:
+        for warning in session.warnings:
+            _report(f"Warning: {warning}")
+        _warn_about_prices(session.model, warned)
+        if session.lost_lines:
+            _report(
+                f"Warning: the last {session.lost_lines} line(s) of "
+                f"{session.session_file} cannot be read. They stay there, but the "
+                "conversation goes on without them."
+            )
+
+    def check_model(session: AgentSession, event: AgentEvent) -> None:
+        # An extension can choose another one at any time. Not in the middle of an
+        # answer, because the warning would be part of its text.
+        if event["type"] == "message_end":
+            _warn_about_prices(session.model, warned)
+
+    def tell_usage(session: AgentSession) -> None:
+        if show_usage:
+            _report(_describe(session.usage, session.model.cost is not None))
+
+    async def change(session_file: Path | None) -> AgentSession:
+        """Leave the session for the one in the file, or for a new one."""
+        nonlocal session
+        old = session
+        session = await create(session_file=session_file, replaces=old)
+        tell_usage(old)
+        warn(session)
+        session.subscribe(partial(check_model, session))
+        return session
+
+    session = await create(
+        model=model,
+        session_file=session_file,
+        thinking_level=thinking_level,
+        flags=choose_flags,
+    )
+    try:
         is_started = True
         if unloaded:
             # As in pi. One of them may be the gate that the user relies on.
@@ -896,16 +934,7 @@ async def _run_prompt(
             session.set_name(name)
             for copy, size in before.items():
                 unused[copy] += copy.stat().st_size - size
-        for warning in session.warnings:
-            _report(f"Warning: {warning}")
-        warned: set[str] = set()
-        _warn_about_prices(session.model, warned)
-        if session.lost_lines:
-            _report(
-                f"Warning: the last {session.lost_lines} line(s) of "
-                f"{session.session_file} cannot be read. They stay there, but the "
-                "conversation goes on without them."
-            )
+        warn(session)
         if thinking_level and session.thinking_level != thinking_level:
             _report(
                 f"Warning: {session.model.provider}/{session.model.id} does not have the "
@@ -921,18 +950,11 @@ async def _run_prompt(
             text = _TerminalText() if is_terminal else None
             session.subscribe(partial(_print_event, answer, text))
         session.subscribe(note)
-
-        def check_model(event: AgentEvent) -> None:
-            # An extension can choose another one at any time. Not in the middle of an
-            # answer, because the warning would be part of its text.
-            if event["type"] == "message_end":
-                _warn_about_prices(session.model, warned)
-
-        session.subscribe(check_model)
+        session.subscribe(partial(check_model, session))
         if dialogs:
             from ppi.interactive import Conversation
 
-            status = await Conversation(dialogs, session).run()
+            status = await Conversation(dialogs, session, change).run()
         else:
             # An extension may have started one of its own.
             await session.wait_for_idle()
@@ -940,10 +962,11 @@ async def _run_prompt(
             # The prompt may have been a command, or an extension may have asked for a
             # compaction at the very end.
             await session.wait_for_idle()
-        if show_usage:
-            _report(_describe(session.usage, session.model.cost is not None))
+        tell_usage(session)
         if dialogs:
             return status
+    finally:
+        await session.close()
     if failed_commands:
         return 1
     # There is none if an extension took care of the prompt.

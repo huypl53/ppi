@@ -25,7 +25,7 @@ The file starts with your first prompt. If you open a new session, answer a comm
 
 | `kind` | What happened | Other fields |
 | --- | --- | --- |
-| `extensions_loaded` | From here on, exactly these extensions were active: the session was created or continued, or a reload replaced all earlier ones. It comes before their `session_start`. | `reason` with `startup` or `reload`, `ppi` with the version, `extensions` with the `name`, `source`, `version` and `sha256` of each |
+| `extensions_loaded` | From here on, exactly these extensions were active: the session was created or continued, or a reload replaced all earlier ones. It comes before their `session_start`. | `reason` with `startup`, `reload`, or `new` or `resume` if the user came from another session with that command, `ppi` with the version, `extensions` with the `name`, `source`, `version` and `sha256` of each |
 | `extensions_removed` | A reload failed or was stopped. From here on no extension was active, and so no permission gate, and `ppi` sent nothing to the model until the next `extensions_loaded`. If a reload changes nothing, because the settings cannot be used, there is no entry. | `error` with the type of the exception, `extension` if one did not load |
 | `tool_input_changed` | An extension changed the input of a call. | |
 | `changed_input_ran` | The call was about to run, with this input. It is saved before the tool starts. Its result tells whether it ran: an interrupt or an error, such as a full disk, can still come first. If a changed call has no such entry, it did not run. | `changedBy` with the extensions, `input` |

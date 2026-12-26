@@ -12,6 +12,8 @@ First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one promp
 - Tab completes the path at the cursor, also one that begins with `../`, `~/` or `/`. If there are several, a menu offers them.
 - The line at the bottom shows the model, its thinking level unless that is `off`, how full its context window is, and the tokens and cost of the whole session. The share turns yellow at 70 % and red at 90 %. If the size of the window is not known, you see the number of tokens in it instead. While the agent works, the line also counts the seconds, but not those in which a question waits for you. A narrow window leaves out the tokens and the cost first.
 - `/compact` summarizes the older part of the conversation, with what you write after it as instructions. A long one is [compacted by itself](reference/running.md#long-conversations).
+- `/new` goes on in a new session, with the present model and thinking level. `/resume` lists the other sessions of this directory, and goes on in the one you choose. Both first [end the present one](reference/running.md#sessions).
+- `/name Fix the parser` names the session, and `/session` shows its file, ID, name, messages, tokens and cost.
 - Of tool output you see the last five lines. The session holds all that the model got.
 
 ## Choose a model
@@ -50,7 +52,7 @@ ppi -n "Fix the parser" -p "Which tests fail?"
 ppi -c -p "Fix the first one"
 ```
 
-`-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one. The files are in `~/.ppi/sessions/`, in a subdirectory for each project, and `ls -t ~/.ppi/sessions/*/*.jsonl | head -1` names the newest. [More about sessions](reference/running.md#sessions).
+`-c` continues the latest session of the current directory, and `-n` gives one a name. `-r` lets you choose one, as `/resume` does in a conversation. The files are in `~/.ppi/sessions/`, in a subdirectory for each project, and `ls -t ~/.ppi/sessions/*/*.jsonl | head -1` names the newest. [More about sessions](reference/running.md#sessions).
 
 **A session can contain secrets**: it holds everything you and the model wrote, what the tools returned, and what you answered to extensions. The commands of the model see your environment, so one like `env` puts your API keys into the session. Only your user account can read the files. Use `--no-session` to save nothing.
 

@@ -35,6 +35,8 @@ A session is a file in the format of the coding agent pi, so pi can open a copy 
 - `--fork` takes a path or an ID, lets you choose one of your messages, and goes on from before it in a new session. You can also choose the whole session. The old one stays as it is.
 - `--import` copies a session of pi, and continues the copy. `ppi` never writes to pi's own files.
 
+In a conversation, `/new` and `/resume` leave the session as if you left `ppi`: background jobs and sub-agents end, and extensions clean up. The next session loads the settings and extensions as they are now, and the other options that you started `ppi` with stay. While the agent or a command works, both are refused. If the next session cannot be used, `ppi` says why and you stay in the present one. If an extension hangs in the end of the old session, Ctrl-C cuts that short. If it hangs in the start of the next one, Ctrl-C leaves `ppi`.
+
 A session works in the directory it was started in, also when you continue it from another one. A fork moves to the current directory. Only one process can have a session open.
 
 If `ppi` is killed or the computer stops, the answer that was being written is lost. `-c` goes on without it, as pi does, and does not say so. The model is told that a tool call without a result has none, although the tool may have done its work.

@@ -280,7 +280,7 @@ def test_note_goes_with_the_menu(server: FakeServer) -> None:
             # Ctrl-E, because Ctrl-U clears only what is left of the cursor.
             window.type("\x05" + CTRL_U + typed)
             window.wait(MORE)
-            assert len(menu(window)) == 9
+            assert len(menu(window)) == 13
             window.type(LEFT)
             window.wait(lambda _: MORE not in window.text and not menu(window))
         window.type("\r")

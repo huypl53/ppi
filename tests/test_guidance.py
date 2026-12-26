@@ -781,12 +781,12 @@ def test_in_a_conversation(server: FakeServer) -> None:
         assert "\n> /skill:pdf a file\n" in shown
         assert "# About pdf" not in shown
         window.wait_until_idle()
-        make(home(".ppi/prompts/new.md"), "New $1")
+        make(home(".ppi/prompts/fresh.md"), "New $1")
         make(home(".ppi/prompts/bad.md"), "---\ndescription: *x\n---")
         window.send("/reload")
         shown = window.wait("Warning: ")
-        assert "  /new\n" in shown
-        window.send("/new thing")
+        assert "  /fresh\n" in shown
+        window.send("/fresh thing")
         window.wait("> New thing")
         window.wait_until_idle()
     assert "# About pdf" in server.requests[0].body["messages"][0]["content"][0]["text"]

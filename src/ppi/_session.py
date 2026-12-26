@@ -193,6 +193,7 @@ async def create_agent_session(
     discover: bool = False,
     trust_project: bool | TrustChooser = False,
     packages: Sequence[str] = (),
+    replaces: "AgentSession | None" = None,
 ) -> "AgentSession":
     """Create a session, saved under `~/.ppi/sessions` from the first prompt on.
 
@@ -251,13 +252,30 @@ async def create_agent_session(
     extensions load after all others but the built-in ones, and their skills and prompt templates count last,
     also without `discover`. `find_packages` names those that are installed. A PpiError is
     raised if one is missing. The packages of the `ppi` command are not in there.
+
+    `replaces` is the session that the user leaves for this one, which must be idle. It
+    is closed once this one has loaded, and right before the extensions of this one
+    start. They get `session_shutdown` and `session_start` with the reason "resume" if
+    there is a `session_file`, and otherwise "new". A new session works in the directory
+    of the old one, with its model and thinking level, unless you choose others. Without
+    `flags`, those of the old one stay. All other options are only what you pass. If this
+    raises, look at `is_closed` of the old session: unless it is, you can go on in it.
     """
     if isinstance(packages, str):
         raise TypeError("packages must be a list of names, not one string")
+    reason: _Reason = "startup"
+    cwd = replaces._cwd if replaces else current_directory()
+    if replaces:
+        reason = "new" if session_file is None else "resume"
+    if replaces and session_file is None:
+        model = model or f"{replaces.model.provider}/{replaces.model.id}"
+        # Otherwise the level is what the server decided, and not a choice.
+        if replaces._is_level_chosen or replaces.model.is_known:
+            thinking_level = thinking_level or replaces._wanted_level
     options = _Options(tools, thinking_level, append_system_prompt, on_event, ui)
     restored = None
     if session_file is None:
-        file = SessionFile.new(current_directory(), persist=persist)
+        file = SessionFile.new(cwd, persist=persist)
     elif persist:
         file, entries = SessionFile.open(session_file)
     else:
@@ -270,8 +288,12 @@ async def create_agent_session(
         )
         return await _started(
             await _loaded(
-                file, resources, on_extension_error, options, flags, model, restored
-            )
+                *(file, resources, on_extension_error, options, flags, model),
+                restored,
+                replaces,
+                reason,
+            ),
+            reason,
         )
     except BaseException:
         file.close()
@@ -286,14 +308,24 @@ async def _loaded(
     flags: Flags | FlagChooser | None,
     model: str | None,
     restored: Restored | None = None,
+    replaces: "AgentSession | None" = None,
+    reason: "_Reason" = "startup",
 ) -> "AgentSession":
     models, found = await resources.find()
     host = ExtensionHost(report, file.cwd, models)
     try:
         await host.load_all(found)
-        host.set_flags(flags or {})
+        if replaces and flags is None:
+            host.keep_flags(replaces._flag_values)
+        else:
+            host.set_flags(flags or {})
         # Only now, because it may be a model of an extension.
         chosen = _chosen_model(models, model, restored)
+        if replaces and reason != "startup":
+            try:
+                await replaces._close(reason)
+            except Exception as error:  # noqa: BLE001, it is closed all the same
+                logging.getLogger("ppi").error("The last session: %s", error)
     except BaseException:
         await host.close(HURRY_SECONDS)
         raise
@@ -316,9 +348,11 @@ def _chosen_model(models: Models, name: str | None, restored: Restored | None) -
         ) from None
 
 
-async def _started(session: "AgentSession") -> "AgentSession":
+async def _started(
+    session: "AgentSession", reason: "_Reason" = "startup"
+) -> "AgentSession":
     try:
-        await session._start("startup")
+        await session._start(reason)
         await session._go_on([])
     except BaseException:
         with suppress(Exception):
@@ -329,6 +363,7 @@ async def _started(session: "AgentSession") -> "AgentSession":
 
 
 type _Delivery = Literal["steer", "followUp"]
+type _Reason = Literal["startup", "new", "resume"]
 
 
 @dataclass
@@ -1159,7 +1194,9 @@ class AgentSession:
     def _no_extensions(self) -> ExtensionHost:
         return ExtensionHost(self._extensions._report, self._cwd, self._models)
 
-    async def _end_extensions(self, reason: Literal["quit", "reload"]) -> "_Supervisor":
+    async def _end_extensions(
+        self, reason: Literal["quit", "reload", "new", "resume"]
+    ) -> "_Supervisor":
         """Let them clean up, for a limited time, and take away what they leave."""
         self._signal = CancelSignal()
         # Nobody may be there any more to answer.
@@ -1351,6 +1388,11 @@ class AgentSession:
                 "and not later. Repair it, and then /reload."
             )
 
+    @property
+    def is_closed(self) -> bool:
+        """Whether it has ended, also by a session that replaces it."""
+        return self._ending is not None and self._ending.done()
+
     async def close(self) -> None:
         """Stop a running prompt and release all that the session holds. Safe to repeat.
 
@@ -1359,11 +1401,16 @@ class AgentSession:
 
         Do not await this in a tool or a handler: it would wait for itself.
         """
+        await self._close("quit")
+
+    async def _close(self, reason: Literal["quit", "new", "resume"]) -> None:
         self._closed = True
         self._first_signal._end()
         is_first = not self._ending
         # Its own task, so that a cancelled caller leaves nothing open.
-        ending = self._ending = self._ending or asyncio.create_task(self._shut_down())
+        ending = self._ending = self._ending or asyncio.create_task(
+            self._shut_down(reason)
+        )
         cancelled = None
         while not ending.done():
             try:
@@ -1378,7 +1425,7 @@ class AgentSession:
         if failure and is_first:
             raise failure
 
-    async def _shut_down(self) -> None:
+    async def _shut_down(self, reason: Literal["quit", "new", "resume"]) -> None:
         self._start_over.set()
         self._stop_from_outside()
         while self._run and not self._run.done():
@@ -1396,8 +1443,12 @@ class AgentSession:
             with suppress(asyncio.CancelledError):
                 await asyncio.wait([self._reloading])
         try:
-            supervisor = await self._end_extensions("quit")
+            supervisor = await self._end_extensions(reason)
         finally:
+            if reason != "quit":
+                # What one leaves behind must not show anything in the next session.
+                self._extensions = self._no_extensions()
+                self._clear_statuses()
             self._file.close()
             await self._client.aclose()
         supervisor.check()
@@ -1409,7 +1460,7 @@ class AgentSession:
             for task in self._compactions:
                 task.cancel()
 
-    async def _start(self, reason: Literal["startup", "reload"]) -> None:
+    async def _start(self, reason: "_Reason | Literal['reload']") -> None:
         """Let the extensions begin."""
         self._record_extensions(reason)
         await self._notify({"type": "session_start", "reason": reason})
@@ -1581,8 +1632,8 @@ class AgentSession:
         def check() -> None:
             if host is not self._extensions:
                 raise SessionClosedError(
-                    "This instance of the extension was replaced by a reload, so it "
-                    "cannot do anything any more."
+                    "This instance of the extension was replaced by a reload or by "
+                    "another session, so it cannot do anything any more."
                 )
 
         def abort() -> None:
@@ -1869,7 +1920,7 @@ class AgentSession:
             data={"kind": kind, **fields},
         )
 
-    def _record_extensions(self, reason: Literal["startup", "reload"]) -> None:
+    def _record_extensions(self, reason: "_Reason | Literal['reload']") -> None:
         """Record the code that acts in the session from now on.
 
         It waits for the next entry until the session is used, so that one that is only
