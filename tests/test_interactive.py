@@ -139,7 +139,7 @@ class Window:
         return not begun or any(end in status for end in ends)
 
     def wait_until_idle(self) -> str:
-        busy = ("Ctrl-C to", "Waiting for you")
+        busy = ("Ctrl-C to", "Stopping", "Waiting for you")
         return self.wait(lambda text: not any(state in text for state in busy))
 
     def leave(self) -> int:
