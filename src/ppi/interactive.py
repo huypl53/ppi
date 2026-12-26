@@ -64,6 +64,7 @@ from ppi import (
     HistoryItem,
     PpiError,
     TextContent,
+    ThinkingLevel,
     UserInterface,
     UserMessage,
     list_sessions,
@@ -95,6 +96,17 @@ OUTCOME_LINES = 5
 
 DIFF_LINES = 40
 """How much of what an edit changed is shown before it says how many more there are."""
+
+LEVELS: dict[ThinkingLevel, str] = {
+    "off": "No reasoning",
+    "minimal": "Very brief reasoning",
+    "low": "Light reasoning",
+    "medium": "Moderate reasoning",
+    "high": "Deep reasoning",
+    "xhigh": "Extra-high reasoning",
+    "max": "Maximum reasoning",
+}
+"""What each thinking level means, as in pi."""
 
 KEYS = {
     "Enter": "Send the message. During an answer, it steers the agent",
@@ -735,6 +747,12 @@ class Conversation:
                 self._name,
             ),
             "/new": Command("Go on in a new session", lambda _: self._begin_new()),
+            "/thinking": Command(
+                "Set how much the model thinks, as /thinking high. Without a level, "
+                "choose from a list",
+                self._choose_level,
+                self._levels,
+            ),
             "/quit": Command("Leave", lambda _: self._quit()),
             "/reload": Command(
                 "Load settings, extensions, skills, templates and instructions again",
@@ -1532,6 +1550,56 @@ class Conversation:
             # The user has only waited too long for the end of the last one.
             self._is_stopping = False
             return await self._change(file)
+
+    def _levels(self) -> dict[str, str]:
+        """The thinking levels that the present model takes, each with what it means."""
+        return {level: LEVELS[level] for level in self._session.thinking_levels}
+
+    def _choose_level(self, text: str) -> None:
+        if not text:
+            self._start(self._ask_for_level(), is_command=True)
+            return
+        level = next((one for one in LEVELS if one == text.casefold()), None)
+        if level is None:
+            self._show_error(
+                f'Unknown thinking level "{text}". Available levels: '
+                f"{', '.join(self._session.thinking_levels)}."
+            )
+            return
+        self._set_level(level)
+
+    def _set_level(self, wanted: ThinkingLevel) -> None:
+        """Choose it, and say which one the model gets, as `/preset` does."""
+        try:
+            self._session.set_thinking_level(wanted)
+        except PpiError as error:
+            self._show_error(str(error))
+            return
+        got = self._session.thinking_level
+        text = f"\nThinking level: {got}"
+        if got != wanted:
+            text += f". The model does not have the level {wanted}."
+        self._terminal.show(text)
+
+    async def _ask_for_level(self) -> None:
+        levels = self._session.thinking_levels
+        present = self._session.thinking_level
+        # Last, right above the question, where it can be seen.
+        order = [level for level in levels if level != present]
+        if present in levels:
+            order.append(present)
+        if levels == ("off",):
+            model = self._session.model
+            self._terminal.show(
+                f"\n{model.provider}/{model.id} does not support thinking.", "dim"
+            )
+        choices = [
+            f"{level}  {LEVELS[level]}{' · current' if level == present else ''}"
+            for level in order
+        ]
+        title = "How much should the model think?"
+        if (answer := await self._dialogs.select(title, choices)) is not None:
+            self._set_level(order[choices.index(answer)])
 
     def _help(self) -> None:
         commands = self._descriptions()

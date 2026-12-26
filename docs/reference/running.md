@@ -10,10 +10,17 @@ The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choo
 - `ANTHROPIC_BASE_URL` in the environment sends the requests and the key for `anthropic` to another address, such as a proxy. It wins over the settings, but not over an address that an extension gives.
 - `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
 - An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero. The warning also says so if the `contextWindow` is not known, which [compaction](#long-conversations) needs.
+- `"reasoning": false` in an entry says that the model cannot be asked to think. It only has the thinking level `off`, whatever `--thinking` or a preset asks for, and no request asks it for a level. Every model of the built-in list can think, and so can one that says nothing, as [below](#thinking-level).
 
 A name that is nearly that of a setting is a warning at the start and after `/reload`, also in the file of a trusted project: `"fallbackModel" is not a setting. Did you mean "fallbackModels"?` Any other name that `ppi` does not know is ignored without a word, because extensions have settings of their own.
 
 `--thinking` takes `off`, `minimal`, `low`, `medium`, `high`, `xhigh` or `max`. The session records the level, and goes on with it when you continue it. If a model of the built-in list does not have the level, `ppi` says so and uses the next higher one. The default is `medium`, but a model that is not in the list is asked to think only if you choose a level, because many servers refuse to be asked.
+
+### Thinking level
+
+The levels a model takes are those it really gets. As in the catalog of pi 1.11.0, every built-in model takes `low`, `medium`, `high`, `xhigh` and `max`, and Claude Haiku 5.5, GPT-6.1 Terra and GPT-6 Luna also `off`. None takes `minimal`. A model that is in no built-in list takes them all once you choose one, and one with `"reasoning": false` only `off`.
+
+In a conversation, `/thinking LEVEL` sets the level for the rest of the session, and `/thinking` alone shows the present one and lets you choose. After `/thinking `, the menu offers the levels that the present model takes. The session records a change, and not the same level again. A request that runs keeps its level, so the new one is asked for from the next request on.
 
 ## Commands and files
 

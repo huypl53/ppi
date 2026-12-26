@@ -129,7 +129,7 @@ Loading the settings, **Extensions**, **Instructions**, **Skills** and **Prompt 
 _Avoid_: Restart, refresh
 
 **Thinking Level**:
-How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got.
+How much a model is asked to think before it answers, from `off` to `max`. A **Session** records the one that the model really got. A model **takes** the levels that it really gets; the others become the next higher one that it takes.
 _Avoid_: Effort, reasoning level, budget
 
 **Preset**:

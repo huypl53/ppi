@@ -151,7 +151,7 @@ def extension(pi: ExtensionAPI) -> None:
 - `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
-- `get_thinking_level` returns the level of thinking that the next request asks for, and `set_thinking_level` changes it, as `set_model` does for the model. A level that the model does not have becomes the one that `--thinking` would give it, and what you chose counts again for a model that gets it later. A request that runs keeps its level.
+- `get_thinking_level` returns the level of thinking that the next request asks for, and `set_thinking_level` changes it, as `set_model` does for the model. A level that the model does not have becomes the one that `--thinking` would give it, and what you chose counts again for a model that gets it later. A request that runs keeps its level. A model with `"reasoning": false` in the settings cannot be asked to think, and only gets `off`.
 
 ## Inputs of the built-in tools
 

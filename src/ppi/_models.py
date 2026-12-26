@@ -70,6 +70,8 @@ class Model:
     api: str = "openai-completions"
     """Or "openai-responses" or "anthropic-messages", or what the extension calls it that
     streams the replies."""
+    reasoning: bool = True
+    """Whether the model can be asked to think. A model that cannot only gets "off"."""
     _stream_simple: "StreamFunction | None" = field(default=None, repr=False)
     """Of the extension that does so."""
     _has_registered_address: bool = field(default=False, repr=False)
@@ -325,6 +327,11 @@ class Models:
                 model = replace(model, max_tokens=limit)
             if "cost" in entry:
                 model = replace(model, cost=_cost(entry["cost"], f"{place}: cost"))
+            if "reasoning" in entry:
+                reasoning = entry["reasoning"]
+                if not isinstance(reasoning, bool):
+                    raise SettingsError(f"{place}: reasoning must be true or false.")
+                model = replace(model, reasoning=reasoning)
             self._known[provider, id_] = model
 
     def _model(self, provider: str, id_: str) -> Model:
@@ -683,6 +690,8 @@ def usable_level(
     As in pi, it is the next higher one if the model does not have this one, and "off" for
     an unknown model unless the user chose a level: many servers refuse to be asked.
     """
+    if not model.reasoning:
+        return "off"
     if not model.is_known:
         if not is_chosen:
             return "off"
@@ -692,6 +701,19 @@ def usable_level(
             level == "off" and model.id in _CAN_ANSWER_WITHOUT_THINKING
         )
     return level if has_level else "low"
+
+
+def thinking_levels(model: Model) -> tuple[ThinkingLevel, ...]:
+    """The levels that the model takes, in the order of `ThinkingLevel`.
+
+    As in pi, these are the ones to offer. A model that cannot be asked to think only
+    takes "off".
+    """
+    return tuple(
+        level
+        for level in get_args(ThinkingLevel)
+        if usable_level(model, level, is_chosen=True) == level
+    )
 
 
 def total_usage(usages: Iterable[Usage]) -> Usage:

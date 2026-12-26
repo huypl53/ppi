@@ -32,6 +32,7 @@ asyncio.run(main())
 
 - The agent works in the current directory with the same four tools as the command, and nothing asks before it uses them. `tools=["read"]` allows only some, and `tools=[]` none.
 - `session.set_model()` and `session.set_thinking_level()` choose the model and the level of thinking from the next request on, as a command of an extension can. A continued session has the level again.
+- `session.thinking_levels` lists the thinking levels that the present model takes, which are the ones to offer a user. A model that cannot be asked to think only takes `off`.
 - `session.known_models` lists the models that are built in, in the settings or from an extension, each a `Model` with its limits and prices. What is not known is `None`, and `key_variable` names the environment variable that has to hold the key.
 - `prompt` returns once the agent is done. While it works, `steer` and `follow_up` queue a message, `abort` stops it and sub-agents in the background, and a second `prompt` raises a `SessionBusyError`.
 - `session.context_usage` tells how full the context is now, with `tokens`, `contextWindow` and `percent`. What is not known is None, such as the tokens before the first request, or the share if the model's window is not known. It is the number that decides when the conversation is compacted. `session.usage` counts the tokens and the cost of the whole session, also those of sub-agents.

@@ -59,6 +59,7 @@ from ppi._models import (
     check_level,
     input_tokens,
     is_known,
+    thinking_levels,
     total_usage,
     usable_level,
     with_unique_ids,
@@ -546,6 +547,15 @@ class AgentSession:
         If ppi does not know the model, "off" leaves that to the server.
         """
         return self._level
+
+    @property
+    def thinking_levels(self) -> tuple[ThinkingLevel, ...]:
+        """The thinking levels that the present model takes, from "off" to "max".
+
+        These are the ones to offer a user, as `/thinking` does. A model that cannot be
+        asked to think only takes "off". It can change with `set_model`.
+        """
+        return thinking_levels(self._model)
 
     @property
     def header(self) -> dict[str, object]:
