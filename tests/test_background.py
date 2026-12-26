@@ -446,7 +446,7 @@ def test_in_the_terminal(server: FakeServer, alive: Alive) -> None:
     with opened("-e", ON) as window:
         window.send("Go")
         window.wait("1 background job")
-        alive.wait_until_up()
+        window.wait_for(alive.is_up)
         window.wait("sleep 100")
         window.type(CTRL_C)
         window.wait_until_idle()

@@ -119,6 +119,17 @@ class Window:
                 raise AssertionError(f"{wanted!r} did not appear:\n{self.text}")
         return self.text
 
+    def wait_for(self, is_true: Callable[[], bool], seconds: float = 10) -> None:
+        """Wait for something outside of the screen, and go on reading.
+
+        A terminal that nobody reads is soon full on macOS, and then `ppi` stands still
+        until somebody does.
+        """
+        limit = time.monotonic() + seconds
+        while not is_true():
+            assert time.monotonic() < limit, f"still waiting:\n{self.text}"
+            self._read(0.05)
+
     def _is_drawn(self) -> bool:
         """The status line comes last, after what moved up above the prompt."""
         begun = b"\x1b[?2004h" in self.raw
@@ -290,13 +301,13 @@ def test_ctrl_c_interrupts_and_stays(server: FakeServer, tmp_path: Path) -> None
     try:
         with opened() as window:
             window.send("Go")
-            alive.wait_until_up()
+            window.wait_for(alive.is_up)
             window.wait("Working")
             # What is typed during a run stays when it is interrupted.
             window.type("Next" + CTRL_C)
             shown = window.wait_until_idle()
             assert "Command aborted\n\nInterrupted.\n\n> Next\n" in shown
-            alive.wait_until_gone()
+            window.wait_for(alive.is_gone)
             window.type("\r")
             window.wait("Hel")
             window.type(CTRL_C)
@@ -595,7 +606,7 @@ def test_end_during_a_run_leaves_nothing_behind(
     try:
         with opened() as window:
             window.send("Go")
-            alive.wait_until_up()
+            window.wait_for(alive.is_up)
             if how == "terminal":
                 window.hang_up()
                 assert window.leave() == 128 + signal.SIGHUP

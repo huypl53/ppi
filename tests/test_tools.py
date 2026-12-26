@@ -488,6 +488,12 @@ class Alive:
             pipe.read()
             self._gone.set()
 
+    def is_up(self) -> bool:
+        return self._up.is_set()
+
+    def is_gone(self) -> bool:
+        return self._gone.is_set()
+
     def wait_until_up(self) -> None:
         assert self._up.wait(10)
 

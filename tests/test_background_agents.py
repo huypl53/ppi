@@ -281,12 +281,12 @@ def test_ctrl_c_in_the_terminal(server: FakeServer, alive: Alive) -> None:
     with opened("-e", ON) as window:
         window.send("Go")
         window.wait("1 background sub-agent")
-        alive.wait_until_up()
+        window.wait_for(alive.is_up)
         window.wait_until_idle()
         # One too many must not leave.
         window.type(CTRL_C)
         window.type(CTRL_C)
-        alive.wait_until_gone()
+        window.wait_for(alive.is_gone)
         window.wait("Sub-agent #1 (general) was stopped by the user")
         window.wait(lambda text: "1 background sub-agent" not in text)
         window.send("And now?")
@@ -334,7 +334,7 @@ def test_ctrl_d_ends_it(server: FakeServer, alive: Alive) -> None:
     with opened("-e", ON) as window:
         window.send("Go")
         window.wait("1 background sub-agent")
-        alive.wait_until_up()
+        window.wait_for(alive.is_up)
         window.wait_until_idle()
         window.type("\x04")
         assert window.leave() == 0
