@@ -136,11 +136,39 @@ Its limits: a file that `bash` changes is not checked, nor is one changed by a s
 
 ## presets
 
-A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than these two, or a thinking level that does not exist, is an error that names the preset.
+A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than `model`, `thinking` and `imageModel`, or a thinking level that does not exist, is an error that names the preset.
 
 - `/preset strong` switches to a preset from the next request on. The session records the model and the level as it does for `/model`, and names `builtin:presets` in the [audit](audit.md). `/preset` lists them and marks the one in use with a `*`, and after `/preset ` a menu offers those that have what you type in their name.
 - `ppi --preset cheap` starts with one. The first request already has its model and level.
 - A name that is not in the settings is an error that lists the ones that are, and nothing changes.
 - A preset whose model is unknown is named in an error at the start, and **no request goes out** until you fix it, also when you did not choose that preset: repair the settings and `/reload`. A provider that takes any model name, such as an OpenAI-compatible endpoint, knows every model as far as `ppi` can tell, so the server's error tells you then.
 
-Nothing chooses a preset by itself. A new session starts with the default model, and a continued one with the model and level it had, unless you give `--preset`. That counts only at the start: in a conversation, `/new` keeps the present model and level, and `/resume` takes those of the session. A preset sets only the model and the level: tools and instructions are not part of it.
+Nothing chooses a preset by itself. A new session starts with the default model, and a continued one with the model and level it had, unless you give `--preset`. That counts only at the start: in a conversation, `/new` keeps the present model and level, and `/resume` takes those of the session. A preset sets the model, the level and, as below, the model that reads images: instructions are not part of it.
+
+### A model that reads images
+
+The model that is best at driving an agent is not always the one that reads images best. A preset has a third key, `imageModel`, and [which models read images is declared](running.md#models), not found out:
+
+```json
+{
+  "extensions": ["builtin:presets"],
+  "presets": {
+    "split": {"model": "local/plain", "thinking": "high", "imageModel": "local/eyes"},
+    "native": {"model": "local/eyes", "thinking": "high", "imageModel": "main"}
+  }
+}
+```
+
+| `imageModel` | Behaviour |
+| --- | --- |
+| `provider/model` | The model can call a tool `look(path, question)`, and that model answers in text. |
+| `"main"` | There is no `look`. The model reads images itself: `read` gives it the image. |
+| not set | As without it: no `look`, and `read` reads text. |
+
+- **Separate reader.** `look` takes a PNG, JPEG, GIF or WebP file, told by its content and not by its name, and a `question`. The question reaches the image model unchanged, together with the image, and the main model gets only its answer, with the name of the image model before it. The description of `look` asks the model to state what it needs, why, and in what form, since the image model sees nothing else of the conversation: "Describe this image" is a poor question. What the image model uses counts towards the usage of the session, as a `usage` entry with the kind `look`, which `--usage` includes.
+- **Native.** With `"main"`, `read` gives the model an image file as it is, with a line that names the file and its type, as pi does. A text file is read as text, whatever its name says. The model is told once in the conversation that `read` now gives it images, and again after a compaction. If another extension has a `read` of its own, it is left alone.
+- A preset whose `imageModel`, or whose `model` with `"main"`, does not read images is an error at the start that names the preset and says what to add to its entry in `providers.<name>.models`. As with an unknown model, no request goes out until it is repaired.
+- The mode is that of the preset chosen last, also one without `imageModel`, which ends it. `/model` does not change it. The session records each choice, so `--continue`, `/resume` and `/reload` have the same tools again. A conversation that chose none is as without it, also after `/new`, which keeps the model and the level but no mode.
+- `look` follows `--tools`: if that leaves it out, it is not offered. It exists only when some preset has a separate image model, so a session without such a preset has no `look` at all. Ctrl-C stops a call that runs. A [sub-agent](#sub-agents) has no built-in extensions and so no `look`: the main model has to look itself, or the task has to say that it cannot.
+- `ppi` does not make an image smaller, because that needs another dependency. An image over 3.4 MB, or a PNG with a side of more than 8,000 pixels, is an error that states the limit; make it smaller and try again. If a provider refuses an image with `"main"`, it refuses each later request too, because the conversation holds the image: go on with a preset that has a separate image model or none, or with `/new`.
+- A missing file, one that is not an image, and a failed or interrupted call to the image model give an error result, not an empty answer. The error of the image model names that model.

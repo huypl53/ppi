@@ -133,8 +133,12 @@ How much a model is asked to think before it answers, from `off` to `max`. A **S
 _Avoid_: Effort, reasoning level, budget
 
 **Preset**:
-A model and a **Thinking Level** that are switched to together, with a name in the settings. The **Built-in Extension** `presets` applies one.
+A model and a **Thinking Level**, and optionally an **Image Model**, that are switched to together, with a name in the settings. The **Built-in Extension** `presets` applies one.
 _Avoid_: Profile, mode, configuration
+
+**Image Model**:
+The model that reads the images of a conversation, as the **Preset** in use says: the main model itself (`"main"`), a second one behind the tool `look`, or none when the **Preset** names none. Which models read images is declared in the settings, not found out.
+_Avoid_: Vision model, reader, captioner
 
 **Steering Message**:
 A message sent while the agent works, which the model gets before its next answer.
