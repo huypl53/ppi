@@ -9,13 +9,17 @@ from dataclasses import dataclass, field
 from datetime import datetime
 from typing import cast
 
+from pydantic import TypeAdapter, ValidationError
+
 from ppi._audit import is_audit
 from ppi._models import total_usage, unique_ids
 from ppi._session_file import Entry, content_text, senders
 from ppi._types import (
     AgentMessage,
     AssistantMessage,
+    Content,
     CustomMessage,
+    ImageContent,
     Message,
     SystemMessage,
     TextContent,
@@ -289,13 +293,13 @@ def _message(raw: Entry) -> AgentMessage | None:
             }
             return system
         case "user" | "custom" as role:
-            texts = _texts(content, "(image omitted: model does not support images)")
+            blocks = _blocks(content)
             if role == "user":
-                return _user(texts, timestamp)
+                return _user(blocks, timestamp)
             custom: CustomMessage = {
                 "role": "custom",
                 "customType": _text(raw.get("customType")),
-                "content": texts,
+                "content": blocks,
                 "display": raw.get("display") is True,
                 "timestamp": timestamp,
             }
@@ -322,9 +326,7 @@ def _message(raw: Entry) -> AgentMessage | None:
                 "role": "toolResult",
                 "toolCallId": _text(raw.get("toolCallId")),
                 "toolName": _text(raw.get("toolName")),
-                "content": _texts(
-                    content, "(tool image omitted: model does not support images)"
-                ),
+                "content": _blocks(content),
                 "isError": raw.get("isError") is True,
                 "timestamp": timestamp,
             }
@@ -426,16 +428,25 @@ def _answer_block(raw: Entry) -> Entry | None:
     return None
 
 
-def _texts(content: object, image_note: str) -> list[TextContent]:
-    """The text blocks. As in pi, one note stands for all images in a row."""
+_IMAGE = TypeAdapter(ImageContent)
+
+
+def _blocks(content: object) -> list[Content]:
+    """The text and the images, with a note in place of one that a model would refuse."""
     if isinstance(content, str):
         return [_block(content)]
-    blocks: list[TextContent] = []
+    blocks: list[Content] = []
     for raw in _objects(content):
         if raw.get("type") == "text":
             blocks.append(_block(_text(raw.get("text"))))
-        elif raw.get("type") == "image" and blocks[-1:] != [_block(image_note)]:
-            blocks.append(_block(image_note))
+        elif raw.get("type") == "image":
+            try:
+                image = _IMAGE.validate_python(raw)
+            except ValidationError:
+                blocks.append(_block("(image omitted: it cannot be read)"))
+            else:
+                data, kind = image["data"], image["mimeType"]
+                blocks.append({"type": "image", "data": data, "mimeType": kind})
     return blocks
 
 
@@ -474,7 +485,7 @@ def _imported(kind: str, text: str, timestamp: int) -> CustomMessage:
     }
 
 
-def _user(content: list[TextContent], timestamp: int) -> UserMessage:
+def _user(content: list[Content], timestamp: int) -> UserMessage:
     return {"role": "user", "content": content, "timestamp": timestamp}
 
 

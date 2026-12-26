@@ -4,7 +4,7 @@ import { markdown } from './markdown.js';
 
 const MAX_MARKDOWN = 200000; // longer texts are shown as written
 
-export const textOf = (blocks) => (Array.isArray(blocks) ? blocks.map((b) => b.text ?? '').join('\n') : String(blocks ?? ''));
+export const textOf = (blocks) => (Array.isArray(blocks) ? blocks.map((b) => (b.type === 'image' ? `[image: ${b.mimeType}]` : b.text ?? '')).join('\n') : String(blocks ?? ''));
 export const calls = (ev) => ev.blocks.filter((b) => b.type === 'toolCall');
 export const failed = (ev) => ev.error != null || ['error', 'aborted'].includes(ev.stopReason) || calls(ev).some((c) => c.result?.isError);
 
@@ -53,7 +53,7 @@ function drawCall({ name, arguments: args, result }) {
     h('h3', {}, 'Input'), drawValue(args),
     h('h3', {}, isError ? 'Result (error)' : 'Result'),
     !result ? h('p', { class: 'muted' }, 'The session has no result of this call.')
-      : output ? drawValue(output) : !images.length && h('p', { class: 'muted' }, '(empty)'),
+      : output ? drawValue(output) : h('p', { class: 'muted' }, '(empty)'),
     images.map(drawImage));
 }
 
@@ -88,7 +88,7 @@ export function drawEvent(ev, asMarkdown) {
   } else {
     // All that nobody typed is one line, until it is opened.
     const text = textOf(ev.blocks), tag = ev.label ?? 'system prompt';
-    const isLong = ev.blocks.length > 1 || text !== firstLine(text);
+    const isLong = ev.blocks.length > 1 || text !== firstLine(text) || ev.blocks[0]?.type === 'image';
     body = isLong ? fold(tag, text, ev.blocks.map((b) => drawBlock(b, false)))
       : h('p', {}, h('span', { class: 'tag' }, tag), ' ', text);
   }

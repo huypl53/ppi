@@ -82,7 +82,12 @@ def first_message(path: Path) -> tuple[str, str]:
                 id_ = str(entry.get("id"))
             message = _dict(entry.get("message"))
             if message.get("role") == "user":
-                texts = [block.get("text") for block in _blocks(message.get("content"))]
+                texts = [
+                    f"[image: {block.get('mimeType')}]"
+                    if block.get("type") == "image"
+                    else block.get("text")
+                    for block in _blocks(message.get("content"))
+                ]
                 return id_, "\n".join(text for text in texts if isinstance(text, str))
     if id_ is None:
         raise ValueError(f"{path} is not a session")

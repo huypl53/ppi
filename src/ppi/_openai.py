@@ -25,9 +25,19 @@ from ppi._http import (
     stream_error,
     with_arguments,
 )
-from ppi._models import Model, cost, count, fields, output_limit
+from ppi._models import (
+    Model,
+    cost,
+    count,
+    data_url,
+    fields,
+    images_in,
+    joined_text,
+    output_limit,
+)
 from ppi._types import (
     AssistantMessage,
+    ImageContent,
     Message,
     MessageStart,
     MessageUpdate,
@@ -418,14 +428,32 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
     # DeepSeek insists on the field, also where another model gave the answer.
     is_deepseek = model.provider == "deepseek" or "deepseek.com" in model.base_url
     result: list[dict[str, object]] = []
+    images: list[dict[str, object]] = []
+    """Those of the results so far. Only a message of the user can have images."""
+
+    def add_images() -> None:
+        if images:
+            note = {"type": "text", "text": "Attached image(s) from tool result:"}
+            result.append({"role": "user", "content": [note, *images]})
+            images.clear()
+
     for message in messages:
+        if message["role"] != "toolResult":
+            add_images()
         if message["role"] == "system":
             text = "\n\n".join(filter(None, message["sections"].values()))
             result.append({"role": "system", "content": text})
         elif message["role"] == "user":
-            result.append({"role": "user", "content": message["content"]})
+            content = [
+                _image(block) if block["type"] == "image" else block
+                for block in message["content"]
+            ]
+            result.append({"role": "user", "content": content})
         elif message["role"] == "toolResult":
-            text = "\n".join(block["text"] for block in message["content"])
+            text = joined_text(message["content"])
+            if found := images_in(message["content"]):
+                images += map(_image, found)
+                text = text if text.strip() else "(see attached image)"
             result.append(
                 {
                     "role": "tool",
@@ -466,7 +494,12 @@ def _to_openai(messages: list[Message], model: Model) -> list[dict[str, object]]
                 elif signature in REASONING_FIELDS:
                     reply[signature] = "\n".join(b["thinking"] for b in thinking)
             result.append(reply)
+    add_images()
     return result
+
+
+def _image(block: ImageContent) -> dict[str, object]:
+    return {"type": "image_url", "image_url": {"url": data_url(block)}}
 
 
 def _usage(raw: object, model: Model) -> Usage:

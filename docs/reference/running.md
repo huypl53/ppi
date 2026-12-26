@@ -11,6 +11,7 @@ The settings in `~/.ppi/settings.json`, as in the [example](../first-use.md#choo
 - `apiKey` names the environment variable that holds the key. Keys are never stored in the file. Leave it out if the endpoint needs none.
 - An entry in `models` adds a model, or changes the given fields of a built-in one. `cost` is in USD per million tokens. If the prices of a model are not known, `ppi` warns and records a cost of zero. The warning also says so if the `contextWindow` is not known, which [compaction](#long-conversations) needs.
 - `"reasoning": false` in an entry says that the model cannot be asked to think. It only has the thinking level `off`, whatever `--thinking` or a preset asks for, and no request asks it for a level. Every model of the built-in list can think, and so can one that says nothing, as [below](#thinking-level).
+- `"input": ["text", "image"]` in an entry says that the model reads images, and `["text"]` that it does not. Every model of the built-in list reads them, and any other only if its entry says so. A model that does not gets a short note in place of each image. The session keeps the image, so another model that you choose later gets it.
 
 A name that is nearly that of a setting is a warning at the start and after `/reload`, also in the file of a trusted project: `"fallbackModel" is not a setting. Did you mean "fallbackModels"?` Any other name that `ppi` does not know is ignored without a word, because extensions have settings of their own.
 

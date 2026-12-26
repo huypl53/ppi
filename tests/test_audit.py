@@ -1893,7 +1893,7 @@ async def test_who_sent_a_message_that_was_queued_rewritten_or_dropped(
         ]
         # An application can show both without reading the audit.
         assert [
-            (item.message["content"][0]["text"], item.extension)
+            (item.message["content"][0].get("text"), item.extension)
             for item in session.history
             if item.message["role"] == "user"
         ] == [("Go!!", None), ("Rewrite!!", by(sender))]

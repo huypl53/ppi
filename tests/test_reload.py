@@ -84,7 +84,7 @@ async def test_edits_of_extensions_and_helpers(server: FakeServer) -> None:
         await session.prompt("Again")
         assert session.model.id == "claude-haiku-5-5"
         texts = [
-            message["content"][0]["text"]
+            message["content"][0].get("text")
             for message in session.messages
             if message["role"] == "toolResult"
         ]

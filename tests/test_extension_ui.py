@@ -460,7 +460,7 @@ async def test_gate_tells_no_from_no_answer(
     ) as session:
         await session.prompt("Go")
         [result] = [m for m in session.messages if m["role"] == "toolResult"]
-    assert outcome in result["content"][0]["text"]
+    assert outcome in result["content"][0].get("text", "")
     assert result["isError"] == (outcome != "ran\n")
 
 
@@ -517,7 +517,7 @@ async def test_dialogs_of_concurrent_tools_come_one_at_a_time(
     async with await create_agent_session(extensions=[extension], ui=user) as session:
         await session.prompt("Go")
         results = [m for m in session.messages if m["role"] == "toolResult"]
-    texts = [result["content"][0]["text"] for result in results]
+    texts = [result["content"][0].get("text", "") for result in results]
     assert texts[:3] == ["b", "a", "''"]
     assert "Make the tool async" in texts[3]
     dialogs = [("1", "a", "b"), ("2", "a", "b"), ("Name", "Ann")]

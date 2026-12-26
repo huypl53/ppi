@@ -79,6 +79,7 @@ from ppi._types import (
     CompactionError,
     CompactionReason,
     CompactionResult,
+    Content,
     ContextEvent,
     ContextUsage,
     CustomMessage,
@@ -94,7 +95,6 @@ from ppi._types import (
     SessionClosedError,
     SessionFileError,
     SystemMessage,
-    TextContent,
     ThinkingLevel,
     ToolCall,
     ToolExecutionEnd,
@@ -379,7 +379,7 @@ class _Queued:
     """For the audit, if an extension sent it as a message of the user."""
     is_seen: bool = False
     """Whether the `input` handlers are done with it."""
-    typed: list[TextContent] | None = None
+    typed: list[Content] | None = None
     """What called the skill or prompt template that is in the message now."""
 
 
@@ -3046,7 +3046,7 @@ def _user_message(text: str) -> UserMessage:
 
 
 def _text(message: UserMessage) -> str:
-    return "".join(block["text"] for block in message["content"])
+    return "".join(b["text"] for b in message["content"] if b["type"] == "text")
 
 
 def _texts(queue: list[_Queued]) -> list[str]:

@@ -22,6 +22,18 @@ class TextContent(TypedDict):
 
 
 @_open
+class ImageContent(TypedDict):
+    # A provider refuses every later request of a conversation that holds a broken image.
+    type: Literal["image"]
+    data: Annotated[str, Field(pattern="^[A-Za-z0-9+/]+={0,2}$")]
+    """The file as base64, without the start of a data URL."""
+    mimeType: Annotated[str, Field(pattern="^image/(png|jpeg|gif|webp)$")]
+
+
+Content = Annotated[TextContent | ImageContent, Field(discriminator="type")]
+
+
+@_open
 class ThinkingContent(TypedDict):
     type: Literal["thinking"]
     thinking: str
@@ -105,7 +117,7 @@ class SystemMessage(TypedDict):
 @_open
 class UserMessage(TypedDict):
     role: Literal["user"]
-    content: list[TextContent]
+    content: list[Content]
     timestamp: int
 
 
@@ -130,7 +142,7 @@ class ToolResultMessage(TypedDict):
     role: Literal["toolResult"]
     toolCallId: str
     toolName: str
-    content: list[TextContent]
+    content: list[Content]
     details: NotRequired[object]
     usage: NotRequired[Usage]
     isError: bool
@@ -148,7 +160,7 @@ class CustomMessage(TypedDict):
 
     role: Literal["custom"]
     customType: str
-    content: list[TextContent]
+    content: list[Content]
     display: bool
     """Whether a user interface should show it."""
     details: NotRequired[object]
@@ -169,7 +181,7 @@ class NewCustomMessage(TypedDict):
 
     customType: str
     """Names the kind of message, so that the extension finds its own again."""
-    content: str | list[TextContent]
+    content: str | list[Content]
     display: bool
     details: NotRequired[object]
     """Must fit in JSON."""
@@ -282,7 +294,7 @@ class ToolExecutionStart(TypedDict):
 class ToolResult(TypedDict):
     """What a tool returns if it has more to say than plain text."""
 
-    content: list[TextContent]
+    content: list[Content]
     """What the model sees."""
     details: NotRequired[object]
     """Data for extensions and applications, stored in the session. Must fit in JSON."""
@@ -621,7 +633,7 @@ class ToolResultEvent(TypedDict):
     toolCallId: str
     toolName: str
     input: dict[str, Any]
-    content: list[TextContent]
+    content: list[Content]
     details: NotRequired[object]
     usage: NotRequired[Usage]
     isError: bool
@@ -631,7 +643,7 @@ class ToolResultEvent(TypedDict):
 class ToolResultPatch(TypedDict, total=False):
     """What a `tool_result` handler returns: the fields to replace."""
 
-    content: list[TextContent]
+    content: list[Content]
     details: object
     usage: Usage
     isError: bool

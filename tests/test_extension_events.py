@@ -609,7 +609,7 @@ async def test_an_extension_takes_back_only_its_own_messages(
         await session.prompt("Hi")
         texts = [m["content"] for m in session.messages if m["role"] == "user"]
     assert found == [True, False]
-    assert [content[0]["text"] for content in texts] == ["Hi", "stays"]
+    assert [content[0].get("text") for content in texts] == ["Hi", "stays"]
 
 
 async def test_an_extension_can_read_the_settings_and_its_name(

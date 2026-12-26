@@ -25,9 +25,19 @@ from ppi._http import (
     with_arguments,
     with_block,
 )
-from ppi._models import Model, cost, count, fields, output_limit
+from ppi._models import (
+    Model,
+    cost,
+    count,
+    data_url,
+    fields,
+    images_in,
+    joined_text,
+    output_limit,
+)
 from ppi._types import (
     AssistantMessage,
+    Content,
     Message,
     MessageStart,
     MessageUpdate,
@@ -341,21 +351,32 @@ def _to_input(messages: list[Message], model: Model) -> list[dict[str, Any]]:
             text = "\n\n".join(filter(None, message["sections"].values()))
             result.append({"role": "system", "content": text})
         elif message["role"] == "user":
-            texts = [block["text"] for block in message["content"]]
-            content = [{"type": "input_text", "text": text} for text in texts]
+            content = [_input(block) for block in message["content"]]
             result.append({"role": "user", "content": content})
         elif message["role"] == "toolResult":
-            text = "\n".join(block["text"] for block in message["content"])
+            text = joined_text(message["content"])
+            output: str | list[dict[str, str]] = text or "(no tool output)"
+            if images := images_in(message["content"]):
+                output = (
+                    [_input({"type": "text", "text": text})] if text.strip() else []
+                )
+                output += map(_input, images)
             result.append(
                 {
                     "type": "function_call_output",
                     "call_id": message["toolCallId"].split("|")[0],
-                    "output": text or "(no tool output)",
+                    "output": output,
                 }
             )
         else:
             result += _to_items(message["content"], model, sent)
     return result
+
+
+def _input(block: Content) -> dict[str, str]:
+    if block["type"] == "image":
+        return {"type": "input_image", "detail": "auto", "image_url": data_url(block)}
+    return {"type": "input_text", "text": block["text"]}
 
 
 def _to_items(

@@ -62,6 +62,7 @@ from ppi import (
     AgentSession,
     CompactionError,
     HistoryItem,
+    ImageContent,
     PpiError,
     TextContent,
     ThinkingLevel,
@@ -1616,7 +1617,7 @@ class Conversation:
             if message["role"] == "user":
                 self._show_user_message(message, self._session.history[-1].extension)
             elif message["role"] == "custom" and message["display"]:
-                text = "".join(block["text"] for block in message["content"])
+                text = _text_in(message["content"])
                 self._terminal.show(f"\n[{message['customType']}]\n{text}")
             elif message["role"] == "assistant":
                 self._finish_line()
@@ -1665,7 +1666,7 @@ class Conversation:
             # An extension can have changed the input.
             what = _describe_call(event["toolName"], event["args"])
             self._tools[event["toolCallId"]] = what
-            text = "\n".join(part["text"] for part in event["partialResult"]["content"])
+            text = _text_in(event["partialResult"]["content"], "\n")
             self._progress[event["toolCallId"]] = text.strip().split("\n")[-1]
         elif event["type"] == "tool_execution_end":
             self._show_outcome(
@@ -1683,8 +1684,12 @@ class Conversation:
             message = item.message
             if message["role"] == "user":
                 self._show_user_message(message, item.extension)
-                if not item.extension:
-                    self._editor.buffer.history.append_string(_text_of(message))
+                # What can be typed again, so without the images.
+                typed = "".join(
+                    b["text"] for b in message["content"] if b["type"] == "text"
+                )
+                if typed and not item.extension:
+                    self._editor.buffer.history.append_string(as_typed(typed))
                 continue
             if message["role"] == "assistant":
                 for index, block in enumerate(message["content"]):
@@ -1735,7 +1740,7 @@ class Conversation:
         self,
         call: str,
         name: str,
-        content: list[TextContent],
+        content: list[TextContent | ImageContent],
         *,
         failed: bool,
         details: object = None,
@@ -1745,7 +1750,7 @@ class Conversation:
         # An edit is shown by what it changed, which only its result knows. But only
         # while the result is still the one that edit itself gives: an extension that
         # replaced its text may have wanted to hide the change, and its text is shown.
-        text = "\n".join(part["text"] for part in content)
+        text = _text_in(content, "\n")
         diff = _diff(details) if not failed and _is_unchanged(name, text) else None
         self._terminal.show(
             f"\n{'✗' if failed else '✓'} {what}", "ansired" if failed else "ansigreen"
@@ -1898,8 +1903,18 @@ def _cancel(task: asyncio.Task[None]) -> None:
         task.cancel()
 
 
+def _text_in(content: list[TextContent | ImageContent], separator: str = "") -> str:
+    """What to show of a message. With an image, each block is on a line of its own."""
+    if any(block["type"] == "image" for block in content):
+        separator = "\n"
+    return separator.join(
+        f"[image: {block['mimeType']}]" if block["type"] == "image" else block["text"]
+        for block in content
+    )
+
+
 def _text_of(message: UserMessage) -> str:
-    return as_typed("".join(block["text"] for block in message["content"]))
+    return as_typed(_text_in(message["content"]))
 
 
 def _describe_queued(what: str, item: HistoryItem) -> str:

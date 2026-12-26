@@ -1244,7 +1244,7 @@ async def test_tool_call_and_result_go_back_to_the_server(
         {
             "role": "tool",
             "tool_call_id": "call_1",
-            "content": result["content"][0]["text"],
+            "content": result["content"][0].get("text"),
         },
     ]
 

@@ -51,6 +51,7 @@ async def call(
 
 def text(result: ToolResultMessage) -> str:
     (block,) = result["content"]
+    assert block["type"] == "text"
     return block["text"]
 
 

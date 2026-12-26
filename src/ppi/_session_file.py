@@ -685,15 +685,20 @@ def _message_text(entry: Entry) -> str:
 
 
 def content_text(content: object, separator: str = "") -> str:
-    """The text of a message, which pi stores as text or as a list of blocks."""
+    """The text of a message, which pi stores as text or as a list of blocks.
+
+    It only says that there is an image, and then each block is on a line of its own.
+    """
     if isinstance(content, str):
         return content
     blocks = content if isinstance(content, list) else []
-    texts = [
-        block.get("text")
-        for block in blocks
-        if isinstance(block, dict) and block.get("type") == "text"
-    ]
+    texts: list[object] = []
+    for block in blocks:
+        if isinstance(block, dict) and block.get("type") == "text":
+            texts.append(block.get("text"))
+        elif isinstance(block, dict) and block.get("type") == "image":
+            texts.append(f"[image: {block.get('mimeType')}]")
+            separator = "\n"
     return separator.join(text for text in texts if isinstance(text, str))
 
 

@@ -149,9 +149,21 @@ def extension(pi: ExtensionAPI) -> None:
 - Register while the extension loads, so that `--model`, the default model and a continued session find the models. To continue a session without the extension, choose another model.
 - `stream_simple` yields the events of `StreamEvent`, and `done` last. Report `usage` as soon as you know it, because an answer that is interrupted keeps what was reported. To fail, raise an exception: its text, or the status of an `httpx.HTTPStatusError`, decides whether the request is sent again. An answer with neither text nor a tool call counts as complete here, unlike that of other providers, so raise an exception if your service sent nothing useful. The session keeps the text without the key, so let it hold what the server said. If nothing comes for ten minutes, the request fails. On Ctrl-C the function is cancelled, and has a tenth of a second to clean up.
 - `ctx.models` finds models, and `complete` asks one. Neither the question nor the answer becomes part of the conversation, and handlers of `context` and `before_provider_request` do not see them. A failure is not raised or tried again: look at the `stopReason`.
+- What a model gets can hold images, each as an `ImageContent` beside the texts: in the result of a tool or a `tool_result` handler, in a custom message, and in the messages of `complete`. See [Images](#images).
 - `append_usage` adds to the usage of the session what its messages do not show. Do not also return it as the `usage` of a tool.
 - `set_model` switches the model from the next request on.
 - `get_thinking_level` returns the level of thinking that the next request asks for, and `set_thinking_level` changes it, as `set_model` does for the model. A level that the model does not have becomes the one that `--thinking` would give it, and what you chose counts again for a model that gets it later. A request that runs keeps its level. A model with `"reasoning": false` in the settings cannot be asked to think, and only gets `off`.
+
+## Images
+
+An image is a block in a `content`, before, after or without a text: `{"type": "image", "data": base64.b64encode(file).decode(), "mimeType": "image/png"}`.
+
+- PNG, JPEG, GIF and WebP are accepted. `data` is base64 without the start of a `data:` URL. Anything else is an error, because the provider would refuse every later request of the conversation.
+- `ppi` does not make an image smaller. If it is too large for the provider, the request fails, and so does every later one that has it.
+- Only a model with `"image"` in its `input` gets them, as [the settings](running.md#models) say. `ctx.models.find(name).input` tells. Any other gets a note instead, in that request only.
+- An image counts as 1,200 tokens in the size of the context, as in pi, until the provider has counted it. A summary of the conversation is made from the texts alone.
+- The terminal shows only that there is an image, as `[image: image/png]`. `/trace` shows the image itself. The session file and `--mode json` hold its data.
+- A content that you get can hold an image now, so look at the `type` of a block before you read its `text`.
 
 ## Inputs of the built-in tools
 

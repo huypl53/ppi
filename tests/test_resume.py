@@ -864,7 +864,7 @@ async def test_images_become_a_note(server: FakeServer, tmp_path: Path) -> None:
         answer(call("t1"), stop="toolUse"),
         result("t1", image),
     )
-    messages = await ask(server, source)
+    messages = await ask(server, source, model="anthropic/blind")
     note = "image omitted: model does not support images)"
     assert messages[0] == ("user", "Look", f"({note}", "Nice")
     assert messages[2][1]["content"] == f"(tool {note}"

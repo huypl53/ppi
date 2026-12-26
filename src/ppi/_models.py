@@ -8,7 +8,7 @@ from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass, field, replace
 from difflib import SequenceMatcher
 from pathlib import Path
-from typing import TYPE_CHECKING, NotRequired, TypedDict, get_args
+from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, get_args
 from uuid import uuid4
 
 from ppi._http import check_address
@@ -18,7 +18,9 @@ from ppi._types import (
     AgentMessage,
     AssistantMessage,
     CompactionSettings,
+    Content,
     Cost,
+    ImageContent,
     Message,
     ModelNotFoundError,
     PpiError,
@@ -34,6 +36,8 @@ if TYPE_CHECKING:
 
 RESERVE_TOKENS = 16_384
 KEEP_RECENT_TOKENS = 20_000
+IMAGE_LENGTH = 4800
+"""How many characters an image counts as in an estimate. Copied from pi."""
 
 
 class Rates(TypedDict):
@@ -72,6 +76,8 @@ class Model:
     streams the replies."""
     reasoning: bool = True
     """Whether the model can be asked to think. A model that cannot only gets "off"."""
+    input: tuple[Literal["text", "image"], ...] = ("text",)
+    """What the model can read. One without "image" gets a note in place of each image."""
     _stream_simple: "StreamFunction | None" = field(default=None, repr=False)
     """Of the extension that does so."""
     _has_registered_address: bool = field(default=False, repr=False)
@@ -128,9 +134,9 @@ def _gpt(
     return 272_000, 128_000, _tiered(272_000, base, long)
 
 
-# Context window, output limit and prices, copied from the catalog in pi 1.11.0. Its
-# context window for GPT is the input that OpenAI bills at the normal price. The
-# models themselves accept more.
+# Context window, output limit and prices, copied from the catalog in pi 1.11.0, where
+# all of these models read images. Its context window for GPT is the input that OpenAI
+# bills at the normal price. The models themselves accept more.
 _TABLE: dict[str, dict[str, _Limits]] = {
     "anthropic": {
         "claude-fable-5-2": (1_000_000, 128_000, _rates(8, 40, 0.2, 10)),
@@ -191,6 +197,7 @@ class Models:
                     context_window=window,
                     max_tokens=limit,
                     cost=prices,
+                    input=("text", "image"),
                 )
         for name, value in configured.items():
             self._add_models(name, _object(value, f"providers.{name}"))
@@ -332,6 +339,15 @@ class Models:
                 if not isinstance(reasoning, bool):
                     raise SettingsError(f"{place}: reasoning must be true or false.")
                 model = replace(model, reasoning=reasoning)
+            if "input" in entry:
+                if entry["input"] not in (["text"], ["text", "image"]):
+                    raise SettingsError(
+                        f'{place}: input must be ["text"] or ["text", "image"].'
+                    )
+                has_images = entry["input"] == ["text", "image"]
+                model = replace(
+                    model, input=("text", "image") if has_images else ("text",)
+                )
             self._known[provider, id_] = model
 
     def _model(self, provider: str, id_: str) -> Model:
@@ -738,6 +754,7 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
 
     As in pi, only its author gets thinking back, and the IDs of tool calls are changed
     if the API would refuse them. Unlike in pi, so are the names that a model made up.
+    A model that cannot read images gets a note instead.
     """
     declared = {
         tool["name"]
@@ -749,6 +766,13 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
     is_foreign = False
     api = ""
     for message in messages:
+        if "image" not in model.input and (
+            message["role"] == "user" or message["role"] == "toolResult"
+        ):
+            what = "image" if message["role"] == "user" else "tool image"
+            note = f"({what} omitted: model does not support images)"
+            message = message.copy()
+            message["content"] = with_note(message["content"], note)
         if message["role"] == "assistant":
             author = (message["api"], message["provider"], message["model"])
             is_foreign = author != (model.api, model.provider, model.id)
@@ -774,6 +798,31 @@ def for_model(messages: list[Message], model: Model) -> list[Message]:
             message["toolCallId"] = _sent_id(id_, api, model, is_foreign)
         result.append(message)
     return result
+
+
+def with_note(content: list[Content], note: str) -> list[Content]:
+    """The content without its images. As in pi, one note stands for all in a row."""
+    result: list[Content] = []
+    for block in content:
+        if block["type"] == "image":
+            block: TextContent = {"type": "text", "text": note}
+            if result[-1:] == [block]:
+                continue
+        result.append(block)
+    return result
+
+
+def joined_text(content: list[Content]) -> str:
+    """The text of a tool's result."""
+    return "\n".join(block["text"] for block in content if block["type"] == "text")
+
+
+def images_in(content: list[Content]) -> list[ImageContent]:
+    return [block for block in content if block["type"] == "image"]
+
+
+def data_url(image: ImageContent) -> str:
+    return f"data:{image['mimeType']};base64,{image['data']}"
 
 
 def _sent_id(id_: str, api: str, model: Model, is_foreign: bool) -> str:
@@ -849,7 +898,7 @@ def input_tokens(messages: Iterable[AgentMessage]) -> int:
 
 def estimated_tokens(message: AgentMessage) -> int:
     """An estimate: four characters are about one token."""
-    tools = 0
+    tools = images = 0
     if message["role"] == "system":
         texts = [text for text in message["sections"].values() if text]
         if declared := message.get("toolsAdded"):
@@ -865,8 +914,9 @@ def estimated_tokens(message: AgentMessage) -> int:
             for block in message["content"]
         ]
     else:
-        texts = [block["text"] for block in message["content"]]
-    return tools + (sum(map(len, texts)) + 3) // 4
+        texts = [b["text"] for b in message["content"] if b["type"] == "text"]
+        images = len(images_in(message["content"]))
+    return tools + (sum(map(len, texts)) + images * IMAGE_LENGTH + 3) // 4
 
 
 def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:

@@ -25,9 +25,20 @@ from ppi._http import (
     with_arguments,
     with_block,
 )
-from ppi._models import Model, cost, count, fields, output_limit
+from ppi._models import (
+    Model,
+    cost,
+    count,
+    fields,
+    images_in,
+    joined_text,
+    output_limit,
+    with_note,
+)
 from ppi._types import (
     AssistantMessage,
+    Content,
+    ImageContent,
     Message,
     MessageStart,
     MessageUpdate,
@@ -312,6 +323,7 @@ def _to_anthropic(
     """Leave the thinking out if it is disabled: `block_binding` is not allowed then."""
     result: list[dict[str, object]] = []
     tool_results: list[dict[str, object]] = []
+    error_images: list[dict[str, object]] = []
     for message in messages:
         if message["role"] == "system":
             continue
@@ -319,22 +331,36 @@ def _to_anthropic(
             # The results of one reply belong in one message.
             if not tool_results:
                 result.append({"role": "user", "content": tool_results})
+            given = message["content"]
+            if message["isError"] and (images := images_in(given)):
+                # The API refuses them in the result of an error, so as in pi they come
+                # after all results.
+                given = with_note(given, "(image attached after the tool results)")
+                caption = (
+                    "Images from the error result of tool call "
+                    f"{message['toolCallId']} ({message['toolName']}):"
+                )
+                error_images.append({"type": "text", "text": caption})
+                error_images += map(_image, images)
             tool_results.append(
                 {
                     "type": "tool_result",
                     "tool_use_id": message["toolCallId"],
-                    "content": "\n".join(block["text"] for block in message["content"]),
+                    "content": _result(given),
                     "is_error": message["isError"],
                 }
             )
             continue
-        tool_results = []
+        tool_results += error_images
+        tool_results, error_images = [], []
         # The API rejects empty text, messages without content and unsigned thinking.
         content = []
         for block in message["content"]:
             if block["type"] == "text":
                 if block["text"].strip():
                     content.append({"type": "text", "text": block["text"]})
+            elif block["type"] == "image":
+                content.append(_image(block))
             elif block["type"] == "toolCall":
                 content.append(
                     {
@@ -356,7 +382,30 @@ def _to_anthropic(
                 )
         if content:
             result.append({"role": message["role"], "content": content})
+    tool_results += error_images
     return result
+
+
+def _result(content: list[Content]) -> str | list[dict[str, object]]:
+    """What a tool gave, as text if it is nothing else."""
+    if not images_in(content):
+        return joined_text(content)
+    # Unlike in pi, without blank text, which the API refuses.
+    blocks: list[dict[str, object]] = [
+        _image(block)
+        if block["type"] == "image"
+        else {"type": "text", "text": block["text"]}
+        for block in content
+        if block["type"] == "image" or block["text"].strip()
+    ]
+    if all(block["type"] == "image" for block in blocks):
+        blocks.insert(0, {"type": "text", "text": "(see attached image)"})
+    return blocks
+
+
+def _image(block: ImageContent) -> dict[str, object]:
+    source = {"type": "base64", "media_type": block["mimeType"], "data": block["data"]}
+    return {"type": "image", "source": source}
 
 
 NAMES = (

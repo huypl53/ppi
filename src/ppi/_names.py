@@ -18,6 +18,7 @@ _MODEL: Names = {
     "contextWindow": {},
     "maxTokens": {},
     "reasoning": {},
+    "input": {},
     "cost": {**_PRICES, "tiers": {**_PRICES, "inputTokensAbove": {}}},
 }
 NAMES: Names = {

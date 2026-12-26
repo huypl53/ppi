@@ -104,7 +104,7 @@ def results(session: AgentSession) -> list[ToolResultMessage]:
 
 
 def text(result: ToolResultMessage) -> str:
-    return "".join(block["text"] for block in result["content"])
+    return "".join(b["text"] for b in result["content"] if b["type"] == "text")
 
 
 async def test_model_calls_a_typed_function(server: FakeServer) -> None:
@@ -347,7 +347,7 @@ async def test_failing_tools_are_error_results(server: FakeServer) -> None:
         "cancelled": "it was cancelled",
         "number": "did not return a string or a valid ToolResult",
         "typo": "detials: Extra inputs are not permitted",
-        "image": "content.0.type: Input should be 'text'",
+        "image": "content.0.image.data: Field required",
         "object": "does not fit in JSON: Object of type object",
         "nan": "does not fit in JSON",
         "progress": "valid ToolResult",

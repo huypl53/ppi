@@ -52,5 +52,7 @@ async def test_the_next_change_waits_for_the_handlers_of_the_result_before(
     assert seen == ["two\n", "six\n"]
     assert Path("file.txt").read_text(encoding="utf-8") == "six\n"  # noqa: ASYNC240
     assert [
-        m["content"][0]["text"] for m in session.messages if m["role"] == "toolResult"
+        m["content"][0].get("text")
+        for m in session.messages
+        if m["role"] == "toolResult"
     ] == ["Successfully replaced 1 block(s) in file.txt."] * 2

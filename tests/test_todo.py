@@ -363,7 +363,9 @@ async def test_it_goes_on_at_most_three_times(server: FakeServer) -> None:
     assert reminders(messages) == [STOPPED] * 3
     assert len(server.requests) == 8
     assert [e["type"] for e in events].count("agent_settled") == 1
-    text = next(m for m in messages if m["role"] == "custom")["content"][0]["text"]
+    text = next(m for m in messages if m["role"] == "custom")["content"][0].get(
+        "text", ""
+    )
     assert "[ ] Fix (in_progress)\n[ ] Test\n" in text
     assert "Read" not in text
 

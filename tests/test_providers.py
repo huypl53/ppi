@@ -333,7 +333,7 @@ async def test_the_stream_function_gets_copies(server: FakeServer) -> None:
         await session.prompt("More")
         first = session.messages[1]
         assert first["role"] == "user"
-        assert first["content"][0]["text"] == "Hi"
+        assert first["content"][0].get("text") == "Hi"
     assert sent[-1] == ["<Hi>", "", "<More>"]
     server.reply(*anthropic_reply("Hello"))
     async with talk() as it:

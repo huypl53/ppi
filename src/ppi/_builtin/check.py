@@ -64,8 +64,8 @@ def extension(pi: ExtensionAPI) -> None:
             return None
         content = list(event["content"])
         # One text, as `bash` gives one, with what the change said first.
-        if content and content[-1].get("type") == "text":
-            content[-1] = {**content[-1], "text": content[-1]["text"] + added}
+        if content and (last := content[-1])["type"] == "text":
+            content[-1] = {**last, "text": last["text"] + added}
         else:
             content.append({"type": "text", "text": added})
         return {"content": content}
