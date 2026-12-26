@@ -68,6 +68,7 @@ from ppi import (
     UserMessage,
     list_sessions,
 )
+from ppi._commands import unknown
 from ppi._files import FileSearch, Found, complete_path, quoted
 from ppi.cli import as_typed, printable, session_title
 
@@ -1218,6 +1219,14 @@ class Conversation:
             # What was meant to be sent when a question came up stays in the draft. So
             # does what is for the next session.
             return
+        # Of the text as it was typed, so that a space in front makes it a message.
+        # The start of a name is enough, as `_command` decides below.
+        if not self._command(text) and (
+            why := unknown(buffer.text, self._descriptions(), self._builtin())
+        ):
+            # Not a command, and not sent either: it stays to be corrected.
+            self._show_error(why)
+            return
         buffer.append_to_history()
         buffer.reset()
         if name := self._command(text):
@@ -1232,6 +1241,12 @@ class Conversation:
             if not command.resource
         }
         self._start(self._session.prompt(text, streaming_behavior=behavior), is_command)
+
+    def _builtin(self) -> list[str]:
+        """The built-in extensions that are on, as `builtin:name`."""
+        return [
+            name for name in self._session.extensions if name.startswith("builtin:")
+        ]
 
     def _start(
         self, work: Coroutine[None, None, object], is_command: bool = False

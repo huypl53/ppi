@@ -5,6 +5,7 @@ First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one promp
 ## In a conversation
 
 - `/help` lists the commands and keys, also those of extensions, skills and prompt templates. `/quit` leaves.
+- A word that looks like a command and is none is not sent, and stays in the editor to be corrected: `/trace` without `builtin:trace` says how to turn it on, `/modle` names `/model`, and anything else points to `/help`. A path such as `/tmp/x.py is broken` is a message as before. To send a text that looks like a command anyway, start it with a space.
 - While the agent works, Enter sends a message that steers it, and Alt-Enter one that waits until it is done.
 - Ctrl-C stops the agent and gives you back those of your messages that it has not been sent yet.
 - `/model provider/model` uses another model from the next request on. After `/model `, a menu offers the known models that have every part you type in their name: `/model son anth` finds Claude Sonnet, and Tab takes the first. `/model` alone lists them and asks for one. Both show the context window and the prices per million tokens, if known, and which models lack an API key.

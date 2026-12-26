@@ -326,16 +326,16 @@ def test_command_that_comes_back_opens_no_menu(server: FakeServer) -> None:
     with opened() as window:
         window.send("Go")
         window.wait("Hel")
-        # Not a command, so it is queued.
-        window.send("/mod haiku")
-        window.wait("Steering: /mod haiku")
+        # A message about a path, so it is queued.
+        window.send("/tmp/mod haiku")
+        window.wait("Steering: /tmp/mod haiku")
         window.type("/model haik")
         window.wait(lambda _: len(menu(window)) >= 1)
         window.type(CTRL_C)
         window.wait("Interrupted.")
         shown = window.wait_until_idle()
         assert shown.rpartition("\n> ")[2].split("\n")[:-1] == [
-            "/mod haiku",
+            "/tmp/mod haiku",
             "",
             "/model haik",
         ]
