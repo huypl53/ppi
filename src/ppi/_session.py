@@ -813,11 +813,20 @@ class AgentSession:
         `prompt` runs them. Those of extensions win over others of the same name.
         """
         commands = {
-            name: info for name, (info, _) in self._extensions.commands().items()
+            name: info for name, (info, *_) in self._extensions.commands().items()
         }
         for name, description, resource in self._resources.guidance.commands():
             commands.setdefault(name, CommandInfo(name, description, None, resource))
         return list(commands.values())
+
+    async def complete_command(self, name: str, typed: str) -> dict[str, str]:
+        """What the extension of a command offers to follow its name, with descriptions.
+
+        `typed` is what follows it now, and each text would replace all of that. Cancel
+        this once the user types on. Without `completions`, and if they fail, it is empty.
+        `on_extension_error` is told of the first failure of each command.
+        """
+        return await self._extensions.complete(name, typed)
 
     @property
     def warnings(self) -> list[str]:

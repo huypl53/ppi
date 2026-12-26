@@ -13,6 +13,7 @@ from ppi._custom import StreamFunction, StreamRequest
 from ppi._extensions import (
     CommandHandler,
     CommandInfo,
+    CompletionFunction,
     EventBus,
     Extension,
     ExtensionAPI,
@@ -152,6 +153,7 @@ __all__ = [
     "PriceTier",
     "Rates",
     "CommandHandler",
+    "CompletionFunction",
     "FlagChooser",
     "Flags",
     "Handler",

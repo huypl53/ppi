@@ -93,6 +93,11 @@ if TYPE_CHECKING:
 
 type Handler[E, R] = Callable[[E, ExtensionContext], Awaitable[R | None] | R | None]
 type CommandHandler = Callable[[str, CommandContext], Awaitable[object] | object]
+type CompletionFunction = Callable[
+    [str],
+    Awaitable[dict[str, str] | list[str] | None] | dict[str, str] | list[str] | None,
+]
+"""See `completions` of `ExtensionAPI.register_command`."""
 type Extension = Callable[["ExtensionAPI"], Awaitable[None] | None]
 type Notice = (
     SessionStartEvent
@@ -277,8 +282,10 @@ class ExtensionAPI:
         """The providers to add once it has loaded. None after that."""
         self._tools: dict[str, RegisteredTool] = {}
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
-        self._commands: dict[str, tuple[CommandHandler, str]] = {}
-        """By name, what each one runs, and its description."""
+        self._commands: dict[
+            str, tuple[CommandHandler, str, CompletionFunction | None]
+        ] = {}
+        """By name, what each one runs, its description, and what completes it."""
         self._flags: dict[str, FlagInfo] = {}
 
     @overload
@@ -617,7 +624,12 @@ class ExtensionAPI:
         return register
 
     def register_command[F: CommandHandler](
-        self, name: str, /, *, description: str | None = None
+        self,
+        name: str,
+        /,
+        *,
+        description: str | None = None,
+        completions: CompletionFunction | None = None,
     ) -> Callable[[F], F]:
         """Decorate a function that runs when the user types `/name`.
 
@@ -630,6 +642,12 @@ class ExtensionAPI:
         interrupted or the session closes. A function that is not async runs on the event
         loop, so it must be quick. An error is reported.
 
+        `completions` offers what can follow the name while the user types. It gets what
+        is there so far, and returns a list of texts, or a dict with a description for
+        each. As in pi, it chooses those that fit, and the chosen one replaces all that
+        follows the name. It is called at every key, so it must be quick or async. An
+        async one is cancelled when the user types on. Only its first error is reported.
+
         As in pi, all commands stay if extensions use the same name: they become `/name:1`,
         `/name:2` and so on, in the order in which the extensions were loaded. One of a
         built-in extension is left out instead. In a conversation, the commands of ppi
@@ -640,6 +658,11 @@ class ExtensionAPI:
                 f"{name!r} cannot be the name of a command. Use letters, digits, "
                 "underscores, dashes, dots and colons, without the slash."
             )
+        if completions is not None and not callable(completions):
+            raise TypeError(
+                f'The completions of command "{name}" must be a function, not '
+                f"{completions!r}"
+            )
 
         def register(function: F) -> F:
             if not callable(function):
@@ -647,7 +670,7 @@ class ExtensionAPI:
             text = description
             if text is None:
                 text, *_ = (inspect.getdoc(function) or "").split("\n")
-            self._commands[name] = function, " ".join(text.split())
+            self._commands[name] = function, " ".join(text.split()), completions
             return function
 
         return register
@@ -999,6 +1022,8 @@ class ExtensionHost:
         ] = {}
         self._tasks: dict[asyncio.Task[Any], ExtensionAPI | None] = {}
         self._closed = False
+        self._cannot_complete: set[str] = set()
+        """The commands whose `completions` have failed, which is reported once."""
         self._modules: list[str] = []
         self.failed: ExtensionError | None = None
         """Of the first extension that could not be loaded."""
@@ -1234,7 +1259,9 @@ class ExtensionHost:
             if name in flags and isinstance(value, flags[name].type)
         }
 
-    def commands(self) -> dict[str, tuple[CommandInfo, CommandHandler]]:
+    def commands(
+        self,
+    ) -> dict[str, tuple[CommandInfo, CommandHandler, CompletionFunction | None]]:
         """By the name that runs them. Names are made unique as in pi.
 
         One of a built-in extension is left out if another extension has the name.
@@ -1251,25 +1278,54 @@ class ExtensionHost:
             for name, command in list(api._commands.items())
             if api._source is not None or name not in taken
         ]
-        shared = Counter(name for _, name, _, _ in found)
-        commands: dict[str, tuple[CommandInfo, CommandHandler]] = {}
-        for extension, name, handler, description in found:
+        shared = Counter(name for _, name, *_ in found)
+        commands: dict[
+            str, tuple[CommandInfo, CommandHandler, CompletionFunction | None]
+        ] = {}
+        for extension, name, handler, description, completions in found:
             unique = f"{name}:1" if shared[name] > 1 else name
             for number in itertools.count(2):
                 if unique not in commands:
                     break
                 unique = f"{name}:{number}"
-            commands[unique] = CommandInfo(unique, description, extension), handler
+            info = CommandInfo(unique, description, extension)
+            commands[unique] = info, handler, completions
         return commands
 
     async def run_command(self, name: str, arguments: str, ctx: CommandContext) -> None:
-        info, handler = self.commands()[name]
+        info, handler, _ = self.commands()[name]
         extension = info.extension or ""
         with _audit.acting({"extension": extension, "command": name}):
             try:
                 await _call(handler, arguments, owned(ctx, extension))
             except Exception as error:  # noqa: BLE001
                 self.report(extension, f"command /{name}", error, is_handler=True)
+
+    async def complete(self, name: str, typed: str) -> dict[str, str]:
+        if name not in (commands := self.commands()):
+            return {}
+        info, _, completions = commands[name]
+        if not completions:
+            return {}
+        extension = info.extension or ""
+
+        async def work() -> dict[str, str]:
+            with _audit.acting({"extension": extension, "command": name}):
+                try:
+                    return _texts_to_offer(await _call(completions, typed))
+                except Exception as error:  # noqa: BLE001
+                    if name not in self._cannot_complete:
+                        self._cannot_complete.add(name)
+                        self.report(extension, f"completions of /{name}", error)
+                    return {}
+
+        task = self.start(None, work())
+        try:
+            # Does not wait for a function that goes on although it is cancelled.
+            await asyncio.wait([task])
+        finally:
+            task.cancel()
+        return {} if task.cancelled() else task.result()
 
     def handles(self, event: str) -> bool:
         return bool(self._handlers(event))
@@ -1571,6 +1627,25 @@ def _checked[T](adapter: TypeAdapter[T], value: object) -> T:
             f"it did not return what it should: {'; '.join(problems(error)[:3])}"
         ) from None
     return _fitting(cast(T, value), "What it returns")
+
+
+def _texts_to_offer(found: object) -> dict[str, str]:
+    """What `completions` returned, each text with its description."""
+    if found is None:
+        return {}
+    if isinstance(found, dict):
+        parts = [part for pair in found.items() for part in pair]
+    else:
+        parts = found if isinstance(found, list) else [found]
+    for part in parts:
+        if not isinstance(part, str) or part is found:
+            raise TypeError(
+                "it must return a list of texts, or a dict with a description for each "
+                f"text, but it gave {part!r:.200}"
+            )
+    return cast(
+        dict[str, str], found if isinstance(found, dict) else dict.fromkeys(parts, "")
+    )
 
 
 def owned[C: ExtensionContext](ctx: C, extension: str) -> C:

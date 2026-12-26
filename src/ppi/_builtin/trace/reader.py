@@ -66,6 +66,29 @@ def read_trace(path: Path) -> bytes:
     return json.dumps(to_trace(path)).encode()
 
 
+def first_message(path: Path) -> tuple[str, str]:
+    """The ID of a session and what the user said first.
+
+    It reads no further than that, because a file can be large. Raises a ValueError if it
+    is no session.
+    """
+    id_ = None
+    with path.open(encoding="utf-8") as lines:
+        for line in lines:
+            entry = _dict(json.loads(line))
+            if id_ is None:
+                if entry.get("type") != "session":
+                    break
+                id_ = str(entry.get("id"))
+            message = _dict(entry.get("message"))
+            if message.get("role") == "user":
+                texts = [block.get("text") for block in _blocks(message.get("content"))]
+                return id_, "\n".join(text for text in texts if isinstance(text, str))
+    if id_ is None:
+        raise ValueError(f"{path} is not a session")
+    return id_, "(no messages)"
+
+
 def to_trace(path: Path) -> Trace:
     warnings: list[str] = []
     header: Json = {}

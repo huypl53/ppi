@@ -175,6 +175,18 @@ A `path` is as the model wrote it: absolute, starting with `~/`, or relative to 
 - `ctx.has_ui` tells whether a user is present, for example to give another reason.
 - Say in the question what it is about, for example with the whole command: other output waits while a dialog is open. One is open at a time, and the others wait for their turn. Keys count as the answer only once the user has stopped typing for half a second, and until then they go into the draft of the message. Use `asyncio.timeout()` to stop waiting.
 - A command gets the rest of the line as one string. It runs at once, also while the agent works, and Ctrl-C stops it. The name ends at the first space, and a text that does not begin with the name of a command goes to the model. If extensions use the same name, all their commands stay, as `/push:1` and `/push:2`. In a conversation, `/help`, `/reload` and the other commands of `ppi` win over one of the same name, and `ppi` says so.
+- A command can offer what may follow its name, with `completions`. The function gets what is typed there so far, and returns a list of texts, or a dict with a description for each:
+
+  ```python
+  def branches(typed: str) -> dict[str, str]:
+      found = {"dev": "For you", "main": "For all"}
+      return {name: found[name] for name in found if name.startswith(typed)}
+
+  @pi.register_command("push", completions=branches)
+  ```
+
+  The terminal shows them all in a menu, so the function chooses what fits. The chosen text replaces everything after the name. If there is none, Tab completes a path as elsewhere.
+- `completions` is called at every key. One that is not `async` runs on the event loop and holds up the whole terminal, so it must be quick: use an `async` one for what takes time, with `asyncio.to_thread` to read many files. Typing goes on meanwhile, and the call is cancelled when more is typed. An error, also for a result that is not made of texts, is reported once until the next `/reload`. An application gets the texts with `await session.complete_command("push", "de")`.
 - `ppi -p "/push dev"` runs a command as well, and then waits for the agent if the command started it. A command fails by raising an exception, and the exit status is then 1.
 - Flags are read once all extensions have loaded, so their values are there from `session_start` on. `ppi --help`, together with your `-e` options, lists them. A flag that no extension has is an error. Write a value that begins with a dash as `--remote=-x`: in `--remote -e.py`, `ppi` takes `-e.py` for its own option and runs that file, because it does not know the flag before the extensions have loaded. A session does not remember them.
 

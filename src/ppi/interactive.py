@@ -793,6 +793,8 @@ class Conversation:
         """Whether the user wrote the draft as it is. One from the history or that was
         given back gets no menu, which would take the next Up or Down."""
         self._before_key = self._draft()
+        self._completing: asyncio.Task[None] | None = None
+        """Asks an extension what can follow its command."""
         self._search: FileSearch | None = None
         self._files: _Files | None = None
         self._menu_note = ""
@@ -976,6 +978,8 @@ class Conversation:
                 # already there.
                 buffer.complete_state = CompletionState(Document(buffer.text), found)
                 buffer.go_to_completion(0)
+            elif self._names_other_command():
+                self._look_up_arguments(is_asked=True)
             elif path := self._path():
                 self._look_up(path, is_asked=True)
 
@@ -1054,6 +1058,8 @@ class Conversation:
         if (before, was_at) == (text, is_at) or buffer.complete_state:
             return
         self._is_edited = was_at == is_at
+        if self._completing:
+            self._completing.cancel()
         path = self._path()
         if path and path.is_search:
             # What was pasted opens no menu, because Enter would choose from it.
@@ -1063,8 +1069,39 @@ class Conversation:
         if self._search:
             self._search.stop()
             self._search = None
-        if self._is_edited and text:
+        if self._is_edited and self._names_other_command():
+            self._look_up_arguments()
+        elif self._is_edited and text:
             buffer.start_completion()
+
+    def _names_other_command(self) -> bool:
+        """Whether the draft has a name that is not one of ours, and what follows it."""
+        name, space, _ = self._editor.text.partition(" ")
+        return bool(space) and name.startswith("/") and name not in self.commands
+
+    def _look_up_arguments(self, is_asked: bool = False) -> None:
+        """Offer what the extension of the command says, once it does.
+
+        If the user has asked with Tab, take the first, or else complete a path.
+        """
+        text = self._editor.text
+        name, _, typed = text.partition(" ")
+
+        async def offer() -> None:
+            found = await self._session.complete_command(name[1:], typed)
+            draft = Document(text)
+            options = _Options(found, len(typed))
+            state = self._open_menu(
+                draft, [*options.get_completions(draft, CompleteEvent())]
+            )
+            if is_asked and state:
+                self._editor.buffer.go_to_completion(0)
+            elif is_asked and self._editor.text == text and (path := self._path()):
+                self._look_up(path, is_asked=True)
+
+        if self._completing:
+            self._completing.cancel()
+        self._completing = self._app.create_background_task(offer())
 
     def _path(self) -> _Path | None:
         """What the user types of a path, if the cursor is in or after a word."""

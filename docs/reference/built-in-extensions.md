@@ -90,6 +90,7 @@ When a job ends, the model gets a message with its number, its exit code and its
 | `ppi -p /trace` | a list of all sessions, latest first |
 | `ppi -p "/trace 0199c3f2"` | the same page without a conversation, until you press Ctrl-C |
 
+- After `/trace `, a menu offers the 20 latest sessions of all directories, with their time and first message. Type the start of an ID to find an older one, unless you have renamed its file.
 - The page only reads the file. It loads nothing from the internet.
 - **Who has the address can read the session**, with all that the agent has read. Only programs on your computer can reach it, and it has a random part that they would have to know.
 - A message appears once it is complete, because the file has it only then. A page that you cannot see asks for nothing until you come back to it.
@@ -137,7 +138,7 @@ Its limits: a file that `bash` changes is not checked, nor is one changed by a s
 
 A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than these two, or a thinking level that does not exist, is an error that names the preset.
 
-- `/preset strong` switches to a preset from the next request on. The session records the model and the level as it does for `/model`, and names `builtin:presets` in the [audit](audit.md). `/preset` lists them and marks the one in use with a `*`.
+- `/preset strong` switches to a preset from the next request on. The session records the model and the level as it does for `/model`, and names `builtin:presets` in the [audit](audit.md). `/preset` lists them and marks the one in use with a `*`, and after `/preset ` a menu offers those that have what you type in their name.
 - `ppi --preset cheap` starts with one. The first request already has its model and level.
 - A name that is not in the settings is an error that lists the ones that are, and nothing changes.
 - A preset whose model is unknown is named in an error at the start, and **no request goes out** until you fix it, also when you did not choose that preset: repair the settings and `/reload`. A provider that takes any model name, such as an OpenAI-compatible endpoint, knows every model as far as `ppi` can tell, so the server's error tells you then.

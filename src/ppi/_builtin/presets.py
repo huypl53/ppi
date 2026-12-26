@@ -149,7 +149,15 @@ def extension(pi: ExtensionAPI) -> None:
         if broken:
             ctx.abort()
 
-    @pi.register_command(FLAG)
+    def complete(typed: str) -> dict[str, str]:
+        parts = typed.casefold().split()
+        return {
+            name: f"{model}, thinking {level}"
+            for name, (model, level) in presets.items()
+            if all(part in name.casefold() for part in parts)
+        }
+
+    @pi.register_command(FLAG, completions=complete)
     def preset(arguments: str, ctx: ExtensionContext) -> None:
         """Switch the model and thinking level together, as a preset in the settings"""
         name = arguments.strip()
