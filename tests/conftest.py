@@ -9,7 +9,7 @@ from real_pi import VERSION, find_pi, run_pi
 
 @pytest.fixture(autouse=True)
 def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeServer]:
-    """Autouse, so that no test can reach a real provider, key or home."""
+    """Autouse, so that no test can reach a real provider, key, home or browser."""
     home, project, temp = (tmp_path / name for name in ("home", "project", "temp"))
     home.mkdir()
     project.mkdir()
@@ -21,6 +21,8 @@ def server(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> Iterator[FakeServ
     fake = FakeServer()
     monkeypatch.setenv("HOME", str(home))
     monkeypatch.setenv("NO_PROXY", "*")
+    # `/trace` opens one. A `ppi` process fails to, without a word.
+    monkeypatch.setenv("BROWSER", "/nonexistent %s &")
     monkeypatch.setenv("ANTHROPIC_API_KEY", "dummy-key")
     monkeypatch.setenv("ANTHROPIC_BASE_URL", fake.url)
     monkeypatch.delenv("OPENAI_API_KEY", raising=False)

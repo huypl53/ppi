@@ -42,7 +42,7 @@ cd "$tree"
 for _ in 1 2 3; do
   # The largest session, because the worker's own tests may leave newer ones.
   session=$(find "$home/.ppi/sessions" -path "*ppi-round-$n--/*.jsonl" -exec ls -S {} + 2>/dev/null | head -1 || true)
-  env -u TMUX HOME="$home" TMUX_TMPDIR="$home/tmux" UV_CACHE_DIR="$cache" GIT_CONFIG_GLOBAL="$HOME/.gitconfig" \
+  env -u TMUX BROWSER="/nonexistent %s &" HOME="$home" TMUX_TMPDIR="$home/tmux" UV_CACHE_DIR="$cache" GIT_CONFIG_GLOBAL="$HOME/.gitconfig" \
     sandbox-exec -D TREE="$tree" -D GIT="$main/.git" -D HOME="$home" -D CACHE="$cache" -D TMUX="/private/tmp/tmux-$(id -u)" -p "$profile" \
     ppi -p ${session:+--session "$session"} --model "proxy/$model" --thinking low \
     --append-system-prompt "$rules" "$text" < /dev/null | tee "$out" || true

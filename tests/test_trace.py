@@ -44,10 +44,8 @@ class Browser:
 
 @pytest.fixture(autouse=True)
 def browser(monkeypatch: pytest.MonkeyPatch) -> Browser:
-    """No test may start a real one. A `ppi` process fails to, without a word."""
     browser = Browser()
     monkeypatch.setattr(webbrowser, "get", lambda: browser)
-    monkeypatch.setenv("BROWSER", "/nonexistent %s &")
     return browser
 
 
