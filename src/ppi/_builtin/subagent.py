@@ -15,6 +15,7 @@ from pydantic import Field
 
 from ppi import (
     AgentEvent,
+    AgentMessage,
     AgentSession,
     AssistantMessage,
     CommandContext,
@@ -200,6 +201,7 @@ class Voice(UserInterface):
     def __init__(self, user: UserInterface, label: str) -> None:
         self._user = user
         self._prefix = f"[sub-agent {label}] "
+        self.has_user = user.has_user
 
     def notify(
         self, message: str, type: Literal["info", "warning", "error"] = "info"
@@ -236,6 +238,21 @@ def cause_of(error: BaseException) -> str:
     return cut(str(error) or type(error).__name__, MAX_CAUSE)
 
 
+def refusal(messages: Sequence[AgentMessage]) -> str:
+    """Why the last call of an aborted run was blocked, if so: such as by the loop guard."""
+    for message in reversed(messages[:-1]):
+        if message["role"] == "assistant":
+            break
+        # A call that has run has a duration.
+        if message["role"] != "toolResult" or "durationMs" in message:
+            continue
+        text = "".join(b["text"] for b in message["content"] if b["type"] == "text")
+        # That is a call beside it, which the end of the run has stopped.
+        if text != "Operation aborted":
+            return f" Its last call was blocked: {cut(text, MAX_CAUSE)}"
+    return ""
+
+
 def outcome(
     work: asyncio.Task[None],
     child: AgentSession | None,
@@ -249,7 +266,8 @@ def outcome(
     if not answer:
         return "error", "An extension took care of the task, so there is no answer."
     if answer["stopReason"] == "aborted":
-        return "aborted", "An extension stopped it."
+        why = refusal(child.messages) if child else ""
+        return "aborted", f"An extension stopped it.{why}"
     if answer["stopReason"] == "error":
         return "error", cut(
             answer.get("errorMessage", "The request failed."), MAX_CAUSE
@@ -528,7 +546,7 @@ def extension(pi: ExtensionAPI) -> None:
                         thinking_level=chosen.thinking,
                         tools=tools,
                         append_system_prompt=f"{ROLE}\n\n{chosen.instructions}".rstrip(),
-                        ui=user if ctx.has_ui else None,
+                        ui=user,
                     )
                 except (Exception, asyncio.CancelledError) as error:
                     # Its extensions may have done something already, and no other file

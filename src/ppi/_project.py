@@ -203,7 +203,7 @@ class Resources:
             guidance.load_instructions(user, Path(project), is_approved=True)
 
     def for_child(self, extensions: Sequence[Source]) -> "Resources":
-        """The same for a child session, with these extensions and no built-in ones."""
+        """The same for a child session, with these extensions, and none by the settings."""
         found = self._found
         settings = {key: found[key] for key in found if key != "extensions"}
         child = Resources(self._cwd, settings, extensions, (), False, self.is_trusted)

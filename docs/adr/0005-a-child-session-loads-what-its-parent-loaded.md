@@ -12,7 +12,7 @@ The same code can still do less. So there is no child session if an extension di
 
 Its tools can only be a part of the tools that are active in the parent. A child cannot have children, and ends with its parent, because its dialogs and its gates rely on it.
 
-Built-in extensions are left out. So none of them needs to know whether it runs in a child session. Sub-agents get neither the todo list nor sub-agents of their own, and hiding only the tools would leave the event handlers.
+Of the built-in extensions, a child session gets those that serve the work: `check`, `loop_guard` and `fallback`, if the parent has loaded them, however they were turned on. The user wants them for the work, and a sub-agent does a part of it. The comparison counts for them as for any other. The rest belong to the conversation with the user and are left out. So none of those needs to know whether it runs in a child session. Sub-agents get neither the todo list nor sub-agents of their own, and hiding only the tools would leave the event handlers. The three are named in the code, so a new built-in extension stays out until somebody decides otherwise. `presets` stays out because its mode is state of the parent.
 
 ## Considered Options
 
@@ -27,6 +27,6 @@ Built-in extensions are left out. So none of them needs to know whether it runs 
 
 The parent and a child session have the same time to stop, so the parent would give up first, and a file could still change after that. So, while a tool, a handler or a command still runs, it waits for all its child sessions that are already stopping, also those that are only being created. It does not ask which of them the tool uses: a tool can keep one for later calls, and the wait is limited anyway. These limit their time themselves, and the parent has a limit of its own. After a second interrupt it waits only until their run or creation is over, which takes longer than usual only if a change to a file has begun.
 
-An extension that registers handlers or replaces tools later, for example in a command, prevents child sessions until the next reload. The comparison counts handlers and does not look into them: one that has only remembered that a mode is on is not noticed, and has to pass that on itself. What an extension reads from other files, or imports by other means than `import` and `importlib.import_module`, is read again. The comparison is made when the child session starts and reloads, so what the parent registers after that does not count.
+An extension that registers handlers or replaces tools later, for example in a command, prevents child sessions until the next reload. The comparison counts handlers and does not look into them: one that has only remembered that a mode is on is not noticed, and has to pass that on itself. What an extension reads from other files, or imports by other means than `import` and `importlib.import_module`, is read again. The comparison is made when the child session starts and reloads, so what the parent registers after that does not count. It looks at the provider of the first model only, and not at one that `fallback` or another extension switches to later.
 
-A built-in extension must not be a permission gate, or it would be missing in child sessions.
+A built-in extension that child sessions do not get must not be a permission gate, or it would be missing there.

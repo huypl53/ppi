@@ -1267,8 +1267,8 @@ class AgentSession:
         It gets the directory, the settings, the approval of the project, the values of
         flags, the instructions, skills and prompt templates, and new instances of the extensions, all as this session loaded them last.
         The code of extensions from files is the one that this session runs, whatever is
-        on disk by now. Built-in extensions are left out, and a child session cannot have
-        children.
+        on disk by now. Of the built-in extensions it only gets `check`, `loop_guard` and
+        `fallback`, if they are on here. A child session cannot have children.
 
         One of the extensions may be a permission gate. So this raises an ExtensionError if
         one does not load or fails in `session_start`, and a PpiError if one did not load

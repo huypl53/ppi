@@ -45,7 +45,7 @@ A Markdown file that describes a kind of **Sub-agent**: its name, when to use it
 _Avoid_: Profile, persona, role
 
 **Child Session**:
-A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, except the **Built-in Extensions**, and a conversation of its own. A **Sub-agent** works in one.
+A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, but of the **Built-in Extensions** only `check`, `loop_guard` and `fallback`, and a conversation of its own. A **Sub-agent** works in one.
 _Avoid_: Fork, subsession, nested session
 
 **Package**:

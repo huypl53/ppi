@@ -35,7 +35,7 @@ What the child session gets from its parent:
 | --- | --- |
 | Directory, settings, Project Trust, values of flags | The same. |
 | Instructions, skills, prompt templates | Those that the parent has loaded, also if a file was edited since. As always, the model is told of skills only if it has `read` or `bash`, and reads the file of a skill when it needs it. |
-| Extensions | New instances of those that the parent has loaded, also of packages, but not the built-in ones. They run the code that the parent runs, also if a file was edited or deleted since. |
+| Extensions | New instances of those that the parent has loaded, also of packages. Of the [built-in ones](built-in-extensions.md), these are `check`, `loop_guard` and `fallback`. The others belong to the conversation with the user and stay out. The new instances run the code that the parent runs, also if a file was edited or deleted since. |
 | Tools | Those that are active in the parent, or fewer with `tools`. |
 | Model and thinking level | The same, unless you pass others. |
 | User | None, so dialogs give no answer. Pass `ctx.ui`, or a `UserInterface` of your own that calls it and says who asks. Status texts of a child session are never shown: they would replace those of the parent, so show its progress yourself. |
@@ -58,4 +58,5 @@ What an extension only remembers is not compared, and a new instance does not kn
 - `prompt` runs commands of extensions, skills and prompt templates, as always. So do not pass on a text of the model that begins with a slash.
 - Close it after use. The parent does so at the latest when it closes or reloads, and `create_child_session` raises a `SessionClosedError` if that happens before the child session is ready. Ctrl-C stops only the parent, so watch `ctx.signal` as above. For a child session that outlives the tool that made it, handle the event `interrupt`, which also comes when no prompt runs. If a child session is still stopping or being created then, the parent gives its tools, handlers and commands more time, up to eight seconds after the usual two, so that no file changes after that. A second Ctrl-C hurries both.
 - A `sequential` tool waits only for the other calls of the same reply. A child session has replies of its own, so the tool can run there at the same time as in the parent or in another child session. If that must not happen, lock a file in the tool.
+- With `fallback`, the child session can end with another model than it began with: `child.model` is the one that finished, and that of the parent stays. If `loop_guard` stops it, the last message has the stopReason `aborted`, and the result before that has the reason.
 - A child session cannot have child sessions.

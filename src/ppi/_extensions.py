@@ -274,6 +274,7 @@ class ExtensionAPI:
         """What the session records of it, once it has loaded."""
         self._source: Source | None = None
         """What to load for a child session. None if that gets no such extension."""
+        self._is_builtin = False
         self._imported: Imported | None = None
         """For one from a file."""
         self._has_failed = False
@@ -867,9 +868,9 @@ class ExtensionAPI:
     ) -> "AgentSession":
         """Create a session for a part of the work. `AgentSession` has the details.
 
-        It has new instances of all extensions except the built-in ones, so that a
-        permission gate works there as well. It is not created if one does not load or
-        start, or does less than here.
+        It has new instances of all extensions, so that a permission gate works there as
+        well. Of the built-in ones it only gets `check`, `loop_guard` and `fallback`. It is
+        not created if one does not load or start, or does less than here.
         """
         return await self._session.create_child_session(
             session_dir=session_dir,
@@ -1005,6 +1006,10 @@ _DECIDING = (
 _ADDS_TO_BASH = "builtin:background"
 """Its `bash` runs a command as that of ppi does, so a child session may have that one."""
 
+_IN_CHILDREN = ("builtin:check", "builtin:loop_guard", "builtin:fallback")
+"""The built-in extensions that child sessions get: those that serve the work, and not the
+conversation with the user."""
+
 
 class ExtensionHost:
     def __init__(
@@ -1128,7 +1133,9 @@ class ExtensionHost:
             code = _audit.code_of(source)
             name = f"{getattr(code, '__module__', '')}.{code.__qualname__}"
         api = ExtensionAPI(self, name)
-        api._source = None if is_builtin(source) else source
+        api._is_builtin = is_builtin(source)
+        if not api._is_builtin or name in _IN_CHILDREN:
+            api._source = source
         origin: Imported | EntryPoint | Extension
         try:
             # Tasks that it starts now inherit this.
@@ -1207,15 +1214,15 @@ class ExtensionHost:
         ours, theirs = self._owners(), child._owners()
         for name in tools:
             owner, other = ours.get(name), theirs.get(name)
-            if owner and owner._source is None and owner._name == _ADDS_TO_BASH:
+            if owner and owner._is_builtin and owner._name == _ADDS_TO_BASH:
                 owner = None
             if other is not copies.get(owner, owner):
                 raise PpiError(
                     f'The tool "{name}" is that of {_described(owner)} in the parent, '
                     f"but that of {_described(other)} in the child session. An extension "
                     "must register its tools each time its function is called, and a "
-                    "child session has no built-in extensions. Repair it and then "
-                    "/reload, or leave the tool out with `tools`."
+                    "child session has no tools of built-in extensions. Repair it and "
+                    "then /reload, or leave the tool out with `tools`."
                 )
 
     def _owners(self) -> dict[str, ExtensionAPI]:
@@ -1269,14 +1276,14 @@ class ExtensionHost:
         taken = {
             name
             for api in self._loaded
-            if api._source is not None
+            if not api._is_builtin
             for name in api._commands
         }
         found = [
             (api._name, name, *command)
             for api in self._loaded
             for name, command in list(api._commands.items())
-            if api._source is not None or name not in taken
+            if not api._is_builtin or name not in taken
         ]
         shared = Counter(name for _, name, *_ in found)
         commands: dict[
