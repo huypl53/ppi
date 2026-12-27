@@ -24,6 +24,7 @@ _MODEL: Names = {
 NAMES: Names = {
     "defaultProvider": {},
     "defaultModel": {},
+    "httpIdleTimeoutMs": {},
     "extensions": {},
     "providers": {ANY: {"baseUrl": {}, "apiKey": {}, "api": {}, "models": _MODEL}},
     "compaction": {**_COMPACTION, "enabled": {}, "modelOverrides": {ANY: _COMPACTION}},

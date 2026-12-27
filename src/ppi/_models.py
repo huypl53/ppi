@@ -36,6 +36,7 @@ if TYPE_CHECKING:
 
 RESERVE_TOKENS = 16_384
 KEEP_RECENT_TOKENS = 20_000
+IDLE_TIMEOUT_MS = 300_000
 IMAGE_LENGTH = 4800
 """How many characters an image counts as in an estimate. Copied from pi."""
 
@@ -124,6 +125,29 @@ class _Retry(TypedDict, total=False):
     maxRetries: int
     baseDelayMs: int
     maxAgentDelayMs: int
+
+
+def idle_seconds(value: object) -> float | None:
+    """`httpIdleTimeoutMs` as seconds, or None if it is off. As in pi's
+    `parseHttpIdleTimeoutMs`: a number, zero or more, that rounds down; `"disabled"`,
+    case-insensitive and trimmed, is off; a number as text is read; anything else, also
+    an empty text, is a `SettingsError` that names the setting. It is not a limit on
+    the whole answer, only on the time without any byte.
+    """
+    name = 'httpIdleTimeoutMs must be a number of milliseconds, zero or more, or "disabled"'
+    if isinstance(value, str):
+        text = value.strip()
+        if text.lower() == "disabled":
+            return None
+        try:
+            value = float(text)
+        except ValueError:
+            raise SettingsError(f"{name}, not {text!r}.") from None
+    if isinstance(value, bool) or not isinstance(value, int | float):
+        raise SettingsError(f"{name}.")
+    if not math.isfinite(value) or value < 0:
+        raise SettingsError(f"{name}, not {value!r}.")
+    return math.floor(value) / 1000 or None
 
 
 def _gpt(
@@ -216,6 +240,9 @@ class Models:
             for name, value in overrides.items()
         }
         self.retry = _retry(self._settings.get("retry", {}))
+        self.idle_seconds = idle_seconds(
+            self._settings.get("httpIdleTimeoutMs", IDLE_TIMEOUT_MS)
+        )
 
     def registration(
         self,

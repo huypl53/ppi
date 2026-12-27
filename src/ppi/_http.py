@@ -312,8 +312,13 @@ def explain(
     address: str,
     key: str,
     key_variable: str | None,
+    idle: float | None = None,
 ) -> str:
-    """`address` is what to check, or empty if ppi does not know the address."""
+    """`address` is what to check, or empty if ppi does not know the address.
+
+    `idle` is `httpIdleTimeoutMs` in seconds, or None if it is off: a read timeout then
+    says that the provider sent nothing for that long.
+    """
     if isinstance(error, ProviderError):
         text = error.words + quote(error.quoted, key)
         match error.kind:
@@ -344,6 +349,13 @@ def explain(
                 return text
         return f"{text.rstrip().removesuffix('.')}. {advice}"
     if isinstance(error, httpx.HTTPError | httpx.InvalidURL):
+        if isinstance(error, httpx.ReadTimeout) and idle is not None:
+            return (
+                f"{provider} sent nothing for {idle:g} seconds. The connection may have "
+                "been lost without either side being told, such as after a sleep. If this "
+                "model thinks for that long before it answers, raise httpIdleTimeoutMs in "
+                "the settings."
+            )
         detail = quote(error, key) or type(error).__name__
         if isinstance(error, httpx.ProxyError):
             return f"The request to {provider} failed: {detail}. {PROXY_ADVICE}"

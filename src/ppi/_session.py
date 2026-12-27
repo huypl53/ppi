@@ -165,6 +165,20 @@ CHANGE_SECONDS = 5.0
 CLOSE_SECONDS = GRACE_SECONDS + 1.0
 """How much longer still a child session may take to end, with its `session_shutdown`."""
 
+CONNECT_SECONDS = 10.0
+"""How long a connection to a provider may take, whatever `httpIdleTimeoutMs` says."""
+
+WRITE_SECONDS = 600.0
+"""How long sending the request, and a place in the pool, may take, as before."""
+
+
+def http_timeout(idle: float | None) -> httpx.Timeout:
+    """The timeouts of a request: ten seconds to connect, and `idle` without any byte.
+
+    `None` turns the idle timeout off, as `0` and `"disabled"` do in pi.
+    """
+    return httpx.Timeout(WRITE_SECONDS, connect=CONNECT_SECONDS, read=idle)
+
 
 _RELOADING = "The session is reloading its extensions. Wait until that is over."
 _BROKEN = (
@@ -512,8 +526,9 @@ class AgentSession:
         """Held while a dialog is open."""
         self._commands: dict[asyncio.Task[None], CancelSignal] = {}
         """Those of extensions that run now, each with its signal."""
-        # A model may think for minutes without sending anything.
-        self._client = httpx.AsyncClient(timeout=httpx.Timeout(600, connect=10))
+        # As in pi: ten seconds to connect, and `httpIdleTimeoutMs` without any byte.
+        # A model may think for minutes without sending anything, so raise it for one.
+        self._client = httpx.AsyncClient(timeout=http_timeout(models.idle_seconds))
 
     async def __aenter__(self) -> Self:
         return self
@@ -1187,6 +1202,8 @@ class AgentSession:
         self._hurry = False
         supervisor = await self._end_extensions("reload")
         self._models = models
+        # A changed `httpIdleTimeoutMs` applies from the next request on.
+        self._client.timeout = http_timeout(models.idle_seconds)
         new = self._no_extensions()
         # No command or tool of the old ones is there from now on.
         self._extensions = self._no_extensions()

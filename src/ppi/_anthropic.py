@@ -154,6 +154,7 @@ async def stream(
         failure = explain(
             *(error, _name(model), "Anthropic", address(model)[1], key),
             model.key_variable,
+            client.timeout.read,
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}
         transient = is_transient(error)

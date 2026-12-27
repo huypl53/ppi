@@ -42,9 +42,6 @@ from ppi._types import (
     describe,
 )
 
-SILENCE_SECONDS = 600.0
-"""How long nothing may come, the same as for the built-in providers."""
-
 CLEANUP_SECONDS = 0.1
 """How long the function may take to end once its reply is over or not wanted."""
 
@@ -91,7 +88,7 @@ _EVENT: TypeAdapter[StreamEvent] = TypeAdapter(
 
 
 async def stream(
-    client: httpx.AsyncClient,  # noqa: ARG001, the function has its own
+    client: httpx.AsyncClient,
     key: str,
     model: Model,
     level: ThinkingLevel,
@@ -153,8 +150,10 @@ async def stream(
         await asyncio.sleep(0)
         producer = asyncio.create_task(_produce(function, request, events))
         producer.add_done_callback(lambda _: events.put_nowait(None))
+        # The function has its own client, but the same limit holds.
+        silence = client.timeout.read
         while message["stopReason"] == "pending":
-            event = await _next(events, producer, model, prepare)
+            event = await _next(events, producer, model, prepare, silence)
             if not started:
                 started = True
                 yield {"type": "message_start", "message": message}
@@ -231,10 +230,11 @@ async def _next(
     producer: asyncio.Task[None],
     model: Model,
     prepare: Prepare,
+    seconds: float | None,
 ) -> StreamEvent:
     try:
         while True:
-            async with asyncio.timeout(SILENCE_SECONDS):
+            async with asyncio.timeout(seconds):
                 event = await events.get()
             if not isinstance(event, _Payload):
                 break
@@ -242,8 +242,9 @@ async def _next(
             if not event.prepared.done():
                 event.prepared.set_result(prepared)
     except TimeoutError:
+        assert seconds is not None
         raise ProviderError(
-            f"{model.provider} sent nothing for {SILENCE_SECONDS:g} seconds.",
+            f"{model.provider} sent nothing for {seconds:g} seconds.",
             kind="transient",
         ) from None
     if event is None:

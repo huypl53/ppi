@@ -64,6 +64,17 @@ A tool call can be cut off the same way: some servers of the chat completions AP
 
 A number must be zero or more, and is checked when `ppi` starts, also after `/reload`. A gateway whose rate limit lasts longer than the 14 seconds of the defaults needs `maxRetries` and `baseDelayMs` of its own, such as five retries from 4 seconds. The request for a summary of a compaction is sent again the same way. An application that embeds the agent passes the same settings to `create_agent_session(settings=...)`.
 
+## When a provider sends nothing
+
+A connection can die without either side being told: a laptop is suspended and resumed, or a NAT or a proxy forgets the connection. `ppi` then waits only as long as a provider may send nothing, and sends the request again as after any transient failure, as above. `httpIdleTimeoutMs` in `~/.ppi/settings.json`, or in the settings of a project, is that longest time without any byte, before the headers or between two parts of the body, as in pi and as in `{"httpIdleTimeoutMs": 900000}`:
+
+- The default is 300000, as in pi: five minutes without any byte ends the request. Ten seconds to connect stay, whatever the value.
+- It is not a limit on the whole answer. An answer that takes an hour, but never pauses for five minutes, is complete. A provider that sends pings while the model thinks is not cut either, because any byte counts.
+- `0` and `"disabled"` turn it off, so a silent provider is waited for forever. A number as text is read, such as `"900000"`, and one with a fraction rounds down.
+- Any other value is refused when `ppi` starts, also after `/reload`, and nothing is sent to the provider.
+
+After the last retry, the error says that the provider sent nothing for that many seconds. Some models think for minutes without sending anything, above all with a high thinking level: if a good answer is cut, raise the setting. An application that embeds the agent passes the same settings to `create_agent_session(settings={"httpIdleTimeoutMs": 900000})`.
+
 ## Long conversations
 
 A long conversation is compacted: the model writes a summary of the older part, and gets that instead from then on, followed by about the last 20,000 tokens word for word. This happens when less than 16,384 tokens of the context are left, or half of it for a small model, if its `contextWindow` is known. If the provider refuses a request because the conversation is too long, or cuts an answer off before the model's own output limit, `ppi` compacts it and sends the request again, once. The session file keeps everything, and `--usage` counts the summary. The request for the summary also has what a `context` handler of an extension hides from the model. If it cannot be written, the conversation goes on as it was.

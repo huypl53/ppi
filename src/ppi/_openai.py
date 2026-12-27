@@ -172,6 +172,7 @@ async def stream(
         failure = explain(
             *(error, model.provider, "OpenAI", model._address_setting, key),
             model.key_variable,
+            client.timeout.read,
         )
         message = {**message, "stopReason": "error", "errorMessage": failure}
         transient = is_transient(error)

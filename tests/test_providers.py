@@ -561,7 +561,7 @@ async def test_failures_end_like_those_of_built_in_providers(
     words: str,
     attempts: int,
 ) -> None:
-    monkeypatch.setattr("ppi._custom.SILENCE_SECONDS", 0.05)
+    monkeypatch.setattr("ppi._models.IDLE_TIMEOUT_MS", 50)
     answer, seen, found = await ask(acme(stream))
     assert answer["stopReason"] == "error"
     assert words in answer.get("errorMessage", "")
