@@ -37,7 +37,7 @@ EXAMPLES = {
     "docs/sdk.md": {"python": 4},
     "docs/reference/audit.md": {"sh": 1},
     "docs/reference/built-in-extensions.md": {"json": 5, "markdown": 1},
-    "docs/reference/child-sessions.md": {"python": 1},
+    "docs/reference/child-sessions.md": {"python": 2},
     "docs/reference/extensions.md": {"python": 2},
     "docs/reference/running.md": {"sh": 1},
 }
@@ -405,6 +405,20 @@ async def test_a_tool_that_starts_a_child_session(server: FakeServer) -> None:
     assert tool_names(server, 1) == ["read", "bash"]
     assert session.session_file
     assert len(list(session.session_file.with_suffix("").glob("*.jsonl"))) == 1
+
+
+async def test_a_mode_that_holds_in_a_child_session(server: FakeServer) -> None:
+    put("readonly.py", examples("docs/reference/child-sessions.md", "python")[1])
+    async with await create_agent_session(
+        extensions=["readonly.py"], on_extension_error=fail
+    ) as session:
+        for expected in ("hi\n", "Only read is allowed now."):
+            server.reply(*anthropic_tools(("bash", {"command": "echo hi"})))
+            server.reply(*anthropic_reply("Done"))
+            async with await session.create_child_session() as child:
+                await child.prompt("Go")
+                assert results(child) == [expected]
+            await session.prompt("/readonly")
 
 
 # The SDK

@@ -15,7 +15,7 @@ import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
-from typing import NotRequired, TypedDict, get_args
+from typing import NotRequired, TypedDict, cast, get_args
 
 from ppi import (
     AssistantMessage,
@@ -117,6 +117,13 @@ class Choice(TypedDict):
     thinking: ThinkingLevel
     image_model: NotRequired[str]
     """The model behind `look`, or `"main"`."""
+
+
+class Handed(TypedDict):
+    """What a child session gets from its parent. Its model and level are its own."""
+
+    mode: str | None
+    broken: list[str]
 
 
 def read(settings: dict[str, object]) -> dict[str, Choice]:
@@ -259,7 +266,7 @@ def extension(pi: ExtensionAPI) -> None:
         """
         nonlocal mode
         mode = image_model
-        if image_model == MAIN:
+        if gives_images(ctx):
             # The context still has the model from before a switch in this handler.
             tell(model or ctx.model.provider + "/" + ctx.model.id, ctx)
         if not is_ours(LOOK):
@@ -309,20 +316,28 @@ def extension(pi: ExtensionAPI) -> None:
         """Whether `--preset` could not be used, and has to be once that is repaired."""
         return "waiting" in last_record(ctx)
 
-    broken: list[Preset] = []
+    broken: list[str] = []
     """Why presets cannot be used, found at each start. No request goes out then."""
+
+    handed = cast(Handed | None, pi.hand_on(lambda: Handed(mode=mode, broken=broken)))
 
     @pi.on("session_start")
     def start(event: SessionStartEvent, ctx: ExtensionContext) -> None:
         # Every one, so that a typo is found before the user counts on a preset.
-        broken[:] = []
+        broken[:] = handed["broken"] if handed else []
+        if handed:
+            # Not found out again, and no `--preset`: the parent has decided both.
+            for cause in broken:
+                ctx.ui.notify(cause, "warning")
+            use(handed["mode"], ctx)
+            return
         for name in presets:
             try:
                 checked(name, ctx.models)
             except Preset as error:
-                broken.append(error)
-        for error in broken:
-            ctx.ui.notify(str(error), "warning")
+                broken.append(str(error))
+        for cause in broken:
+            ctx.ui.notify(cause, "warning")
         # Another session keeps the model in use, or has one of its own. A reload keeps
         # what was chosen since the start, unless the flag could not be used then.
         is_start = event["reason"] == "startup" or (
@@ -333,7 +348,7 @@ def extension(pi: ExtensionAPI) -> None:
             try:
                 apply(str(chosen), ctx)
             except Preset as error:
-                broken.append(error)
+                broken.append(str(error))
                 ctx.ui.notify(str(error), "warning")
         if chosen is not None:
             if broken and not is_flag_waiting(ctx):
@@ -350,7 +365,7 @@ def extension(pi: ExtensionAPI) -> None:
     @pi.on("session_compact")
     def compacted(event: SessionCompactEvent, ctx: ExtensionContext) -> None:
         """The summary may have summed the note away, and the model may have changed."""
-        if mode == MAIN and is_builtin(READ):
+        if gives_images(ctx):
             tell(ctx.model.provider + "/" + ctx.model.id, ctx)
 
     @pi.on("before_agent_start")
@@ -362,6 +377,9 @@ def extension(pi: ExtensionAPI) -> None:
         """
         if broken:
             ctx.abort()
+        elif handed and gives_images(ctx):
+            # `fallback` may have switched to a model that reads them, unlike the first.
+            tell(ctx.model.provider + "/" + ctx.model.id, ctx)
 
     def complete(typed: str) -> dict[str, str]:
         parts = typed.casefold().split()
@@ -414,6 +432,17 @@ def extension(pi: ExtensionAPI) -> None:
         """Whether the tool of this name is that of ppi itself, and `--tools` has it."""
         return any(
             tool.name == name and tool.extension is None for tool in pi.get_all_tools()
+        )
+
+    def gives_images(ctx: ExtensionContext) -> bool:
+        """Whether `read` gives images to the model.
+
+        That of a child session need not be the one of the preset, which reads them.
+        """
+        return (
+            mode == MAIN
+            and is_builtin(READ)
+            and (handed is None or "image" in ctx.model.input)
         )
 
     # ---- The tool `look`, for a preset with a separate image model ----
@@ -492,9 +521,7 @@ def extension(pi: ExtensionAPI) -> None:
         event: ToolResultEvent, ctx: ExtensionContext
     ) -> ToolResultPatch | None:
         """Replace what `read` made of an image by the image, as pi does."""
-        if mode != MAIN or event["toolName"] != READ or event["isError"]:
-            return None
-        if not is_builtin(READ):
+        if event["toolName"] != READ or event["isError"] or not gives_images(ctx):
             return None
         path = event["input"].get("path")
         if not isinstance(path, str):

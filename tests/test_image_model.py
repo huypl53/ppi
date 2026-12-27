@@ -11,7 +11,7 @@ from test_builtin import put
 from test_cli import PPI, run
 from test_sessions import read_all
 
-from ppi import create_agent_session, import_session
+from ppi import AgentSession, create_agent_session, import_session
 
 PNG = (
     "iVBORw0KGgoAAAANSUhEUgAAAAEAAAABCAYAAAAfFcSJAAAADUlEQVR42mNk+M9QDwADhgGAWjR9"
@@ -752,27 +752,148 @@ async def test_a_new_conversation_keeps_the_model_but_no_mode(
     assert "look" not in declared(server, -1)
 
 
-def test_a_sub_agent_has_no_built_in_extensions_and_so_no_look(
-    server: FakeServer, settings: dict, picture: Path
+# A child session has the mode of its parent, and its own model and level.
+
+DELEGATE = openai_tools(
+    [openai_call("subagent", json.dumps({"agent": "scout", "task": "See"}))]
+)
+
+
+@pytest.mark.parametrize("tools", ["", "tools: read, look", "tools: read"])
+def test_a_sub_agent_looks_as_its_parent_does(
+    server: FakeServer, settings: dict, picture: Path, tools: str
 ) -> None:
-    """As the other built-in extensions: a child session has none of them."""
     settings["extensions"].append("builtin:subagent")
     write(settings)
-    server.reply(
-        *openai_tools(
-            [openai_call("subagent", json.dumps({"agent": "general", "task": "Look"}))]
-        )
-    )
-    # The sub-agent tries look, which it does not have, and says so.
+    head = f"name: scout\ndescription: Finds.\nmodel: local/blind\n{tools}"
+    put(Path.home() / ".ppi" / "agents" / "scout.md", f"---\n{head}\n---\n")
+    has_look = tools != "tools: read"
+    server.reply(*DELEGATE)
     server.reply(*look("What is it?"))
-    server.reply(*openai_reply("I cannot look at images."))
-    server.reply(*openai_reply("It could not look."))
-    result = run("-p", "Go", "--preset", "split")
-    assert (result.returncode, result.stdout) == (0, "It could not look.\n"), (
-        result.stderr
-    )
-    child = next(
-        r.body for r in server.requests if "You are a sub-agent" in r.raw.decode()
-    )
-    assert "look" not in [t["function"]["name"] for t in child["tools"]]
-    assert models(server) == ["plain", "plain", "plain", "plain"]
+    for _ in range(3):
+        server.reply(*openai_reply("A dot"))
+    result = run("-p", "Go", "--preset", "split", "--usage")
+    assert (result.returncode, result.stdout) == (0, "A dot\n"), result.stderr
+    eyes = ["eyes"] if has_look else []
+    # `--preset` has not switched the sub-agent to the model of the preset.
+    assert models(server) == ["plain", "blind", *eyes, "blind", "plain"]
+    assert ("look" in declared(server, 1)) is has_look
+
+    (parent,) = sessions()
+    (child,) = parent.parent.glob("*/*.jsonl")
+    counted = [
+        [(e["kind"], e["usage"]["totalTokens"]) for e in read_all(file) if "kind" in e]
+        for file in (parent, child)
+    ]
+    assert counted == [
+        [("subagent", 1200 * (2 + len(eyes)))],
+        [("look", 1200) for _ in eyes],
+    ]
+    requests = len(server.requests)
+    assert f"{1000 * requests:,} input" in result.stderr
+
+
+@pytest.fixture
+def ready(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
+    """The options of a session that is not saved."""
+    monkeypatch.setenv("LOCAL_KEY", "local-secret")
+    return {
+        "settings": sdk_settings(server),
+        "extensions": ["builtin:presets"],
+        "persist": False,
+    }
+
+
+async def test_each_child_session_has_the_mode_of_that_moment(
+    server: FakeServer, picture: Path, ready: dict[str, Any]
+) -> None:
+    async def reads(session: AgentSession, model: str | None = None) -> str:
+        """What a child session makes of the image, with one request before it."""
+        server.requests.clear()
+        server.reply(*read())
+        server.reply(*openai_reply("Done"))
+        async with await session.create_child_session(model=model) as child:
+            wanted = model or f"local/{session.model.id}"
+            assert f"local/{child.model.id}" == wanted
+            await child.prompt("See")
+            assert f"local/{child.model.id}" == wanted
+        return server.requests[-1].raw.decode()
+
+    # The flag is passed on, and must not switch a child session.
+    async with await create_agent_session(
+        **ready, flags={"preset": "split"}
+    ) as session:
+        assert URL not in await reads(session, "local/eyes")
+        assert "look" in declared(server)
+        await session.prompt("/preset native")
+        sent = await reads(session)
+        assert URL in sent and sent.count(NOTE) == 1
+        assert "look" not in declared(server)
+        sent = await reads(session, "local/blind")
+        assert URL not in sent and NOTE not in sent and "IHDR" in sent
+        assert "omitted" not in sent
+        await session.reload()
+        assert URL in await reads(session)
+        await session.prompt("/preset plain")
+        sent = await reads(session, "local/eyes")
+        assert URL not in sent and NOTE not in sent
+        assert "look" not in declared(server)
+
+
+async def test_a_child_session_keeps_the_mode_when_it_reloads(
+    server: FakeServer, ready: dict[str, Any]
+) -> None:
+    async with await create_agent_session(**ready) as session:
+        await session.prompt("/preset split")
+        async with await session.create_child_session(model="local/blind") as child:
+            await session.prompt("/preset plain")
+            await child.reload()
+            server.reply(*openai_reply("Done"))
+            await child.prompt("See")
+    assert "look" in declared(server)
+    assert models(server) == ["blind"]
+
+
+async def test_a_child_session_is_stopped_by_presets_just_as_its_parent(
+    server: FakeServer, ready: dict[str, Any]
+) -> None:
+    saved: dict[str, Any] = {**ready, "persist": True}
+    async with await create_agent_session(
+        **saved, flags={"preset": "nosuch"}
+    ) as session:
+        async with await session.create_child_session() as child:
+            await child.prompt("See")
+        assert not server.requests
+        await session.prompt("Go")
+        assert not server.requests
+    # Without the flag, the entry that it still waits stops neither.
+    server.reply(*openai_reply("Done"))
+    async with await create_agent_session(
+        **saved, session_file=session.session_file
+    ) as session:
+        async with await session.create_child_session() as child:
+            await child.prompt("See")
+    assert models(server) == ["plain"]
+
+
+@pytest.mark.parametrize(("first", "then"), [("blind", "eyes"), ("eyes", "blind")])
+async def test_a_child_session_that_falls_back_reads_as_its_new_model_can(
+    server: FakeServer, picture: Path, ready: dict[str, Any], first: str, then: str
+) -> None:
+    ready["extensions"].append("builtin:fallback")
+    ready["settings"] |= {
+        "fallbackModels": [f"local/{first}", f"local/{then}"],
+        "retry": {"maxRetries": 0},
+    }
+    async with await create_agent_session(**ready) as session:
+        await session.prompt("/preset native")
+        server.reply("{}", status=503)
+        server.reply(*read())
+        server.reply(*openai_reply("Done"))
+        async with await session.create_child_session(model=f"local/{first}") as child:
+            await child.prompt("See")
+            await child.wait_for_idle()
+    assert models(server) == [first, then, then]
+    assert (URL in server.requests[-1].raw.decode()) is (then == "eyes")
+    told = f"Images go to you, local/{then}"
+    assert (told in server.requests[1].raw.decode()) is (then == "eyes")

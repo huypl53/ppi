@@ -275,6 +275,9 @@ class ExtensionAPI:
         self._source: Source | None = None
         """What to load for a child session. None if that gets no such extension."""
         self._is_builtin = False
+        self._for_child: Callable[[], object] | None = None
+        self._from_parent: object = None
+        """See `hand_on`."""
         self._imported: Imported | None = None
         """For one from a file."""
         self._has_failed = False
@@ -856,6 +859,20 @@ class ExtensionAPI:
             raise TypeError("set_active_tools needs a list of names, not one string")
         self._session._set_active_tools(self._name, names)
 
+    def hand_on(self, state: Callable[[], object], /) -> object:
+        """Give what this instance remembers to the one in each child session.
+
+        `state` is called whenever a child session is created. What it returns must fit in
+        JSON. The instance there gets a copy as the result of its own `hand_on`, already
+        while it loads. That is None in a session that is no child session. A later call
+        replaces `state`. If `state` fails, the child session is not created.
+
+        It stays in memory, so the model cannot change it.
+        """
+        self._check()
+        self._for_child = state
+        return deepcopy(self._from_parent)
+
     async def create_child_session(
         self,
         *,
@@ -869,8 +886,8 @@ class ExtensionAPI:
         """Create a session for a part of the work. `AgentSession` has the details.
 
         It has new instances of all extensions, so that a permission gate works there as
-        well. Of the built-in ones it only gets `check`, `loop_guard` and `fallback`. It is
-        not created if one does not load or start, or does less than here.
+        well. Of the built-in ones it only gets `check`, `loop_guard`, `fallback` and
+        `presets`. It is not created if one does not load or start, or does less than here.
         """
         return await self._session.create_child_session(
             session_dir=session_dir,
@@ -968,6 +985,16 @@ def conversation(messages: str | Sequence[AgentMessage]) -> list[AgentMessage]:
     return _fitting(given, "The messages")
 
 
+def _state(api: ExtensionAPI) -> object:
+    if not api._for_child:
+        return None
+    try:
+        with contained():
+            return _fitting(api._for_child(), "What it hands on")
+    except Exception as error:  # noqa: BLE001
+        raise ExtensionError(api._name, "hand_on", error) from error
+
+
 def _fitting[T](value: T, what: str) -> T:
     try:
         return json_copy(value)
@@ -1006,15 +1033,27 @@ _DECIDING = (
 _ADDS_TO_BASH = "builtin:background"
 """Its `bash` runs a command as that of ppi does, so a child session may have that one."""
 
-_IN_CHILDREN = ("builtin:check", "builtin:loop_guard", "builtin:fallback")
+_IN_CHILDREN = (
+    "builtin:check",
+    "builtin:loop_guard",
+    "builtin:fallback",
+    "builtin:presets",
+)
 """The built-in extensions that child sessions get: those that serve the work, and not the
 conversation with the user."""
 
 
 class ExtensionHost:
     def __init__(
-        self, report: Callable[[ExtensionError], None], cwd: str, models: Models
+        self,
+        report: Callable[[ExtensionError], None],
+        cwd: str,
+        models: Models,
+        handed: Sequence[object] = (),
     ) -> None:
+        self.handed = handed
+        """What the extensions of a child session get from those of its parent, in the
+        order in which they load. Two can have the same name."""
         self._report = report
         self.models = models
         self._loaded: list[ExtensionAPI] = []
@@ -1118,10 +1157,10 @@ class ExtensionHost:
             forget(module)
 
     async def load_all(self, found: "Sequence[Source]") -> None:
-        for source in found:
-            await self.load(source)
+        for index, source in enumerate(found):
+            await self.load(source, self.handed[index] if self.handed else None)
 
-    async def load(self, source: "Source") -> None:
+    async def load(self, source: "Source", handed: object = None) -> None:
         """Add one extension, or report why that is not possible and add nothing."""
         if isinstance(source, ExtensionFile):
             name = source.name
@@ -1133,6 +1172,7 @@ class ExtensionHost:
             code = _audit.code_of(source)
             name = f"{getattr(code, '__module__', '')}.{code.__qualname__}"
         api = ExtensionAPI(self, name)
+        api._from_parent = handed
         api._is_builtin = is_builtin(source)
         if not api._is_builtin or name in _IN_CHILDREN:
             api._source = source
@@ -1188,6 +1228,10 @@ class ExtensionHost:
         """The same code for a child session, whatever became of the files."""
         return [api._source for api in self._loaded if api._source is not None]
 
+    def to_hand_on(self) -> list[object]:
+        """What they give to their instances in a child session, as of now."""
+        return [_state(api) for api in self._loaded if api._source is not None]
+
     def check_child(self, child: "ExtensionHost", tools: Iterable[str]) -> None:
         """Raise if extensions do less in the child session than here, as of now.
 
@@ -1220,8 +1264,8 @@ class ExtensionHost:
                 raise PpiError(
                     f'The tool "{name}" is that of {_described(owner)} in the parent, '
                     f"but that of {_described(other)} in the child session. An extension "
-                    "must register its tools each time its function is called, and a "
-                    "child session has no tools of built-in extensions. Repair it and "
+                    "must register its tools each time its function is called, and of the "
+                    "built-in extensions a child session gets only some. Repair it and "
                     "then /reload, or leave the tool out with `tools`."
                 )
 

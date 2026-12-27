@@ -758,3 +758,51 @@ async def test_the_inherited_thinking_level(server: FakeServer) -> None:
     async with await create_agent_session(model="own/x", settings=own) as session:
         async with await session.create_child_session() as child:
             assert child.thinking_level == session.thinking_level == "off"
+
+
+# What an extension hands on
+
+
+async def test_a_mode_that_a_command_switched_on_is_handed_on(
+    server: FakeServer,
+) -> None:
+    seen: list[tuple[str, object]] = []
+
+    def gate(name: str) -> Callable[[ExtensionAPI], None]:
+        def extension(pi: ExtensionAPI) -> None:
+            mode = {"on": []}
+            handed = pi.hand_on(lambda: mode)
+            seen.append((name, handed))
+
+            @pi.register_command(name)
+            def switch(args: str, ctx: ExtensionContext) -> None:
+                """Switch it on"""
+                mode["on"].append(name)
+
+        return extension
+
+    # Both have the same name in ppi, and one before them hands on nothing.
+    async with await create_agent_session(
+        extensions=[lambda pi: None, gate("one"), gate("two")], persist=False
+    ) as session:
+        assert seen == [("one", None), ("two", None)]
+        await session.prompt("/two")
+        seen.clear()
+        async with await session.create_child_session() as child:
+            assert seen == [("one", {"on": []}), ("two", {"on": ["two"]})]
+            await session.prompt("/one")
+            seen.clear()
+            await child.reload()
+            assert seen == [("one", {"on": []}), ("two", {"on": ["two"]})]
+
+
+@pytest.mark.parametrize("state", [lambda: 1 / 0, lambda: object()])
+async def test_without_what_it_hands_on_there_is_no_child_session(
+    state: Callable[[], object],
+) -> None:
+    def gate(pi: ExtensionAPI) -> None:
+        pi.hand_on(state)
+
+    async with await create_agent_session(extensions=[gate], persist=False) as session:
+        with pytest.raises(ExtensionError, match="gate.* failed in hand_on"):
+            await session.create_child_session()

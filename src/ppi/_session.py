@@ -327,7 +327,7 @@ async def _loaded(
     reason: "_Reason" = "startup",
 ) -> "AgentSession":
     models, found = await resources.find()
-    host = ExtensionHost(report, file.cwd, models)
+    host = ExtensionHost(report, file.cwd, models, options.handed)
     try:
         await host.load_all(found)
         if replaces and flags is None:
@@ -408,6 +408,8 @@ class _Options:
     ui: UserInterface | None
     check_child: "Callable[[AgentSession], None] | None" = None
     """For a child session. It raises if the extensions of that do less than its parent's."""
+    handed: Sequence[object] = ()
+    """For a child session. See `ExtensionHost.handed`."""
 
     def __post_init__(self) -> None:
         check_level(self.thinking_level)
@@ -1228,7 +1230,8 @@ class AgentSession:
             self._renew_model()
 
     def _no_extensions(self) -> ExtensionHost:
-        return ExtensionHost(self._extensions._report, self._cwd, self._models)
+        old = self._extensions
+        return ExtensionHost(old._report, self._cwd, self._models, old.handed)
 
     async def _end_extensions(
         self, reason: Literal["quit", "reload", "new", "resume"]
@@ -1284,15 +1287,16 @@ class AgentSession:
         It gets the directory, the settings, the approval of the project, the values of
         flags, the instructions, skills and prompt templates, and new instances of the extensions, all as this session loaded them last.
         The code of extensions from files is the one that this session runs, whatever is
-        on disk by now. Of the built-in extensions it only gets `check`, `loop_guard` and
-        `fallback`, if they are on here. A child session cannot have children.
+        on disk by now. Of the built-in extensions it only gets `check`, `loop_guard`,
+        `fallback` and `presets`, if they are on here. A child session cannot have children.
 
         One of the extensions may be a permission gate. So this raises an ExtensionError if
         one does not load or fails in `session_start`, and a PpiError if one did not load
         here, or does less in the child session than here at this moment: if it has fewer
         handlers of an event that can prevent or change something, or if a tool or the
         provider of the model is another one there. What an extension has only remembered,
-        such as a mode that a command switched on, is not compared and not passed on.
+        such as a mode that a command switched on, is not compared. It is
+        passed on only if the extension does so with `ExtensionAPI.hand_on`.
 
         `session_dir` is the directory to save it in, under a new name. It can begin with
         `~`, and a relative one is in the directory of this session. The header then names
@@ -1359,6 +1363,7 @@ class AgentSession:
             **parent,
         )
         host, values = self._extensions, self._flag_values
+        options.handed = host.to_hand_on()
 
         def report(error: ExtensionError) -> None:
             # One that did not start may not have registered its permission gate.

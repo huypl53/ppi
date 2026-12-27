@@ -1,4 +1,4 @@
-"""The built-in extensions that a child session gets: check, loop_guard and fallback."""
+"""The built-in extensions that a child session gets: check, loop_guard, fallback and presets."""
 
 import json
 from pathlib import Path
@@ -15,10 +15,10 @@ from test_subagent import delegate, files, outcomes
 from ppi import ExtensionAPI, PpiError, create_agent_session
 
 AGENTS = "builtin:subagent"
-PASSED_ON = ["builtin:check", "builtin:loop_guard", "builtin:fallback"]
-STAY_OUT = [
-    f"builtin:{name}" for name in ("todo", "subagent", "background", "trace", "presets")
+PASSED_ON = [
+    f"builtin:{name}" for name in ("check", "loop_guard", "fallback", "presets")
 ]
+STAY_OUT = [f"builtin:{name}" for name in ("todo", "subagent", "background", "trace")]
 FIRST, SECOND = "claude-haiku-5-5", "claude-opus-5-6"
 MODELS = {"fallbackModels": [f"anthropic/{FIRST}", f"anthropic/{SECOND}"]}
 OVERLOADED = json.dumps({"error": {"message": "Overloaded"}})
@@ -35,7 +35,7 @@ async def test_which_ones_it_gets(server: FakeServer, how: str) -> None:
         server.reply(*anthropic_reply("Hello"))
         async with await session.create_child_session() as child:
             assert child.extensions == PASSED_ON
-            assert child.commands == []
+            assert [one.name for one in child.commands] == ["preset"]
             await child.prompt("Hi")
             await child.reload()
             assert child.extensions == PASSED_ON

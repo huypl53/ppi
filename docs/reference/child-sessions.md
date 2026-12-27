@@ -35,7 +35,7 @@ What the child session gets from its parent:
 | --- | --- |
 | Directory, settings, Project Trust, values of flags | The same. |
 | Instructions, skills, prompt templates | Those that the parent has loaded, also if a file was edited since. As always, the model is told of skills only if it has `read` or `bash`, and reads the file of a skill when it needs it. |
-| Extensions | New instances of those that the parent has loaded, also of packages. Of the [built-in ones](built-in-extensions.md), these are `check`, `loop_guard` and `fallback`. The others belong to the conversation with the user and stay out. The new instances run the code that the parent runs, also if a file was edited or deleted since. |
+| Extensions | New instances of those that the parent has loaded, also of packages. Of the [built-in ones](built-in-extensions.md), these are `check`, `loop_guard`, `fallback` and `presets`. The others belong to the conversation with the user and stay out. The new instances run the code that the parent runs, also if a file was edited or deleted since. |
 | Tools | Those that are active in the parent, or fewer with `tools`. |
 | Model and thinking level | The same, unless you pass others. |
 | User | None, so dialogs give no answer. Pass `ctx.ui`, or a `UserInterface` of your own that calls it and says who asks. Status texts of a child session are never shown: they would replace those of the parent, so show its progress yourself. |
@@ -51,12 +51,33 @@ What the child session gets from its parent:
 
 So register all that when `extension` is called or in `session_start`, and not once for the process or in a command.
 
-What an extension only remembers is not compared, and a new instance does not know it. **A mode that a command such as `/readonly` switched on in the parent is off in the child session.** There is no way yet for an extension to ask which session is the parent. Until then, keep the mode in a file, by `ctx.cwd` for example, and read it in the handler. A flag that was given at the start is passed on. If your extension creates the child session itself, it can also pass fewer `tools`.
+What an extension only remembers is not compared, and a new instance does not know it. **A mode that a command such as `/readonly` switched on in the parent is off in the child session**, unless your extension hands it on:
+
+```python
+def extension(pi):
+    is_on = False
+    # What the instance in the parent has handed on, or None in a session without one.
+    is_on = bool(pi.hand_on(lambda: is_on))
+
+    @pi.register_command("readonly")
+    def readonly(arguments, ctx):
+        """Block all tools but read"""
+        nonlocal is_on
+        is_on = True
+
+    @pi.on("tool_call")
+    def gate(event, ctx):
+        if is_on and event["toolName"] != "read":
+            return {"block": True, "reason": "Only read is allowed now."}
+```
+
+`pi.hand_on` takes a function that returns something that fits in JSON. It is called whenever a child session is created, and the new instance there gets a copy as the result of its own `pi.hand_on`. It stays in memory, so the model cannot change it, as it could with a file. If the function fails, there is no child session. A flag that was given at the start is passed on. If your extension creates the child session itself, it can also pass fewer `tools`.
 
 - It is saved in `session_dir`, under a new name. That can begin with `~`, and a relative one is in the directory of the session. Its header names the file of the parent. Without `session_dir` it is not saved. It has its own [audit entries](audit.md). `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
 - Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.
 - `prompt` runs commands of extensions, skills and prompt templates, as always. So do not pass on a text of the model that begins with a slash.
 - Close it after use. The parent does so at the latest when it closes or reloads, and `create_child_session` raises a `SessionClosedError` if that happens before the child session is ready. Ctrl-C stops only the parent, so watch `ctx.signal` as above. For a child session that outlives the tool that made it, handle the event `interrupt`, which also comes when no prompt runs. If a child session is still stopping or being created then, the parent gives its tools, handlers and commands more time, up to eight seconds after the usual two, so that no file changes after that. A second Ctrl-C hurries both.
 - A `sequential` tool waits only for the other calls of the same reply. A child session has replies of its own, so the tool can run there at the same time as in the parent or in another child session. If that must not happen, lock a file in the tool.
+- With `presets`, the child session reads images [as its parent does](built-in-extensions.md#a-model-that-reads-images) when you create it: with `look`, or with `read` if its own model reads images. `look` is a tool like others, so `tools` can leave it out. `--preset` changes neither its model nor its level. If a preset that cannot be used stops the requests of the parent, the child session sends none either.
 - With `fallback`, the child session can end with another model than it began with: `child.model` is the one that finished, and that of the parent stays. If `loop_guard` stops it, the last message has the stopReason `aborted`, and the result before that has the reason.
 - A child session cannot have child sessions.
