@@ -655,19 +655,31 @@ def session_name(entries: list[Entry]) -> str | None:
     return None
 
 
-def senders(entries: list[Entry]) -> dict[str, str]:
-    """The extensions that sent messages of the user, by the ID of the message."""
-    found: dict[str, str] = {}
+def _sent_messages(entries: list[Entry]) -> Iterator[tuple[str, Entry]]:
+    """The notes that an extension sent a message of the user, with the ID of it."""
     for entry in entries:
         data = entry.get("data")
         if (
             entry.get("customType") == "ppi.audit"
             and isinstance(data, dict)
             and data.get("kind") == "user_message_sent"
-            and isinstance(extension := data.get("extension"), str)
+            and isinstance(data.get("extension"), str)
         ):
-            found[str(data.get("entryId"))] = extension
-    return found
+            yield str(data.get("entryId")), data
+
+
+def senders(entries: list[Entry]) -> dict[str, str]:
+    """The extensions that sent messages of the user, by the ID of the message."""
+    return {id_: str(note["extension"]) for id_, note in _sent_messages(entries)}
+
+
+def sent_on_their_own(entries: list[Entry]) -> set[str]:
+    """The IDs of the messages of the user that extensions sent on their own.
+
+    One that the user asked for by typing a command of the extension is not in it:
+    that message is the request of the user.
+    """
+    return {id_ for id_, note in _sent_messages(entries) if "command" not in note}
 
 
 def _is_user_message(entry: Entry) -> bool:

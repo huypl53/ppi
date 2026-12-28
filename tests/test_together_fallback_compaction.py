@@ -10,7 +10,7 @@ from pathlib import Path
 from typing import Any
 
 import pytest
-from fake_server import FakeServer, openai_reply
+from fake_server import FakeServer, openai_call, openai_reply, openai_tools
 from test_builtin import put
 from test_cli import run
 from test_compaction_settings import PRICES, counted
@@ -142,3 +142,87 @@ def test_no_model_is_asked_after_a_refused_summary(server: FakeServer) -> None:
     assert result.returncode == 1
     assert "keeps failing" not in result.stderr
     assert {model for model, _ in asked(server)} == {"small"}
+
+
+def test_the_request_is_kept_when_fallback_says_go_on(server: FakeServer) -> None:
+    """The message that `fallback` sends is not the request of the user (#74).
+
+    The big model reads a big file three times and then has an outage. The small one
+    that goes on with the work has a small context window: the conversation is
+    compacted before its first answer and again after its first read, in the middle of
+    the turn, with the message of `fallback` in it.
+    """
+    settings(server, extensions=[NAME], fallbackModels=["big", "small"])
+    Path("big.txt").write_text("y" * 32_000, encoding="utf-8")
+    read = openai_tools([openai_call("read", json.dumps({"path": "big.txt"}))])
+    for number in range(3):
+        server.reply(*counted(read, 20_000 * (number + 1)))
+    for _ in range(4):
+        server.reply(OVERLOADED, status=529)
+    # The requests come in this order: the summary, a read by the small model, two
+    # summaries of what it read, because its turn is cut in two, and the answer.
+    server.reply(*openai_reply("The summary"))
+    server.reply(*counted(read, 19_000))
+    server.reply(*openai_reply("The second summary"))
+    server.reply(*openai_reply("The turn"))
+    server.reply(*counted(openai_reply("Done at last"), 10_000))
+
+    result = run("-p", 'Write answer.json with exactly the key "khoa_mau".')
+
+    assert (result.returncode, result.stdout) == (0, "Done at last\n"), result.stderr
+    assert "local/big keeps failing. Going on with local/small." in result.stderr
+    assert result.stderr.count("Summarizing") == 2
+    asked = [
+        (request.body["model"], SUMMARY in json.dumps(request.body)[:300])
+        for request in server.requests
+    ]
+    assert asked == [("big", False)] * 7 + [
+        ("small", True),
+        ("small", False),
+        ("small", True),
+        ("small", True),
+        ("small", False),
+    ]
+    entries = read_all(saved())
+    (request,) = [
+        entry
+        for entry in entries
+        if entry["type"] == "message" and "khoa_mau" in json.dumps(entry["message"])
+    ]
+    (go_on,) = [
+        entry
+        for entry in entries
+        if entry["type"] == "message"
+        and "keeps failing" in json.dumps(entry["message"])
+    ]
+    notes = [
+        entry["data"]
+        for entry in entries
+        if entry.get("customType") == "ppi.audit"
+        and entry["data"].get("kind") == "user_message_sent"
+    ]
+    assert notes == [
+        {
+            "kind": "user_message_sent",
+            "extension": NAME,
+            "event": "agent_settled",
+            "entryId": go_on["id"],
+        }
+    ]
+    first, second = [entry for entry in entries if entry["type"] == "compaction"]
+    assert first["requestEntryId"] == request["id"]
+    # The second one has the message of `fallback` as the last message of the user.
+    assert second["requestEntryId"] == request["id"]
+    places = [entry["id"] for entry in entries]
+    assert (
+        places.index(first["id"])
+        < places.index(go_on["id"])
+        < places.index(second["id"])
+    )
+    body = server.requests[-1].body["messages"]
+    texts = [json.dumps(message) for message in body]
+    # The system prompt, the summary, then the request word for word, once.
+    assert [message["role"] for message in body[:3]] == ["system", "user", "user"]
+    assert "khoa_mau" in texts[2]
+    assert sum("khoa_mau" in one for one in texts) == 1
+    assert "keeps failing" not in "".join(texts[1:])

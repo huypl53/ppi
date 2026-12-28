@@ -16,6 +16,7 @@ from fake_server import (
     anthropic_reply,
     anthropic_tools,
 )
+from test_audit import audit
 from test_cli import run
 from test_compaction import LONG, history, opened, prompt_of, stored
 from test_resume import answer, text, user, write
@@ -31,6 +32,7 @@ from ppi import (
     ExtensionContext,
     SessionBeforeCompactEvent,
     SessionBeforeCompactResult,
+    fork_session,
     import_session,
 )
 
@@ -46,20 +48,24 @@ class Grow(FakeServer):
     """A model that reads a big file over and over, and counts the context it gets.
 
     A request for a summary gets `summary`. The answer after `final_after` calls is
-    "All done".
+    "All done", and also at the call `pause` if there is one, so that the agent settles
+    in the middle of the work.
     """
 
-    def __init__(self, final_after: int = 30, summary: str = "Summary") -> None:
+    def __init__(
+        self, final_after: int = 30, summary: str = "Summary", pause: int = 0
+    ) -> None:
         super().__init__()
         self.calls = 0
         self.final_after = final_after
+        self.pause = pause
         self.summary = summary
 
     def _next_reply(self, body: dict[str, Any]) -> Reply:
         if SUMMARIZER in json.dumps(body.get("system")):
             return Reply(tuple(anthropic_reply(self.summary)), 200, "text/event-stream")
         self.calls += 1
-        if self.calls > self.final_after:
+        if self.calls > self.final_after or self.calls == self.pause:
             parts = anthropic_reply("All done")
         else:
             parts = anthropic_tools(("read", {"path": "big.txt"}))
@@ -585,3 +591,330 @@ async def test_first_answer_after_the_compaction_keeps_its_size(
         ]
     assert sizes[0] == 0
     assert sizes[1] > 0
+
+
+# A message that an extension sent is not the request of the user (#74).
+
+NUDGE = "The file is still missing. Write it now."
+NUDGE_PY = f"""
+def extension(pi):
+    sent = False
+
+    @pi.on("agent_end")
+    def once(event, ctx):
+        nonlocal sent
+        if not sent:
+            sent = True
+            pi.send_user_message({NUDGE!r}, deliver_as="followUp")
+"""
+
+
+def note(entry_id: str, extension: str = "nudge", **who: str) -> Entry:
+    """What ppi saves right after a message of the user that an extension sent."""
+    return {
+        "type": "custom",
+        "customType": "ppi.audit",
+        "data": {
+            "kind": "user_message_sent",
+            "extension": extension,
+            "entryId": entry_id,
+            **who,
+        },
+    }
+
+
+def said_before(path: Path, *more: Entry) -> Path:
+    """A short conversation, then the entries of the turn that is cut in two."""
+    return write(
+        path / "pi.jsonl",
+        user("First"),
+        answer(text("One")),
+        user("Second"),
+        answer(text("Two")),
+        *more,
+    )
+
+
+def test_reminder_of_an_extension_does_not_hide_the_request(grow: Grow) -> None:
+    """The script of the issue, with the real `ppi -p -e` so that the file can be read.
+
+    The model stops after three reads, the extension reminds it on `agent_end`, and the
+    reminder is a follow-up that goes on with the work until the context is full.
+    """
+    grow.pause, grow.final_after = 3, 25
+    Path("nudge.py").write_text(NUDGE_PY, encoding="utf-8")
+    done = run("-e", "nudge.py", "-p", REQUEST)
+    assert (done.returncode, done.stdout) == (0, "All done\nAll done\n"), done.stderr
+    (file,) = sessions()
+    request = request_entry(file, REQUEST)
+    reminder = request_entry(file, NUDGE)
+    entries = compactions(file)
+    assert len(entries) >= 3
+    assert [one for one in audit(file) if one["kind"] == "user_message_sent"] == [
+        {
+            "kind": "user_message_sent",
+            "extension": "nudge.py",
+            "event": "agent_end",
+            "entryId": reminder["id"],
+        }
+    ]
+    for entry in entries:
+        assert entry["requestEntryId"] == request["id"]
+        assert entry["firstKeptEntryId"] != reminder["id"]
+    # Every request for an answer after the first compaction has the request word for
+    # word, once, right after the summary. As in the script of the issue, most of the
+    # work is done after it.
+    compacted = False
+    later = 0
+    for one in grow.requests:
+        if is_summary(one):
+            compacted = True
+            continue
+        if not compacted:
+            continue
+        body = one.body
+        assert body["messages"][1]["content"][0]["text"] == REQUEST
+        assert sum(text.count(KEY) for text in texts(body)) == 1
+        later += 1
+    # Before it: three reads, the answer that ends the first run, and three more.
+    assert later == len(answered(grow)) - 7
+    assert later >= 15
+
+
+async def test_kept_part_that_begins_with_the_reminder_keeps_the_request(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """The second way to lose it: the reminder is the first kept entry."""
+    path = said_before(
+        tmp_path,
+        user(REQUEST),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        user(NUDGE),
+        note("e8"),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}")),
+    )
+    # The turn is not cut in two: only the older turns are summarized.
+    for reply in ("History", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(import_session(path)) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    (compaction,) = compactions(session.session_file)
+    assert (
+        compaction["firstKeptEntryId"]
+        == request_entry(session.session_file, NUDGE)["id"]
+    )
+    assert (
+        compaction["requestEntryId"]
+        == request_entry(session.session_file, REQUEST)["id"]
+    )
+    assert len(server.requests) == 2
+    assert NUDGE not in json.dumps(server.requests[0].body)
+    assert said({"messages": server.requests[-1].body["messages"]}) == [
+        "user: The conversation hist",
+        *(f"user: {REQUEST[:21]}", f"user: {NUDGE[:21]}", "assistant: "),
+        *("user: ", "user: Go on"),
+    ]
+
+
+async def test_a_new_message_of_the_user_is_kept_from_then_on(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    path = said_before(
+        tmp_path,
+        user(REQUEST),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        user(NUDGE),
+        note("e8"),
+        answer(text("Still not")),
+        user("Do it the other way"),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}{LONG}")),
+    )
+    for reply in ("History", "Turn", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(import_session(path)) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    (compaction,) = compactions(session.session_file)
+    assert (
+        compaction["requestEntryId"]
+        == request_entry(session.session_file, "Do it the other way")["id"]
+    )
+    sent = server.requests[-1].body["messages"]
+    assert sent[1]["content"][0]["text"] == "Do it the other way"
+    assert REQUEST not in json.dumps(sent)
+    assert NUDGE not in json.dumps(sent)
+
+
+async def test_command_of_an_extension_sends_the_request(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """The user typed the command, so its message is the request, not "First"."""
+    path = said_before(
+        tmp_path,
+        user(NUDGE),
+        note("e5", command="go"),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}")),
+    )
+    for reply in ("History", "Turn", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(import_session(path)) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    (compaction,) = compactions(session.session_file)
+    assert (
+        compaction["requestEntryId"] == request_entry(session.session_file, NUDGE)["id"]
+    )
+    assert said({"messages": server.requests[-1].body["messages"]})[:3] == [
+        "user: The conversation hist",
+        f"user: {NUDGE[:21]}",
+        "assistant: ",
+    ]
+    # "First" is the only other message of the user, and it is summarized.
+    assert "[User]: First" in prompt_of(server.requests[0].body)
+
+
+async def test_only_messages_of_an_extension_keep_the_last_one(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """A session that an extension started: then its message is the request, as before.
+
+    No message of the user is there at all, and the cut falls right before the second
+    one of the extension, so the first is kept.
+    """
+    path = write(
+        tmp_path / "pi.jsonl",
+        user("Start the work"),
+        note("e1"),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        user(NUDGE),
+        note("e5"),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}")),
+    )
+    for reply in ("History", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(import_session(path)) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    (compaction,) = compactions(session.session_file)
+    assert (
+        compaction["firstKeptEntryId"]
+        == request_entry(session.session_file, NUDGE)["id"]
+    )
+    assert (
+        compaction["requestEntryId"]
+        == request_entry(session.session_file, "Start the work")["id"]
+    )
+    assert said({"messages": server.requests[-1].body["messages"]}) == [
+        "user: The conversation hist",
+        *("user: Start the work", f"user: {NUDGE[:21]}", "assistant: "),
+        *("user: ", "user: Go on"),
+    ]
+
+
+async def test_huge_request_is_not_replaced_by_the_reminder(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    path = said_before(
+        tmp_path,
+        user([text("Do " + "h" * 60_000)]),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        user(NUDGE),
+        note("e8"),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}{LONG}")),
+    )
+    for reply in ("History", "Turn", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(import_session(path)) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    (compaction,) = compactions(session.session_file)
+    assert "requestEntryId" not in compaction
+    sent = server.requests[-1].body["messages"]
+    assert "hhhh" not in json.dumps(sent)
+    # The reminder is left to the summary of the turn with the rest of it.
+    assert NUDGE not in json.dumps(sent)
+    assert NUDGE in prompt_of(server.requests[1].body)
+
+
+async def test_the_same_message_is_found_after_continue_and_in_a_fork(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """A compaction that kept the request names it, and the next one finds it again."""
+    old: Entry = {
+        "type": "compaction",
+        "summary": "Old",
+        "firstKeptEntryId": "e10",
+        "requestEntryId": "e5",
+        "tokensBefore": 9,
+    }
+    path = said_before(
+        tmp_path,
+        user(REQUEST),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(f"A{LONG}")),
+        user(NUDGE),
+        note("e8"),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(f"B{LONG}")),
+        old,
+        answer(called("c"), stop="toolUse"),
+        returned("c", text(f"C{LONG}")),
+        answer(called("d"), stop="toolUse"),
+        returned("d", text(f"D{LONG}")),
+    )
+    source = import_session(path)
+    # A copy of the file as it is now, before the next compaction.
+    fork = fork_session(source)
+    # After `--continue`: the next compaction finds the request again.
+    for reply in ("History", "Turn", "Sure"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(source) as session:
+        await session.compact()
+        await session.prompt("Go on")
+    assert session.session_file
+    request = request_entry(session.session_file, REQUEST)
+    (*_, again) = compactions(session.session_file)
+    assert again["requestEntryId"] == request["id"]
+    sent = server.requests[-1].body["messages"]
+    assert [REQUEST in one for one in texts(server.requests[-1].body)[:3]] == [
+        False,
+        True,
+        False,
+    ]
+
+    # In the fork, which has only the old compaction.
+    for reply in ("History", "Turn", "And now"):
+        server.reply(*anthropic_reply(reply))
+    async with await opened(fork) as other:
+        await other.compact()
+        await other.prompt("And now")
+    assert other.session_file
+    (compaction, *_) = compactions(other.session_file)[-1:]
+    assert (
+        compaction["requestEntryId"] == request_entry(other.session_file, REQUEST)["id"]
+    )
+    sent = server.requests[-1].body["messages"]
+    # The reminder is in the turn that is summarized, as in the first compaction.
+    assert said({"messages": sent})[:3] == [
+        "user: The conversation hist",
+        f"user: {REQUEST[:21]}",
+        "assistant: ",
+    ]
+    assert said({"messages": sent})[-1] == "user: And now"

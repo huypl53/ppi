@@ -22,7 +22,7 @@ from ppi._models import (
     input_tokens,
     total_usage,
 )
-from ppi._session_file import Entry
+from ppi._session_file import Entry, sent_on_their_own
 from ppi._types import (
     AgentMessage,
     CompactionEnd,
@@ -285,6 +285,8 @@ def prepare(
     settings: CompactionSettings,
 ) -> CompactionPreparation | None:
     """Choose what to summarize. `messages` is the conversation that the branch holds."""
+    # Who sent a message of the user is only in the audit, so read it before that is left out.
+    sent = sent_on_their_own(branch)
     # They must not move the place where the conversation is cut.
     branch = [entry for entry in branch if not is_audit(entry)]
     # The provider knows better whether it is short enough.
@@ -329,7 +331,7 @@ def prepare(
         start -= 1
     if not _starts_turn(entries[start][1]):
         start = cut
-    request = _request(entries, cut, settings["keepRecentTokens"])
+    request = _request(entries, cut, settings["keepRecentTokens"], sent)
     history = [message for _, found in entries[:start] for message in found]
     prefix = [message for _, found in entries[start:cut] for message in found]
     # Nor if the kept request is the only thing that would be summarized.
@@ -371,21 +373,31 @@ def _request(
     entries: list[tuple[Entry, list[AgentMessage]]],
     cut: int,
     keep: int,
+    sent: set[str],
 ) -> tuple[Entry | None, list[AgentMessage]]:
     """The entry of the user's request that is kept, with its messages, or None.
 
     Unlike in pi, because the summary may not copy a name exactly. It is the last message
     of the user before the cut, unless the kept part begins with one. A `custom` message
-    is not the request and does not hide it. A huge one is left to the summary, or it
-    would use up what the compaction frees.
+    is not the request and does not hide it, and a message that an extension sent with
+    `send_user_message` is not the request either: the user asked for nothing new. Only
+    when the user sent nothing before the cut does the last of those count. A huge one is
+    left to the summary, or it would use up what the compaction frees.
     """
-    if any(message["role"] == "user" for message in entries[cut][1]):
+
+    def is_user(entry: Entry, found: list[AgentMessage], *, own: bool = True) -> bool:
+        return any(message["role"] == "user" for message in found) and (
+            not own or str(entry["id"]) not in sent
+        )
+
+    if is_user(*entries[cut]):
         return None, []
-    for entry, found in reversed(entries[:cut]):
-        if any(message["role"] == "user" for message in found):
-            if sum(map(estimated_tokens, found)) > keep // 2:
-                return None, []
-            return entry, found
+    for own in (True, False):
+        for entry, found in reversed(entries[:cut]):
+            if is_user(entry, found, own=own):
+                if sum(map(estimated_tokens, found)) > keep // 2:
+                    return None, []
+                return entry, found
     return None, []
 
 
