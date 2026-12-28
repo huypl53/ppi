@@ -167,3 +167,7 @@ _Avoid_: Cancelled, refused, denied
 **Follow-up Message**:
 A message sent while the agent works, which waits until the agent would otherwise stop.
 _Avoid_: Next prompt, pending prompt
+
+**Stashed Draft**:
+A message that the user began and put aside with Ctrl-S in the terminal, with the place of the cursor, to write something else first. Ctrl-S in an empty editor brings back the last one, and `/stash` one of them. The drafts belong to the running `ppi` only: they are not sent, not saved in a **Session**, and lost when `ppi` ends.
+_Avoid_: Queue, saved message, clipboard

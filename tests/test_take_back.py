@@ -161,7 +161,7 @@ def test_up_moves_in_an_open_menu(server: FakeServer) -> None:
         window.type("/")
         window.wait("Summarize the older part")
         window.type(UP)
-        assert "Follow-up: two\nUp to edit\n" in window.wait("\n> /session")
+        assert "Follow-up: two\nUp to edit\n" in window.wait("\n> /stash")
 
 
 ASKS = """

@@ -119,8 +119,10 @@ KEYS = {
     "Up, Down": "Go through earlier messages",
     "Up": "In the first line, take back the messages that were not sent yet",
     "Ctrl-C": "Close a question, or stop all agents. Once more to not wait for their tools",
-    "": "When it is idle: clear the message, and twice in a row to leave",
+    "": "When it is idle: clear the message, which Up brings back, and twice in a row "
+    "to leave",
     "Ctrl-D": "Leave, if the message is empty",
+    "Ctrl-S": "Put the message aside, or bring back the last one that was put aside",
 }
 
 
@@ -768,6 +770,10 @@ class Conversation:
                 "Show the file, ID, name, messages, tokens and cost of the session",
                 lambda _: self._describe_session(),
             ),
+            "/stash": Command(
+                "Bring back a message that Ctrl-S put aside. Lists them, the newest first",
+                lambda _: self._choose_stashed(),
+            ),
         }
         self._dialogs = dialogs
         self._terminal = terminal = dialogs.terminal
@@ -803,6 +809,9 @@ class Conversation:
         self._ticking: asyncio.TimerHandle | None = None
         self._tokens = self._cost = ""
         """Empty before the first answer."""
+        self._stashed: list[tuple[str, int]] = []
+        """The messages put aside with Ctrl-S, with where the cursor was. The newest is
+        last. They belong to this `ppi`, and go neither into a session nor to the model."""
 
         self._editor = dialogs.draft
         self._editor.completer = ConditionalCompleter(
@@ -1008,6 +1017,10 @@ class Conversation:
         def _(_: object) -> None:
             buffer.insert_text("\n")
 
+        @keys.add("c-s")
+        def _(_: object) -> None:
+            self._stash_or_take()
+
         @keys.add(
             "up",
             filter=Condition(
@@ -1029,6 +1042,26 @@ class Conversation:
             self._quit()
 
         return keys
+
+    def _stash_or_take(self) -> None:
+        """Ctrl-S: put the draft aside, or bring back the one put aside last.
+
+        With a question open, what is typed is not the draft, so nothing is stashed.
+        """
+        if self._dialogs.is_open or self._is_leaving:
+            return
+        buffer = self._editor.buffer
+        if text := buffer.text:
+            self._stashed.append((text, buffer.cursor_position))
+            buffer.reset()
+        elif self._stashed:
+            text, cursor = self._stashed.pop()
+            buffer.text = text
+            buffer.cursor_position = cursor
+            # Like one that Up brings back: not edited, so it opens no menu.
+            self._is_edited = False
+            self._note_draft(None)
+        self._app.invalidate()
 
     def _command(self, text: str) -> str | None:
         """The command that it names. As in pi, the start of the name is enough.
@@ -1409,7 +1442,8 @@ class Conversation:
             self._quit()
         else:
             self._cleared = now
-            self._editor.buffer.reset()
+            # As in oh my pi: Up brings the draft back. It is not sent and not saved.
+            self._editor.buffer.reset(append_to_history=True)
 
     def _quit(self) -> None:
         _leave(self._app)
@@ -1623,6 +1657,42 @@ class Conversation:
         title = "How much should the model think?"
         if (answer := await self._dialogs.select(title, choices)) is not None:
             self._set_level(order[choices.index(answer)])
+
+    def _choose_stashed(self) -> None:
+        """`/stash`: the messages put aside, the newest first, as `/resume` lists sessions."""
+        if not self._stashed:
+            self._terminal.show(
+                "\nNo message is put aside. Ctrl-S puts the one you are writing aside."
+            )
+            return
+        self._start(self._ask_for_stashed(), is_command=True)
+
+    async def _ask_for_stashed(self) -> None:
+        """Bring back the one chosen from the list, with its cursor where it was."""
+        places: dict[str, int] = {}
+        for place in reversed(range(len(self._stashed))):
+            line = _flat(self._stashed[place][0]).strip() or "(only spaces)"
+            if len(line) > 80:
+                # Also the end, because long ones often begin alike.
+                line = f"{line[:50]} … {line[-25:]}"
+            while line in places:
+                line += " (another)"
+            places[line] = place
+        title = "Which message that was put aside?"
+        choice = await self._dialogs.select(title, list(places))
+        if choice is None:
+            return
+        text, cursor = self._stashed.pop(places[choice])
+        buffer = self._editor.buffer
+        # What is being written now is not lost: it goes onto the stash in its place.
+        if current := buffer.text:
+            self._stashed.append((current, buffer.cursor_position))
+        buffer.text = text
+        buffer.cursor_position = cursor
+        # As one that Up brings back: not edited, so it opens no menu and is not sent.
+        self._is_edited = False
+        self._note_draft(None)
+        self._app.invalidate()
 
     def _help(self) -> None:
         commands = self._descriptions()
@@ -1892,9 +1962,19 @@ class Conversation:
             "of_window": of_window,
             "tokens": self._tokens,
             "cost": self._cost,
+            "stashed": f" · {len(self._stashed)} stashed" if self._stashed else "",
         }
         # The least important first. What is still too long then is cut off.
-        for part in ("tokens", "cost", "name", "level", "of_window", "hint", "context"):
+        for part in (
+            "tokens",
+            "cost",
+            "name",
+            "level",
+            "of_window",
+            "stashed",
+            "hint",
+            "context",
+        ):
             if get_cwidth("".join(parts.values())) <= self._size().columns:
                 break
             parts[part] = " · " if part == "hint" and hint else ""
