@@ -117,6 +117,7 @@ KEYS = {
     "Tab": "Complete a command or a path",
     "Escape": "Close the menu",
     "Up, Down": "Go through earlier messages",
+    "Up": "In the first line, take back the messages that were not sent yet",
     "Ctrl-C": "Close a question, or stop all agents. Once more to not wait for their tools",
     "": "When it is idle: clear the message, and twice in a row to leave",
     "Ctrl-D": "Leave, if the message is empty",
@@ -1008,6 +1009,19 @@ class Conversation:
             buffer.insert_text("\n")
 
         @keys.add(
+            "up",
+            filter=Condition(
+                lambda: (
+                    self._has_queued()
+                    and buffer.document.on_first_line
+                    and not (buffer.complete_state or self._dialogs.is_open)
+                )
+            ),
+        )
+        def _(_: object) -> None:
+            self._give_back()
+
+        @keys.add(
             "c-d",
             filter=Condition(lambda: not (buffer.text or self._dialogs.is_open)),
         )
@@ -1346,6 +1360,14 @@ class Conversation:
         self._give_back()
         self._app.invalidate()
 
+    def _has_queued(self) -> bool:
+        """Whether there is anything to give back."""
+        return any(
+            item.extension is None
+            for queue in self._session.get_queue()
+            for item in queue
+        )
+
     def _give_back(self) -> None:
         """As in pi, the user decides again about what has not been sent."""
         waiting = self._session.clear_queue()
@@ -1354,7 +1376,7 @@ class Conversation:
             self._editor.text = "\n\n".join(texts)
             self._editor.buffer.cursor_position = len(self._editor.text)
             self._is_edited = False
-            # Ctrl-C does this, and is no edit.
+            # Ctrl-C or Up does this, and is no edit.
             self._note_draft(None)
 
     def _interrupt(self) -> None:
@@ -1806,6 +1828,8 @@ class Conversation:
             *(_describe_queued("Steering", item) for item in steering),
             *(_describe_queued("Follow-up", item) for item in follow_up),
         ]
+        if self._has_queued():
+            notes.append("Up to edit")
         # Those that tell what they do come last, where there is room for them.
         for call, what in sorted(
             self._tools.items(), key=lambda item: item[0] in self._progress
