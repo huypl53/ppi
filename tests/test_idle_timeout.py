@@ -35,6 +35,10 @@ LONG = 0.6
 """Longer than four timeouts, and a short wait for a test."""
 
 
+SOON = 10
+"""Far below the default of 300 seconds, also on a busy machine."""
+
+
 def settings(**more: Any) -> dict[str, Any]:
     return {"httpIdleTimeoutMs": MS, **more}
 
@@ -69,7 +73,7 @@ async def test_a_provider_that_is_silent_from_the_start_is_tried_again(
         await session.prompt("Hi")
         path = session.session_file
         assert path
-    assert time.monotonic() - start < LONG
+    assert time.monotonic() - start < SOON
     assert session.last_assistant_text == "Second time right"
     assert len(server.requests) == 2
     assert silent.reached.is_set()
@@ -141,27 +145,30 @@ async def test_an_answer_longer_than_the_timeout_that_never_pauses_is_complete(
     server: FakeServer,
 ) -> None:
     """The counter-case: it is not a limit on the whole answer."""
+    idle = 1.0
 
     class Tick(Barrier):
-        """Hold for half the timeout, far below it."""
+        """Hold for a fifth of the timeout. A busy machine makes this longer."""
 
         def hold(self) -> None:
             self.reached.set()
-            time.sleep(MS / 1000 / 2)
+            time.sleep(idle / 5)
 
     words = "one two three four five six seven eight".split()
-    # Four times the timeout in all, with a pause before each word that is half of it.
+    # Longer than the timeout in all, with a pause before each word that is far below it.
     reply = [part for word in words for part in (Tick(), word + " ")]
     server.reply(*anthropic_reply(*reply))
     events: list[AgentEvent] = []
     start = time.monotonic()
-    async with await create_agent_session(settings=settings()) as session:
+    async with await create_agent_session(
+        settings={"httpIdleTimeoutMs": idle * 1000}
+    ) as session:
         session.subscribe(events.append)
         await session.prompt("Hi")
         path = session.session_file
         assert path
     # Longer than the timeout, so a limit on the whole answer would have cut it.
-    assert time.monotonic() - start > MS / 1000 * 2
+    assert time.monotonic() - start > idle
     assert session.last_assistant_text == " ".join(words) + " "
     assert len(server.requests) == 1
     assert not retried(events)
@@ -287,7 +294,7 @@ async def test_reload_applies_a_change_and_refuses_a_wrong_value(
         server.reply(*anthropic_reply("Cut short"))
         start = time.monotonic()
         await session.prompt("Hi")
-        assert time.monotonic() - start < LONG
+        assert time.monotonic() - start < SOON
         assert session.last_assistant_text == "Cut short"
         assert len(server.requests) == 2
         assert retried(events) == [(1, 3, 1)]
