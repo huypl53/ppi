@@ -194,7 +194,7 @@ class RegisteredTool:
             listed = "\n".join(f"  - {error}" for error in errors[:MAX_ERRORS])
             raise ToolError(
                 f'Validation failed for tool "{name}":\n{listed}\n\n'
-                f"Received arguments:\n{json.dumps(arguments)}"
+                f"Received arguments:\n{json.dumps(arguments, ensure_ascii=False)}"
             )
         return json_copy(self.defaults) | given
 
