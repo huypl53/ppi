@@ -572,9 +572,12 @@ class ExtensionAPI:
         - `session_before_compact`: the older part of the conversation is about to be
           summarized. Return `{"cancel": True}` to prevent that, or your own summary as
           `{"compaction": {"summary": "...", "firstKeptEntryId": "...",
-          "tokensBefore": 0}}`, with the last two from `event["preparation"]`. As in pi,
-          the last summary counts, and `before_provider_request` does not get the
-          request that ppi makes for its own. `session_compact`: the summary is saved.
+          "tokensBefore": 0}}`, with the last two from `event["preparation"]`. If the
+          preparation has `requestEntryId`, ppi keeps that message of the user word for
+          word after your summary too, as long as you leave `firstKeptEntryId` as it was
+          proposed. As in pi, the last summary counts, and `before_provider_request` does
+          not get the request that ppi makes for its own. `session_compact`: the summary
+          is saved.
         - `input`: the user, or `send_user_message`, sent a text. Return
           `{"action": "transform", "text": "..."}` to change it, or
           `{"action": "handled"}` so that the agent does not see it.

@@ -374,6 +374,9 @@ class CompactionResult(TypedDict):
 
     summary: str
     firstKeptEntryId: str
+    requestEntryId: NotRequired[str]
+    """Not in pi: the message of the user that a compaction keeps word for word, right
+    after the summary, because it cut its turn in two."""
     tokensBefore: int
     estimatedTokensAfter: NotRequired[int]
     usage: NotRequired[Usage]
@@ -479,6 +482,9 @@ class CompactionPreparation(TypedDict):
     """What a compaction will do."""
 
     firstKeptEntryId: str
+    requestEntryId: NotRequired[str]
+    """The message of the user that is kept word for word, right after the summary,
+    because the compaction cuts its turn in two. Not in pi."""
     messagesToSummarize: list[AgentMessage]
     turnPrefixMessages: list[AgentMessage]
     """The beginning of a long turn whose end is kept. It is summarized on its own."""

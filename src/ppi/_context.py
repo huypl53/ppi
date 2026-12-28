@@ -200,9 +200,12 @@ def conversation(branch: list[Entry]) -> list[AgentMessage]:
 def projected(branch: list[Entry]) -> list[tuple[Entry, list[AgentMessage]]]:
     """The entries that are still part of the context, with the messages of each.
 
-    The latest compaction comes first, followed by the entries that it kept.
+    The latest compaction comes first, then the request of the user that it keeps word
+    for word, followed by the entries that it kept.
     """
     selected, kept = branch, list[Entry]()
+    # Those from the request on, because a `context_edit` of it still counts.
+    earlier: list[Entry] = []
     places = [i for i, e in enumerate(branch) if e.get("type") == "compaction"]
     if places:
         compaction, before = branch[places[-1]], branch[: places[-1]]
@@ -214,9 +217,13 @@ def projected(branch: list[Entry]) -> list[tuple[Entry, list[AgentMessage]]]:
             if entry.get("type") != "compaction"
             and _object(entry.get("message")).get("role") != "system"
         ]
+        place = _kept_request(compaction, before, start)
+        if place is not None:
+            earlier = before[place:]
+            kept = [before[place], *kept]
         selected = [compaction, *kept, *branch[places[-1] + 1 :]]
     edits: dict[object, object] = {}
-    for entry in selected:
+    for entry in [*earlier, *selected]:
         if entry.get("type") == "context_edit" and "replacement" in entry:
             edits[str(entry.get("targetId"))] = entry["replacement"]
 
@@ -247,6 +254,22 @@ def projected(branch: list[Entry]) -> list[tuple[Entry, list[AgentMessage]]]:
                     ]
             messages.append(message)
     return result
+
+
+def _kept_request(compaction: Entry, before: list[Entry], start: int) -> int | None:
+    """Where in `before` the message of the user is that the compaction keeps word for
+    word, or None. It has to come before the first kept entry, and to be a message of
+    the user: a file from elsewhere may say anything.
+    """
+    id_ = compaction.get("requestEntryId")
+    if not isinstance(id_, str):
+        return None
+    place = next((i for i, e in enumerate(before[:start]) if e["id"] == id_), None)
+    if place is None or before[place].get("type") != "message":
+        return None
+    return (
+        place if _object(before[place].get("message")).get("role") == "user" else None
+    )
 
 
 def _raw_messages(entry: Entry) -> list[Entry]:

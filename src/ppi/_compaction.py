@@ -219,6 +219,12 @@ async def compact(
             session, request, preparation, instructions, spent
         )
         is_ours = decision.result is None
+        result = result.copy()
+        # An extension does not choose it, but may keep something else than proposed.
+        result.pop("requestEntryId", None)
+        if result["firstKeptEntryId"] == preparation["firstKeptEntryId"]:
+            if kept_request := preparation.get("requestEntryId"):
+                result["requestEntryId"] = kept_request
         _save(session, result, failed, requested, is_from_extension=not is_ours)
     except Exception as failure:  # noqa: BLE001
         error = failure
@@ -323,9 +329,11 @@ def prepare(
         start -= 1
     if not _starts_turn(entries[start][1]):
         start = cut
+    request = _request(entries, cut, settings["keepRecentTokens"])
     history = [message for _, found in entries[:start] for message in found]
     prefix = [message for _, found in entries[start:cut] for message in found]
-    if not (history or prefix):
+    # Nor if the kept request is the only thing that would be summarized.
+    if len(history) + len(prefix) <= len(request[1]):
         return None
 
     files: dict[str, set[str]] = {"read": set(), "write": set(), "edit": set()}
@@ -354,7 +362,31 @@ def prepare(
     summary = previous.get("summary")
     if summary and isinstance(summary, str):
         preparation["previousSummary"] = summary
+    if request[0] is not None:
+        preparation["requestEntryId"] = str(request[0]["id"])
     return preparation
+
+
+def _request(
+    entries: list[tuple[Entry, list[AgentMessage]]],
+    cut: int,
+    keep: int,
+) -> tuple[Entry | None, list[AgentMessage]]:
+    """The entry of the user's request that is kept, with its messages, or None.
+
+    Unlike in pi, because the summary may not copy a name exactly. It is the last message
+    of the user before the cut, unless the kept part begins with one. A `custom` message
+    is not the request and does not hide it. A huge one is left to the summary, or it
+    would use up what the compaction frees.
+    """
+    if any(message["role"] == "user" for message in entries[cut][1]):
+        return None, []
+    for entry, found in reversed(entries[:cut]):
+        if any(message["role"] == "user" for message in found):
+            if sum(map(estimated_tokens, found)) > keep // 2:
+                return None, []
+            return entry, found
+    return None, []
 
 
 def _starts_turn(messages: list[AgentMessage]) -> bool:

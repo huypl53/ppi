@@ -350,8 +350,12 @@ async def test_cut_never_separates_a_call_from_its_result(
     )
     assert "[... 38001 more characters truncated]" in turn
     assert turn.endswith("Additional focus: Names")
-    call, result = server.requests[-1].body["messages"][1:3]
+    # The request of the split turn stays word for word, right after the summary.
+    summary, request, call, result, go_on = server.requests[-1].body["messages"]
+    assert request["content"][0]["text"] == "Read a lot"
+    assert entry["requestEntryId"] == "e7"
     assert call["content"][0]["id"] == result["content"][0]["tool_use_id"] == "b"
+    assert go_on["content"][0]["text"] == "Go on"
 
 
 async def test_summary_is_updated_with_the_files_of_the_last_one(

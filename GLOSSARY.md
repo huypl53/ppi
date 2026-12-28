@@ -93,7 +93,7 @@ How much of the model's context window the conversation takes now: the last coun
 _Avoid_: Context size, fill level
 
 **Compaction**:
-Replacing the older part of a conversation with a summary in what the model gets. The **Session** keeps all **Entries**, and a new one holds the summary and names the first that is kept.
+Replacing the older part of a conversation with a summary in what the model gets. The **Session** keeps all **Entries**, and a new one holds the summary and names the first that is kept, and the message of the user that it keeps word for word when the cut falls inside a turn.
 _Avoid_: Truncation, pruning, compression
 
 **Fork**:
