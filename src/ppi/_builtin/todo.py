@@ -2,7 +2,8 @@
 
 The session holds the list, in the details of the last result of the tool. What the model
 is told counts, so the list is read from the results as they were saved, and not when the
-tool runs: another extension may have changed or replaced them.
+tool runs: another extension may have changed or replaced them. Only
+an update that follows another call in the same reply starts from what that one made.
 """
 
 import re
@@ -32,6 +33,7 @@ from ppi import (
 
 SETTING = "todoReminders"
 STATUSES = ("pending", "in_progress", "blocked", "done")
+UNFINISHED = STATUSES[:3]
 WORK = ("bash", "edit", "write")
 
 WORK_LIMIT = 12
@@ -48,20 +50,25 @@ SKIPPED = ("Ps", "Pe", "Pi", "Pf", "So", "Sk")
 """The Unicode categories of brackets, quotes and emoji."""
 
 DESCRIPTION = """\
-Keep the todo list of the current work. Each call replaces the whole list, so send all \
-items, also the done ones. Use the status blocked for what you cannot finish without the \
-user or something else."""
+Keep the todo list of the current work. Make the list with todos. After that, change the \
+status of items with update, such as {"update": [{"id": 1, "status": "done"}, {"id": 2, \
+"status": "in_progress"}]}: id is the place in the list, from 1. The result shows the \
+unfinished items, also if update is empty. Use the status blocked for what you cannot \
+finish without the user or something else."""
 GUIDELINES = [
     "Use todo to plan work that takes three or more separate steps. Do not use it for "
     "questions and small changes",
-    "Update todo when you start or finish a step. Set an item to done only once it "
-    "really is",
+    "When you start or finish a step, call todo with update, and not with the whole list "
+    "again. Set an item to done only once it really is",
+    "Send todo in the same reply as the next tool call of the work, not alone",
 ]
 PARAMETERS = {
     "type": "object",
     "properties": {
         "todos": {
             "type": "array",
+            "description": "The whole list, also the done items. Only for a new list, or "
+            "to add, remove or reword items",
             "items": {
                 "type": "object",
                 "properties": {
@@ -70,9 +77,22 @@ PARAMETERS = {
                 },
                 "required": ["text", "status"],
             },
-        }
+        },
+        "update": {
+            "type": "array",
+            "description": "Only the items whose status changes",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "id": {"type": "integer", "minimum": 1},
+                    "status": {"type": "string", "enum": list(STATUSES)},
+                },
+                "required": ["id", "status"],
+            },
+        },
     },
-    "required": ["todos"],
+    # Exactly one of them. The tool checks that, because some providers refuse a schema
+    # with oneOf at the top.
 }
 
 # The model reads these as if the user had sent them, so they say who did.
@@ -124,6 +144,8 @@ def extension(pi: ExtensionAPI) -> None:
     prompt = Prompt()
     is_from_user = True
     reminds = pi.get_settings().get(SETTING, True)
+    latest: list[Item] | None = None
+    """What the last call of this reply made. Its result is not saved yet."""
     if not isinstance(reminds, bool):
         raise SettingsError(
             f'"{SETTING}" in the settings must be true or false, not {reminds!r}.'
@@ -137,16 +159,30 @@ def extension(pi: ExtensionAPI) -> None:
         prompt_guidelines=GUIDELINES,
     )
     async def _(arguments: dict[str, object], _: ToolContext) -> ToolResult:
-        given = read(arguments)
-        if given is None:
+        # The calls of a reply start in their order, and nothing here waits, so each one
+        # sees what those before it made.
+        nonlocal latest
+        if ("todos" in arguments) == ("update" in arguments):
             raise ValueError(
-                "An item has an empty text. The list has not changed. Send all items "
-                "again, each with a text."
+                "Send either todos with the whole list, or update with the number and the "
+                "new status of each item to change. The list has not changed."
             )
-        text = "\n".join([*map(describe, given), progress(given)])
+        if "update" in arguments:
+            new = updated(items if latest is None else latest, arguments["update"])
+            lines = [progress(new), *map(describe, numbered(new, UNFINISHED))]
+        else:
+            new = read(arguments)
+            if new is None:
+                raise ValueError(
+                    "An item has an empty text. The list has not changed. Send all items "
+                    "again, each with a text."
+                )
+            # The model has just written the items.
+            lines = [progress(new)]
+        latest = new
         return {
-            "content": [{"type": "text", "text": text}],
-            "details": {"todos": given},
+            "content": [{"type": "text", "text": "\n".join(lines)}],
+            "details": {"todos": new},
         }
 
     @pi.register_command("todos")
@@ -159,7 +195,7 @@ def extension(pi: ExtensionAPI) -> None:
                 "extension, or --tools or --no-tools leaves it out."
             )
         elif items:
-            ctx.ui.notify("\n".join([*map(describe, items), progress(items)]))
+            ctx.ui.notify("\n".join([*map(describe, numbered(items)), progress(items)]))
         else:
             ctx.ui.notify("The todo list is empty.")
 
@@ -193,7 +229,8 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("before_agent_start")
     def _(event: BeforeAgentStartEvent, ctx: ExtensionContext) -> None:
-        nonlocal prompt
+        nonlocal prompt, latest
+        latest = None
         # Work that an extension starts gets no new reminders, or two extensions could
         # keep each other going for ever.
         if event["messageType"] == "user" and is_from_user:
@@ -211,7 +248,8 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("turn_end")
     def _(event: TurnEndEvent, ctx: ExtensionContext) -> None:
-        nonlocal items
+        nonlocal items, latest
+        latest = None
         results = event["toolResults"]
         if pi.clear_queue() and prompt.is_waiting:
             # The agent went on without the stop reminder, which may be out of date now.
@@ -234,7 +272,7 @@ def extension(pi: ExtensionAPI) -> None:
         show_status(ctx)
         if not results or prompt.work < WORK_LIMIT or not may_remind(ctx):
             return
-        if unfinished := [item for item in items if item["status"] != "done"]:
+        if unfinished := numbered(items, UNFINISHED):
             if prompt.stale < MAX_STALE:
                 prompt.stale += 1
                 prompt.work = 0
@@ -245,7 +283,7 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("agent_end")
     def _(event: AgentEndEvent, ctx: ExtensionContext) -> None:
-        left = [item for item in items if item["status"] in ("pending", "in_progress")]
+        left = numbered(items, ("pending", "in_progress"))
         answers = [m for m in event["messages"] if m["role"] == "assistant"]
         if (
             left
@@ -268,7 +306,7 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("session_compact")
     def _(_: SessionCompactEvent, __: ExtensionContext) -> None:
-        unfinished = [item for item in items if item["status"] != "done"]
+        unfinished = numbered(items, UNFINISHED)
         if unfinished and is_usable():
             add(COMPACTED, unfinished)
 
@@ -284,11 +322,11 @@ def extension(pi: ExtensionAPI) -> None:
     def may_remind(ctx: ExtensionContext) -> bool:
         return reminds and not ctx.signal.cancelled and is_usable()
 
-    def add(text: str, about: Iterable[Item] = ()) -> None:
+    def add(text: str, about: Iterable[tuple[int, Item]] = ()) -> None:
         """For the next request, without making the agent go on."""
         pi.send_message(message(text, about), trigger_turn=False)
 
-    def message(text: str, about: Iterable[Item]) -> NewCustomMessage:
+    def message(text: str, about: Iterable[tuple[int, Item]]) -> NewCustomMessage:
         content = text.format(items=shorten(list(about)))
         return {"customType": pi.name, "content": content, "display": True}
 
@@ -322,12 +360,59 @@ def read(details: object) -> list[Item] | None:
     return items
 
 
-def describe(item: Item) -> str:
+def updated(items: list[Item], changes: object) -> list[Item]:
+    """The list with other statuses. Raises ValueError if a change does not fit it."""
+    if not items:
+        raise ValueError("There is no todo list yet. Send all items with todos first.")
+    new = dict(numbered(items))
+    changed: set[int] = set()
+    for change in changes if isinstance(changes, list) else [changes]:
+        match change:
+            # JSON Schema takes 3.0 for an integer, too.
+            case {"id": int(id_) | float(id_), "status": str(status), **more}:
+                number = int(id_)
+            case _:
+                raise ValueError(
+                    "Each item of update needs an id and a status. The list has not changed."
+                )
+        if number not in new:
+            raise ValueError(
+                f"There is no item {number}, only 1 to {len(items)}. The list has not "
+                "changed."
+            )
+        if number in changed:
+            raise ValueError(
+                f"Item {number} is there twice in update. The list has not changed."
+            )
+        if more:
+            raise ValueError(
+                f"update changes only the status, but item {number} also has "
+                f"{', '.join(map(str, more))}. The list has not changed. Send all items "
+                "with todos to change more."
+            )
+        changed.add(number)
+        new[number] = {**new[number], "status": status}
+    return list(new.values())
+
+
+def numbered(
+    items: list[Item], statuses: Iterable[str] = STATUSES
+) -> list[tuple[int, Item]]:
+    """Those with one of the statuses, each with its place in the whole list."""
+    return [
+        (number, item)
+        for number, item in enumerate(items, 1)
+        if item["status"] in statuses
+    ]
+
+
+def describe(numbered_item: tuple[int, Item]) -> str:
+    number, item = numbered_item
     mark = "x" if item["status"] == "done" else " "
     note = (
         f" ({item['status']})" if item["status"] in ("in_progress", "blocked") else ""
     )
-    return f"[{mark}] {item['text']}{note}"
+    return f"{number}. [{mark}] {item['text']}{note}"
 
 
 def progress(items: list[Item]) -> str:
@@ -338,14 +423,14 @@ def progress(items: list[Item]) -> str:
     return f"{done}/{len(items)} done{now}"
 
 
-def shorten(items: list[Item]) -> str:
+def shorten(items: list[tuple[int, Item]]) -> str:
     """The items for a reminder. The whole list is still in the conversation or file."""
     lines = []
-    for item in items[:MAX_SHOWN]:
+    for number, item in items[:MAX_SHOWN]:
         text = item["text"]
         if len(text) > MAX_LENGTH:
             text = f"{text[: MAX_LENGTH - 1]}…"
-        lines.append(describe({**item, "text": text}))
+        lines.append(describe((number, {**item, "text": text})))
     if left := len(items) - len(lines):
         lines.append(f"({left} more)")
     return "\n".join(lines)

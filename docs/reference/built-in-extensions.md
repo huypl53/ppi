@@ -18,7 +18,14 @@ A model that is stuck repeats the same tool call. The guard watches for one that
 
 ## todo
 
-The model keeps a list for work with several steps. Each call of its tool `todo` replaces the whole list. An item is `pending`, `in_progress`, `blocked` or `done`. The status line shows the progress, and `/todos` the list. The session holds it, so it is the right one after you continue, fork or reload, and after a compaction the model is told what is unfinished.
+The model keeps a list for work with several steps, with its tool `todo`. An item is `pending`, `in_progress`, `blocked` or `done`. The status line shows the progress, and `/todos` the list with the number of each item. The session holds it, so it is the right one after you continue, fork or reload, and after a compaction the model is told what is unfinished.
+
+Its tool takes one of two things:
+
+- `todos` replaces the whole list. The model reads only the progress line back, because it has just written the items.
+- `update` changes the status of single items by their number, such as `{"update": [{"id": 3, "status": "done"}]}`. The number is the place in the whole list. The model reads the unfinished items back, also after an empty `update`, which changes nothing.
+
+A call with a mistake, such as a number that is not there, changes nothing. Another extension can [block a call or change its result](audit.md), and the list is then what the session holds.
 
 The agent is reminded, with a message that you see and that the session keeps under the name `builtin:todo`:
 
@@ -26,7 +33,7 @@ The agent is reminded, with a message that you see and that the session keeps un
 - twice for each prompt at most, after 12 such calls without an update of a list that is not finished.
 - three times for each prompt at most, when it stops and an item is `pending` or `in_progress`. It then goes on, and `ppi -p` prints each answer. That does not happen after an interrupt, an error or an answer that ends in a question mark, and not again once such a reminder has led to no tool call.
 
-What you send while the agent works belongs to the same prompt, and so does what an extension sends. A reminder shows at most 20 items, and the beginning of a long one. `"todoReminders": false` in the settings turns the reminders off:
+What you send while the agent works belongs to the same prompt, and so does what an extension sends. A reminder shows at most 20 items, and the beginning of a long one, each with its number in the whole list. `"todoReminders": false` in the settings turns the reminders off:
 
 ```json
 { "extensions": ["builtin:todo"], "todoReminders": false }

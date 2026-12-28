@@ -30,6 +30,7 @@ from ppi import (
     MessageReplacement,
     ToolCallDecision,
     ToolCallEvent,
+    ToolExecutionEnd,
     ToolResult,
     ToolResultEvent,
     ToolResultPatch,
@@ -52,6 +53,44 @@ COMPACTED = "was summarized"
 def todo(*items: tuple[str, str]) -> tuple[str, dict[str, Any]]:
     given = [{"text": text, "status": status} for text, status in items]
     return "todo", {"todos": given}
+
+
+def update(*changes: tuple[int, str]) -> tuple[str, dict[str, Any]]:
+    return "todo", {
+        "update": [{"id": id_, "status": status} for id_, status in changes]
+    }
+
+
+SEVEN = todo(
+    ("Read the issue", "done"),
+    ("Classify the special cases", "done"),
+    ("Write the test", "pending"),
+    ("Fix the loop", "pending"),
+    ("Fix the reminder", "pending"),
+    ("Run the suite", "pending"),
+    ("Write the docs", "pending"),
+)
+AFTER = todo(
+    ("Read the issue", "done"),
+    ("Classify the special cases", "done"),
+    ("Write the test", "done"),
+    ("Fix the loop", "in_progress"),
+    ("Fix the reminder", "pending"),
+    ("Run the suite", "pending"),
+    ("Write the docs", "pending"),
+)
+LISTED = "\n".join(
+    [
+        "1. [x] Read the issue",
+        "2. [x] Classify the special cases",
+        "3. [x] Write the test",
+        "4. [ ] Fix the loop (in_progress)",
+        "5. [ ] Fix the reminder",
+        "6. [ ] Run the suite",
+        "7. [ ] Write the docs",
+        "3/7 done: Fix the loop",
+    ]
+)
 
 
 OPEN = todo(("Read", "done"), ("Fix", "in_progress"), ("Test", "pending"))
@@ -86,6 +125,11 @@ def last_result(session: AgentSession) -> Any:
     return [m for m in session.messages if m["role"] == "toolResult"][-1]
 
 
+def text_of(result: Any) -> str:
+    """The text of a tool result."""
+    return result["content"][0]["text"]
+
+
 # The list
 
 
@@ -99,8 +143,8 @@ async def test_each_call_replaces_the_list(server: FakeServer) -> None:
         await session.prompt("Go")
         result = last_result(session)
         await session.prompt("/todos")
-    text = "[x] Fix [x] it\n[ ] Ask (blocked)\n1/2 done"
-    assert result["content"] == [{"type": "text", "text": text}]
+    # Only the progress, because the model has just written the list.
+    assert result["content"] == [{"type": "text", "text": "1/2 done"}]
     assert result["details"] == {
         "todos": [
             {"text": "Fix [x] it", "status": "done"},
@@ -113,7 +157,7 @@ async def test_each_call_replaces_the_list(server: FakeServer) -> None:
         ("info", "The todo list is empty."),
         ("todo", "Todo 1/3 done: Fix"),
         ("todo", "Todo 1/2 done"),
-        ("info", text),
+        ("info", "1. [x] Fix [x] it\n2. [ ] Ask (blocked)\n1/2 done"),
     ]
 
 
@@ -139,7 +183,7 @@ async def test_an_invalid_list_changes_nothing(server: FakeServer, bad: Any) -> 
         await session.prompt("Go")
         assert last_result(session)["isError"]
         await session.prompt("/todos")
-    assert user.seen[-1] == ("info", "[x] Read\n1/1 done")
+    assert user.seen[-1] == ("info", "1. [x] Read\n1/1 done")
 
 
 async def test_an_empty_list_clears_it(server: FakeServer) -> None:
@@ -366,7 +410,7 @@ async def test_it_goes_on_at_most_three_times(server: FakeServer) -> None:
     text = next(m for m in messages if m["role"] == "custom")["content"][0].get(
         "text", ""
     )
-    assert "[ ] Fix (in_progress)\n[ ] Test\n" in text
+    assert "2. [ ] Fix (in_progress)\n3. [ ] Test\n" in text
     assert "Read" not in text
 
 
@@ -647,7 +691,7 @@ async def test_an_abort_during_a_slow_handler_does_not_lose_the_list(
         await session.prompt("Go")
         assert user.seen[-1] == ("todo", "Todo 1/1 done")
         await session.prompt("/todos")
-        assert user.seen[-1] == ("info", "[x] Read\n1/1 done")
+        assert user.seen[-1] == ("info", "1. [x] Read\n1/1 done")
 
 
 async def test_a_list_that_was_replaced_when_saved_counts_after_an_abort(
@@ -675,7 +719,7 @@ async def test_a_list_that_was_replaced_when_saved_counts_after_an_abort(
     async with await started(change, ui=user) as session:
         await session.prompt("Go")
         await session.prompt("/todos")
-        assert user.seen[-1] == ("info", "[x] Read\n1/1 done")
+        assert user.seen[-1] == ("info", "1. [x] Read\n1/1 done")
         await session.prompt("Go")
         assert reminders(session.messages) == []
     assert len(server.requests) == 2
@@ -742,7 +786,7 @@ async def test_the_model_gets_the_unfinished_items_after_a_compaction(
         await session.prompt("Fix")
         assert reminders(session.messages) == [COMPACTED]
     *_, note, prompt = [text for _, *texts in conversation(server) for text in texts]
-    assert "[ ] Fix\n[ ] Ask (blocked)" in note
+    assert "2. [ ] Fix\n3. [ ] Ask (blocked)" in note
     assert "Read" not in note
     assert prompt == "Fix"
 
@@ -981,7 +1025,527 @@ async def test_a_child_session_has_no_list(server: FakeServer) -> None:
     assert "todo" not in body
 
 
+# Update of single items
+
+
+async def test_a_whole_list_costs_only_the_progress_in_the_result(
+    server: FakeServer,
+) -> None:
+    user = User()
+    tools(server, SEVEN)
+    tools(server, update((3, "done"), (4, "in_progress")))
+    says(server, "Ok")
+    async with await started(ui=user) as session:
+        await session.prompt("Go")
+        first, second = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    # What the model writes, and what it reads back.
+    assert len(json.dumps(SEVEN[1])) > len(
+        json.dumps(update((3, "done"), (4, "in_progress"))[1])
+    )
+    assert first["content"] == [{"type": "text", "text": "2/7 done"}]
+    assert first["details"] == SEVEN[1]
+    assert second["isError"] is False
+    assert second["content"] == [
+        {
+            "type": "text",
+            "text": "3/7 done: Fix the loop\n4. [ ] Fix the loop (in_progress)\n"
+            "5. [ ] Fix the reminder\n6. [ ] Run the suite\n7. [ ] Write the docs",
+        }
+    ]
+    assert second["details"] == AFTER[1]
+    assert user.seen[-2:] == [
+        ("todo", "Todo 3/7 done: Fix the loop"),
+        ("info", LISTED),
+    ]
+    # The schema has no anyOf or oneOf at the top, and nothing required.
+    (tool,) = [t for t in server.requests[0].body["tools"] if t["name"] == "todo"]
+    assert set(tool["input_schema"]) == {"type", "properties"}
+    assert set(tool["input_schema"]["properties"]) == {"todos", "update"}
+
+
+async def test_an_empty_update_shows_the_list(server: FakeServer) -> None:
+    tools(server, SEVEN)
+    tools(server, update())
+    says(server, "Ok")
+    async with await started() as session:
+        await session.prompt("Go")
+        first, second = [m for m in session.messages if m["role"] == "toolResult"]
+    assert first["details"] == second["details"] == SEVEN[1]
+    assert text_of(second).startswith("2/7 done\n3. [ ] Write the test\n")
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        # An unknown number, also one beyond and zero.
+        update((8, "done")),
+        update((0, "done")),
+        update((3, "done"), (9, "done")),
+        # The same number twice, also with the same status.
+        update((3, "done"), (3, "pending")),
+        update((3, "done"), (3, "done")),
+        # Both, and neither.
+        ("todo", {"todos": DONE[1]["todos"], "update": [{"id": 3, "status": "done"}]}),
+        ("todo", {}),
+        # An update that is not a list, or whose items are not what they should be.
+        ("todo", {"update": 3}),
+        ("todo", {"update": [{"id": 3}]}),
+        ("todo", {"update": [{"status": "done"}]}),
+        ("todo", {"update": [{"id": 3, "status": "started"}]}),
+        ("todo", {"update": [{"id": "three", "status": "done"}]}),
+        # Only a status can change.
+        ("todo", {"update": [{"id": 3, "status": "done", "text": "Other"}]}),
+    ],
+)
+async def test_a_wrong_update_changes_nothing(server: FakeServer, bad: Any) -> None:
+    user = User()
+    tools(server, OPEN)
+    tools(server, bad)
+    says(server, "Ok")
+    async with await started(ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    assert results[-1]["isError"]
+    assert "details" not in results[-1]
+    assert user.seen[-2:] == [
+        ("todo", "Todo 1/3 done: Fix"),
+        ("info", "1. [x] Read\n2. [ ] Fix (in_progress)\n3. [ ] Test\n1/3 done: Fix"),
+    ]
+
+
+@pytest.mark.parametrize(
+    ("changes", "said"),
+    [
+        (update((9, "done")), "There is no item 9, only 1 to 3"),
+        (update((3, "done"), (3, "done")), "Item 3 is there twice"),
+        (
+            (
+                "todo",
+                {"todos": DONE[1]["todos"], "update": [{"id": 1, "status": "done"}]},
+            ),
+            "Send either todos with the whole list, or update",
+        ),
+        (("todo", {}), "Send either todos with the whole list, or update"),
+        (
+            ("todo", {"update": [{"id": 2, "status": "done", "text": "Other"}]}),
+            "changes only the status",
+        ),
+    ],
+)
+async def test_an_error_says_what_to_do(
+    server: FakeServer, changes: tuple[str, dict[str, Any]], said: str
+) -> None:
+    tools(server, OPEN)
+    tools(server, changes)
+    says(server, "Ok")
+    async with await started() as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+    text = text_of(results[-1])
+    assert said in text
+    assert "has not changed" in text
+
+
+async def test_the_valid_part_of_a_wrong_update_changes_nothing_too(
+    server: FakeServer,
+) -> None:
+    tools(server, OPEN)
+    tools(server, update((2, "done"), (7, "done")))
+    says(server, "Ok")
+    async with await started() as session:
+        await session.prompt("Go")
+        *_, last = [m for m in session.messages if m["role"] == "toolResult"]
+    assert last["isError"]
+    # The list is still the one that was saved.
+    turns = server.requests[-1].body["messages"]
+    assert json.dumps(OPEN[1]) in json.dumps(turns)
+    assert json.dumps(todo(("Read", "done"), ("Fix", "done"))[1]) not in json.dumps(
+        turns
+    )
+
+
+async def test_an_update_without_a_list_is_an_error(server: FakeServer) -> None:
+    user = User()
+    tools(server, update((1, "done")))
+    tools(server, update())
+    says(server, "Ok")
+    async with await started(ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    assert [r["isError"] for r in results] == [True, True]
+    assert "There is no todo list yet" in text_of(results[0])
+    assert user.seen[-1] == ("info", "The todo list is empty.")
+
+
+async def test_two_updates_in_one_reply_both_count(server: FakeServer) -> None:
+    user = User()
+    tools(server, SEVEN)
+    tools(
+        server,
+        update((3, "done")),
+        update((4, "in_progress"), (7, "blocked")),
+    )
+    says(server, "Ok")
+    async with await started(ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    expected = todo(
+        ("Read the issue", "done"),
+        ("Classify the special cases", "done"),
+        ("Write the test", "done"),
+        ("Fix the loop", "in_progress"),
+        ("Fix the reminder", "pending"),
+        ("Run the suite", "pending"),
+        ("Write the docs", "blocked"),
+    )[1]
+    assert results[-1]["isError"] is False
+    assert results[-1]["details"] == expected
+    # The second worked on what the first had made, and shows the numbers of the list.
+    assert text_of(results[-2]).startswith(
+        "3/7 done\n4. [ ] Fix the loop\n5. [ ] Fix the reminder\n"
+    )
+    assert text_of(results[-1]).startswith(
+        "3/7 done: Fix the loop\n4. [ ] Fix the loop (in_progress)\n"
+        "5. [ ] Fix the reminder\n6. [ ] Run the suite\n7. [ ] Write the docs (blocked)"
+    )
+    assert user.seen[-2:] == [
+        ("todo", "Todo 3/7 done: Fix the loop"),
+        (
+            "info",
+            LISTED.replace("7. [ ] Write the docs", "7. [ ] Write the docs (blocked)"),
+        ),
+    ]
+
+
+async def test_the_updates_of_one_reply_do_not_wait_for_a_slow_call(
+    server: FakeServer,
+) -> None:
+    ends: list[str] = []
+
+    def watch(pi: ExtensionAPI) -> None:
+        @pi.on("tool_execution_end")
+        def _(event: ToolExecutionEnd, __: ExtensionContext) -> None:
+            ends.append(event["toolName"])
+
+    user = User()
+    tools(server, SEVEN)
+    tools(
+        server,
+        ("bash", {"command": "sleep 1"}),
+        update((3, "done")),
+        update((4, "in_progress")),
+    )
+    says(server, "Ok")
+    async with await started(watch, ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    # Both todo calls ended before bash did, so the tool is not sequential.
+    assert ends.index("bash") == len(ends) - 1
+    assert results[-1]["details"] == AFTER[1]
+    assert user.seen[-1] == ("info", LISTED)
+
+
+async def test_an_update_after_a_new_list_in_one_reply_applies_to_it(
+    server: FakeServer,
+) -> None:
+    user = User()
+    tools(server, OPEN)
+    tools(
+        server,
+        todo(("A", "done"), ("B", "pending"), ("C", "pending")),
+        update((2, "in_progress")),
+    )
+    says(server, "Ok")
+    async with await started(ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    assert (
+        results[-1]["details"]
+        == todo(("A", "done"), ("B", "in_progress"), ("C", "pending"))[1]
+    )
+    assert user.seen[-2:] == [
+        ("todo", "Todo 1/3 done: B"),
+        ("info", "1. [x] A\n2. [ ] B (in_progress)\n3. [ ] C\n1/3 done: B"),
+    ]
+
+
+async def test_an_update_after_a_blocked_call_in_the_same_reply_goes_on(
+    server: FakeServer,
+) -> None:
+    def gate(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def _(event: ToolCallEvent, _: ExtensionContext) -> ToolCallDecision | None:
+            return {"block": True} if event["toolCallId"] == "toolu_10" else None
+
+    user = User()
+    tools(server, SEVEN)
+    server.reply(
+        *anthropic_tools(
+            update((3, "done")),
+            update((3, "done"), (4, "in_progress")),
+            first_id=10,
+        )
+    )
+    says(server, "Ok")
+    async with await started(gate, ui=user) as session:
+        await session.prompt("Go")
+        results = [m for m in session.messages if m["role"] == "toolResult"]
+        await session.prompt("/todos")
+    # The first call of the second reply is blocked; the second goes on from the list
+    # that was saved, where 3 is still pending, so it can set 3 and 4.
+    assert [r["isError"] for r in results[1:]] == [True, False]
+    assert user.seen[-1] == ("info", LISTED)
+
+
+async def test_an_update_in_the_next_turn_starts_from_what_was_saved(
+    server: FakeServer,
+) -> None:
+    """The first call was blocked, made an error or given another list when saved."""
+
+    def block(pi: ExtensionAPI) -> None:
+        @pi.on("tool_call")
+        def _(event: ToolCallEvent, _: ExtensionContext) -> ToolCallDecision | None:
+            if event["toolCallId"] == "toolu_0":
+                return {"block": True, "reason": "Not this time"}
+            return None
+
+    def fail(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        def _(event: ToolResultEvent, __: ExtensionContext) -> ToolResultPatch | None:
+            if event["toolCallId"] == "toolu_0":
+                return {"isError": True, "content": [{"type": "text", "text": "Lost"}]}
+            return None
+
+    def replace(pi: ExtensionAPI) -> None:
+        @pi.on("tool_result")
+        def _(event: ToolResultEvent, __: ExtensionContext) -> ToolResultPatch | None:
+            if event["toolCallId"] == "toolu_0":
+                return {"details": todo(("Other", "pending"))[1]}
+            return None
+
+    for other, listed in (
+        (block, "The todo list is empty."),
+        (fail, "The todo list is empty."),
+        (replace, "1. [ ] Other (in_progress)\n0/1 done: Other"),
+    ):
+        user = User()
+        tools(server, OPEN)
+        says(server, "Ok")
+        server.reply(*anthropic_tools(update((1, "in_progress")), first_id=10))
+        says(server, "Ok")
+        async with await started(other, ui=user) as session:
+            await session.prompt("Go")
+            await session.prompt("Go")
+            results = [m for m in session.messages if m["role"] == "toolResult"]
+            await session.prompt("/todos")
+        first, second = results
+        # Not what the tool had computed: the first call counts only as it was saved.
+        assert first["isError"] is (other is not replace)
+        assert second["isError"] is (other is not replace)
+        if other is replace:
+            assert second["details"] == todo(("Other", "in_progress"))[1]
+        else:
+            assert "There is no todo list yet" in text_of(second)
+        assert user.seen[-1] == ("info", listed)
+
+
+async def test_continue_and_fork_go_on_with_update(server: FakeServer) -> None:
+    tools(server, OPEN)
+    says(server, "Ok?", "Sure?")
+    async with await started() as session:
+        await session.prompt("First")
+        await session.prompt("Second")
+        path = session.session_file
+    assert path
+    second = next(
+        entry["id"]
+        for entry in map(json.loads, path.read_text("utf-8").splitlines())
+        if "Second" in json.dumps(entry.get("message"))
+    )
+    # Continued, forked after the list, and forked from the end.
+    for file in (path, fork_session(path, second), fork_session(path)):
+        user = User()
+        tools(server, update((1, "done"), (3, "in_progress")))
+        says(server, "Ok")
+        async with await started(session_file=file, ui=user) as session:
+            await session.prompt("Second")
+            await session.prompt("/todos")
+        result = [m for m in session.messages if m["role"] == "toolResult"][-1]
+        assert (
+            result["details"]
+            == todo(("Read", "done"), ("Fix", "in_progress"), ("Test", "in_progress"))[
+                1
+            ]
+        )
+        assert user.seen[-2:] == [
+            ("todo", "Todo 1/3 done: Fix"),
+            (
+                "info",
+                "1. [x] Read\n2. [ ] Fix (in_progress)\n3. [ ] Test (in_progress)\n1/3 done: Fix",
+            ),
+        ]
+
+
+async def test_a_session_of_an_older_version_goes_on_with_update(
+    server: FakeServer,
+) -> None:
+    """0.3.0 wrote the list in the same form, so nothing in the file says the version."""
+    user = User()
+    tools(server, OPEN)
+    says(server, "Ok")
+    async with await started() as session:
+        await session.prompt("First")
+        path = session.session_file
+    assert path
+    lines = path.read_text("utf-8").splitlines()
+    # What 0.3.0 told the model: the whole list again.
+    old = json.dumps(
+        [
+            {
+                "type": "text",
+                "text": "[x] Read\n[ ] Fix (in_progress)\n[ ] Test\n1/3 done",
+            }
+        ],
+        separators=(",", ":"),
+    )
+    short = json.dumps(
+        [{"type": "text", "text": "1/3 done: Fix"}], separators=(",", ":")
+    )
+    written = [line.replace(short, old) for line in lines]
+    assert written != lines
+    copy = path.with_name("old.jsonl")
+    copy.write_text("\n".join(written) + "\n", "utf-8")
+    tools(server, update((3, "done"), (1, "pending")))
+    says(server, "Ok")
+    async with await started(session_file=copy, ui=user) as session:
+        await session.prompt("Second")
+        await session.prompt("/todos")
+    result = [m for m in session.messages if m["role"] == "toolResult"][-1]
+    assert (
+        result["details"]
+        == todo(("Read", "pending"), ("Fix", "in_progress"), ("Test", "done"))[1]
+    )
+    assert user.seen[-1] == (
+        "info",
+        "1. [ ] Read\n2. [ ] Fix (in_progress)\n3. [x] Test\n1/3 done: Fix",
+    )
+
+
+async def test_numbers_skip_the_done_items_in_reminders_and_notes(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    items = todo(
+        ("Read", "done"),
+        ("Fix", "pending"),
+        ("Type", "done"),
+        ("Ask", "blocked"),
+    )
+    tools(server, items)
+    tools(server, update((4, "in_progress")))
+    says(server, "Which one?", "Summary", "Sure?")
+    async with await started(session_file=history(tmp_path)) as session:
+        await session.prompt("Go")
+        await session.compact()
+        await session.prompt("Fix")
+        assert reminders(session.messages) == [COMPACTED]
+    result = [m for m in session.messages if m["role"] == "toolResult"][-1]
+    assert text_of(result) == "2/4 done: Ask\n2. [ ] Fix\n4. [ ] Ask (in_progress)"
+    assert (
+        result["details"]
+        == todo(
+            ("Read", "done"),
+            ("Fix", "pending"),
+            ("Type", "done"),
+            ("Ask", "in_progress"),
+        )[1]
+    )
+    *_, note, prompt = [text for _, *texts in conversation(server) for text in texts]
+    assert "2. [ ] Fix\n4. [ ] Ask (in_progress)" in note
+    assert "Read" not in note
+    assert prompt == "Fix"
+
+
+async def test_a_reminder_names_the_numbers_of_the_whole_list(
+    server: FakeServer,
+) -> None:
+    items = todo(
+        ("Read", "done"), ("Fix", "pending"), ("Type", "done"), ("Test", "pending")
+    )
+    tools(server, items)
+    tools(server, *[EDIT] * 12)
+    says(server, "Ok?")
+    async with await started() as session:
+        await session.prompt("Go")
+        assert reminders(session.messages) == [STALE]
+        # The model uses such a number, and it is that of the whole list.
+        tools(server, update((4, "in_progress")))
+        says(server, "Ok")
+        await session.prompt("Go on")
+    (sent, *_) = [m for m in session.messages if m["role"] == "custom"]
+    assert "2. [ ] Fix\n4. [ ] Test" in text_of(sent)
+    result = [m for m in session.messages if m["role"] == "toolResult"][-1]
+    assert (
+        result["details"]
+        == todo(
+            ("Read", "done"),
+            ("Fix", "pending"),
+            ("Type", "done"),
+            ("Test", "in_progress"),
+        )[1]
+    )
+
+
 # The command
+
+
+def test_print_mode_shows_the_short_results_in_the_session(server: FakeServer) -> None:
+    tools(server, SEVEN)
+    tools(server, update((3, "done"), (4, "in_progress")))
+    tools(
+        server,
+        ("bash", {"command": "sleep 1"}),
+        update((5, "done")),
+        update((7, "blocked")),
+    )
+    tools(server, update((9, "done")))
+    says(server, "Which one next?")
+    result = run("-e", NAME, "-p", "Go")
+    assert (result.returncode, result.stdout, result.stderr) == (
+        0,
+        "Which one next?\n",
+        "",
+    )
+    latest = latest_session()
+    assert latest
+    results = [
+        entry["message"]
+        for entry in entries(latest.path)
+        if entry.get("message", {}).get("role") == "toolResult"
+    ]
+    assert [r["isError"] for r in results] == [False, False, False, False, False, True]
+    assert results[0]["content"] == [{"type": "text", "text": "2/7 done"}]
+    assert text_of(results[1]).startswith("3/7 done: Fix the loop\n4. [ ] Fix")
+    # Both updates of the third reply count, in the last details that was saved.
+    assert (
+        results[-2]["details"]
+        == todo(
+            ("Read the issue", "done"),
+            ("Classify the special cases", "done"),
+            ("Write the test", "done"),
+            ("Fix the loop", "in_progress"),
+            ("Fix the reminder", "done"),
+            ("Run the suite", "pending"),
+            ("Write the docs", "blocked"),
+        )[1]
+    )
+    assert "only 1 to 7" in text_of(results[-1])
+    assert results[-1].get("details") is None
 
 
 def test_print_mode_waits_for_the_reminders_and_ends(server: FakeServer) -> None:
@@ -1065,14 +1629,43 @@ def test_the_list_in_a_conversation(server: FakeServer) -> None:
         window.send("Go")
         window.wait("Which one?")
         text = window.wait_until_idle()
-        assert "[x] Read red" in text
-        assert "[ ] Fix? it (in_progress)" in text
+        # The result of the tool has only the progress; the list is in /todos.
+        assert "1/2 done" in text
+        assert "[x] Read red" not in text
         assert "Todo 1/2 done: Fix? it" in text
         window.send("/todos")
-        window.wait(lambda text: text.count("[x] Read red") == 2)
+        window.wait(lambda text: text.count("[x] Read red") == 1)
+        assert "1. [x] Read red" in window.text
+        assert "2. [ ] Fix? it (in_progress)" in window.text
         window.send("/reload")
         window.wait("Loaded")
         window.wait("Todo 1/2 done: Fix? it")
+
+
+def test_two_updates_in_a_conversation(server: FakeServer) -> None:
+    tools(server, SEVEN)
+    tools(
+        server,
+        ("bash", {"command": "sleep 1"}),
+        update((3, "done")),
+        update((4, "in_progress"), (7, "blocked")),
+    )
+    says(server, "Which one?")
+    with opened("-e", NAME) as window:
+        # The whole list must fit on the screen.
+        window.resize(100, 60)
+        window.send("Go")
+        window.wait("Which one?")
+        text = window.wait_until_idle()
+        # The calls of the reply did not wait for bash, and both count.
+        assert text.index('[{"id": 4') < text.index("bash sleep 1")
+        assert "Todo 3/7 done: Fix the loop" in text
+        window.send("/todos")
+        # Once in the result of the tool, and once from the command.
+        window.wait(lambda text: text.count("7. [ ] Write the docs (blocked)") == 2)
+        assert "3. [x] Write the test" in window.text
+        assert "4. [ ] Fix the loop (in_progress)" in window.text
+        assert "3/7 done: Fix the loop" in window.text
 
 
 def test_ctrl_c_in_a_conversation_ends_the_reminders(server: FakeServer) -> None:
