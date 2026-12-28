@@ -300,30 +300,28 @@ def prepare(
     if entries and entries[0][0].get("type") == "compaction":
         previous = entries.pop(0)[0]
     sizes = [sum(map(estimated_tokens, found)) for _, found in entries]
+    usual = keep = settings["keepRecentTokens"]
     if reason == "overflow":
         # Unlike in pi. The model may be a small one, and then the usual amount would be
         # the whole conversation.
-        keep = min(settings["keepRecentTokens"], sum(sizes) // 2)
-        settings["keepRecentTokens"] = keep
-
-    # Never a tool's result, because the answer with its call has to come before it.
-    cuts = [
-        index
-        for index, (_, found) in enumerate(entries)
-        if any(message["role"] != "toolResult" for message in found)
-    ]
-    if not cuts:
+        settings["keepRecentTokens"] = keep = min(usual, sum(sizes) // 2)
+    cut = _cut(entries, sizes, keep, reason)
+    if cut is None:
         return None
-    cut, kept = cuts[0], 0
-    for index in reversed(range(len(entries))):
-        kept += sizes[index]
-        if sizes[index] and kept >= settings["keepRecentTokens"]:
-            # After an overflow it must get shorter, also if this is one huge message.
-            first = index + (reason == "overflow")
-            cut = next((place for place in cuts if place >= first), cuts[-1])
-            break
-    while cut and not entries[cut - 1][1]:
-        cut -= 1
+
+    # Not only in what the model still gets: an earlier compaction may have had no room.
+    whole = projected([entry for entry in branch if entry["type"] != "compaction"])
+    request, size = _request(whole, entries[cut][0], sent)
+    if size > min(usual // 2, keep):
+        # Left to the summary, or it would use up what the compaction frees.
+        request = None
+    elif request and reason == "overflow":
+        # It takes its place out of what is kept, or it may still be too long.
+        later = _cut(entries, sizes, keep - size, reason)
+        if later is not None and _request(whole, entries[later][0], sent)[0] is request:
+            cut = later
+        elif size > keep // 2:
+            request = None
 
     # A turn of the user that is cut in two gets a summary of its own.
     start = cut
@@ -331,11 +329,11 @@ def prepare(
         start -= 1
     if not _starts_turn(entries[start][1]):
         start = cut
-    request = _request(entries, cut, settings["keepRecentTokens"], sent)
     history = [message for _, found in entries[:start] for message in found]
     prefix = [message for _, found in entries[start:cut] for message in found]
     # Nor if the kept request is the only thing that would be summarized.
-    if len(history) + len(prefix) <= len(request[1]):
+    kept_id = request["id"] if request else None
+    if not any(found for entry, found in entries[:cut] if entry["id"] != kept_id):
         return None
 
     files: dict[str, set[str]] = {"read": set(), "write": set(), "edit": set()}
@@ -364,41 +362,71 @@ def prepare(
     summary = previous.get("summary")
     if summary and isinstance(summary, str):
         preparation["previousSummary"] = summary
-    if request[0] is not None:
-        preparation["requestEntryId"] = str(request[0]["id"])
+    if request:
+        preparation["requestEntryId"] = str(request["id"])
     return preparation
 
 
-def _request(
+def _cut(
     entries: list[tuple[Entry, list[AgentMessage]]],
-    cut: int,
+    sizes: list[int],
     keep: int,
-    sent: set[str],
-) -> tuple[Entry | None, list[AgentMessage]]:
-    """The entry of the user's request that is kept, with its messages, or None.
+    reason: CompactionReason,
+) -> int | None:
+    """Where the part begins that is kept, or None if it cannot begin anywhere."""
+    # Never a tool's result, because the answer with its call has to come before it.
+    cuts = [
+        index
+        for index, (_, found) in enumerate(entries)
+        if any(message["role"] != "toolResult" for message in found)
+    ]
+    if not cuts:
+        return None
+    cut, kept = cuts[0], 0
+    for index in reversed(range(len(entries))):
+        kept += sizes[index]
+        if sizes[index] and kept >= keep:
+            # After an overflow it must get shorter, also if this is one huge message.
+            first = index + (reason == "overflow")
+            cut = next((place for place in cuts if place >= first), cuts[-1])
+            break
+    while cut and not entries[cut - 1][1]:
+        cut -= 1
+    return cut
 
-    Unlike in pi, because the summary may not copy a name exactly. It is the last message
-    of the user before the cut, unless the kept part begins with one. A `custom` message
-    is not the request and does not hide it, and a message that an extension sent with
-    `send_user_message` is not the request either: the user asked for nothing new. Only
-    when the user sent nothing before the cut does the last of those count. A huge one is
-    left to the summary, or it would use up what the compaction frees.
+
+def _request(
+    whole: list[tuple[Entry, list[AgentMessage]]], first: Entry, sent: set[str]
+) -> tuple[Entry | None, int]:
+    """The user's request for the part that begins with the entry `first`, and its size.
+
+    Unlike in pi, it is kept, because the summary may not copy a name exactly. It is the
+    last message of the user before that part, or None if the part begins with one.
+    Neither a `custom` message nor one that an extension sent with `send_user_message` is
+    the request, because the user asked for nothing new. Only if the user sent nothing
+    does the last one of an extension count.
     """
-
-    def is_user(entry: Entry, found: list[AgentMessage], *, own: bool = True) -> bool:
-        return any(message["role"] == "user" for message in found) and (
-            not own or str(entry["id"]) not in sent
-        )
-
-    if is_user(*entries[cut]):
-        return None, []
-    for own in (True, False):
-        for entry, found in reversed(entries[:cut]):
-            if is_user(entry, found, own=own):
-                if sum(map(estimated_tokens, found)) > keep // 2:
-                    return None, []
-                return entry, found
-    return None, []
+    cut = next(i for i, (entry, _) in enumerate(whole) if entry["id"] == first["id"])
+    asked = [
+        (entry, found)
+        for entry, found in whole[:cut]
+        if any(message["role"] == "user" for message in found)
+    ]
+    own = [item for item in asked if item[0]["id"] not in sent]
+    # Entries without a message, such as a change of the model, can come first.
+    begins = next(
+        (
+            entry["id"] not in sent and message["role"] == "user"
+            for entry, found in whole[cut:]
+            for message in found
+            if message["role"] != "system"
+        ),
+        False,
+    )
+    if begins or not asked:
+        return None, 0
+    entry, found = (own or asked)[-1]
+    return entry, sum(map(estimated_tokens, found))
 
 
 def _starts_turn(messages: list[AgentMessage]) -> bool:
