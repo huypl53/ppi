@@ -4,16 +4,18 @@ on:
   push:
     branches: [master]
     paths:
-      - "docs/**"
+      - "README.md"
       - "GLOSSARY.md"
+      - "docs/**"
       - "mkdocs.yml"
       - "pyproject.toml"
       - "uv.lock"
       - ".github/workflows/docs.yml"
   pull_request:
     paths:
-      - "docs/**"
+      - "README.md"
       - "GLOSSARY.md"
+      - "docs/**"
       - "mkdocs.yml"
       - "pyproject.toml"
       - "uv.lock"
