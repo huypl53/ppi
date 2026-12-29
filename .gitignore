@@ -7,3 +7,4 @@ __pycache__/
 .ruff_cache/
 AGENTS.local.md
 graphify-out
+site/

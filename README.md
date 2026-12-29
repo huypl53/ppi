@@ -20,6 +20,8 @@ To get what is not released yet, install from GitHub with `uv tool install --rei
 
 ## Guides
 
+The documentation is also published as a searchable site at [huypl53.github.io/ppi](https://huypl53.github.io/ppi/).
+
 1. [First use](https://github.com/huypl53/ppi/blob/master/docs/first-use.md): conversations, models, sessions, and what `ppi` reads from your project.
 2. [Write an extension](https://github.com/huypl53/ppi/blob/master/docs/extensions.md): give the model a tool, block a command, add a command of your own.
 3. [Packages](https://github.com/huypl53/ppi/blob/master/docs/packages.md): install extensions of others, and share yours.
