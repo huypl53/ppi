@@ -259,7 +259,7 @@ def _audit_text(data: Json) -> str:
     kind = str(data.get("kind"))
     by = "the parent session" if data.get("by") == "parent" else "an extension"
     fields = defaultdict(lambda: "?", data)
-    fields["who"] = data.get("extension") or by
+    fields["who"] = _short(data.get("extension") or by)
     if kind == "dialog":
         texts = [str(data[key]) for key in ("title", "message") if data.get(key)]
         fields["question"] = " ".join(texts) or "(the text is left out)"
@@ -276,6 +276,14 @@ def _audit_text(data: Json) -> str:
         elif data.get("error"):
             text += f" by an error: {data['error']}"
     return text[0].upper() + text[1:] if text.startswith(by) else text
+
+
+def _short(name: object) -> object:
+    """An extension from a file, whose name is the path as the user gave it, by its last part."""
+    if not isinstance(name, str) or not name.endswith(".py"):
+        return name
+    path = Path(name)
+    return (path.parent if path.name == "__init__.py" else path).name or name
 
 
 def _system_blocks(message: Json) -> list[Json]:
