@@ -1,0 +1,90 @@
+site_name: ppi
+site_description: A small terminal coding agent, extended through Python extensions and packages.
+site_url: https://huypl53.github.io/ppi/
+repo_url: https://github.com/huypl53/ppi
+repo_name: huypl53/ppi
+edit_uri: edit/master/docs/
+
+docs_dir: docs
+site_dir: site
+
+exclude_docs: |
+  agents/
+  _hooks.py
+
+hooks:
+  - docs/_hooks.py
+
+theme:
+  name: material
+  language: en
+  palette:
+    - media: "(prefers-color-scheme)"
+      toggle:
+        icon: material/brightness-auto
+        name: Switch to light mode
+    - media: "(prefers-color-scheme: light)"
+      scheme: default
+      primary: slate
+      accent: indigo
+      toggle:
+        icon: material/brightness-7
+        name: Switch to dark mode
+    - media: "(prefers-color-scheme: dark)"
+      scheme: slate
+      primary: slate
+      accent: indigo
+      toggle:
+        icon: material/brightness-4
+        name: Switch to system preference
+  features:
+    - navigation.tabs
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - navigation.instant
+    - search.suggest
+    - search.highlight
+    - content.code.copy
+    - content.action.edit
+    - content.action.view
+
+plugins:
+  - search
+
+markdown_extensions:
+  - admonition
+  - tables
+  - toc:
+      permalink: true
+  - pymdownx.details
+  - pymdownx.highlight:
+      anchor_linenums: true
+  - pymdownx.inlinehilite
+  - pymdownx.superfences
+  - pymdownx.tabbed:
+      alternate_style: true
+
+nav:
+  - Home: index.md
+  - Guides:
+      - First use: first-use.md
+      - Write an extension: extensions.md
+      - Packages: packages.md
+      - Python SDK: sdk.md
+  - Reference:
+      - How ppi runs: reference/running.md
+      - Instructions, skills and prompts: reference/guidance.md
+      - Project Trust: reference/project-trust.md
+      - Built-in extensions: reference/built-in-extensions.md
+      - Extensions in detail: reference/extensions.md
+      - Child sessions: reference/child-sessions.md
+      - Packages in detail: reference/packages.md
+      - Audit: reference/audit.md
+  - Architecture:
+      - Glossary: glossary.md
+      - "ADR 0001: Port pi's concepts": adr/0001-port-pi-concepts-not-its-runtime.md
+      - "ADR 0002: Share pi's session format": adr/0002-share-pis-session-format.md
+      - "ADR 0003: Shared package environment": adr/0003-one-shared-environment-for-packages.md
+      - "ADR 0004: Project Trust": adr/0004-project-trust-is-bound-to-the-directory.md
+      - "ADR 0005: Child session loading": adr/0005-a-child-session-loads-what-its-parent-loaded.md

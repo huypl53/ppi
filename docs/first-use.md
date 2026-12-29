@@ -1,6 +1,6 @@
 # First use
 
-First [install `ppi`](../README.md#start). Then `ppi -p "..."` answers one prompt and exits, and `ppi` alone opens a conversation.
+First [install `ppi`](index.md#start). Then `ppi -p "..."` answers one prompt and exits, and `ppi` alone opens a conversation.
 
 ## In a conversation
 

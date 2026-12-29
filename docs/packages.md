@@ -6,7 +6,7 @@ A package bundles extensions, skills and prompt templates for others, or for you
 
 ## Use one
 
-This repository has [a small package](../examples/ppi-dependency-check) that tells whether the virtual environment of a project fits the `project.dependencies` in its `pyproject.toml`. Extras and dependency groups are not checked. Get a copy of it, and install that:
+This repository has [a small package](https://github.com/huypl53/ppi/tree/master/examples/ppi-dependency-check) that tells whether the virtual environment of a project fits the `project.dependencies` in its `pyproject.toml`. Extras and dependency groups are not checked. Get a copy of it, and install that:
 
 ```sh
 git clone https://github.com/huypl53/ppi
