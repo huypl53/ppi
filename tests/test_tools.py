@@ -602,7 +602,9 @@ async def test_timeout_ends_the_whole_command(server: FakeServer, alive: Alive) 
     result, chatty = await call(
         server,
         ("bash", {"command": LINGER + "echo hi; wait", "timeout": 1}),
-        ("bash", {"command": "while sleep 0.01; do echo x; done &", "timeout": 0.5}),
+        # Starts no process for a line: on a busy machine that can take longer than the
+        # silence after which the command counts as done.
+        ("bash", {"command": "while echo x; do :; done &", "timeout": 0.5}),
     )
     assert text(result) == "hi\n\n\nCommand timed out after 1 seconds"
     assert result["isError"]
