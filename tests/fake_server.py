@@ -179,9 +179,15 @@ class ResponsesHistory:
         if isinstance(item["content"], str):
             return None
         is_assistant = item["role"] == "assistant"
-        expected = "output_text" if is_assistant else "input_text"
-        if any(part["type"] != expected for part in item["content"]):
+        allowed = {"output_text"} if is_assistant else {"input_text", "input_image"}
+        if any(part["type"] not in allowed for part in item["content"]):
+            expected = "output_text" if is_assistant else "input_text"
             return f"Invalid 'content': supported values are {expected!r}."
+        if not is_assistant and any(
+            part["type"] == "input_image" and not part.get("image_url")
+            for part in item["content"]
+        ):
+            return "Invalid 'image_url': expected a value."
         if is_assistant and not {"id", "status"} <= item.keys():
             return "Missing required parameter of an output message."
         return None

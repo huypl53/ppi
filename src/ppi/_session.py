@@ -1,4 +1,5 @@
 import asyncio
+import base64
 import itertools
 import logging
 import math
@@ -84,6 +85,7 @@ from ppi._types import (
     ContextUsage,
     CustomMessage,
     ExtensionError,
+    ImageContent,
     InputEvent,
     MessageEnd,
     MessageStart,
@@ -95,6 +97,7 @@ from ppi._types import (
     SessionClosedError,
     SessionFileError,
     SystemMessage,
+    TextContent,
     ThinkingLevel,
     ToolCall,
     ToolExecutionEnd,
@@ -185,6 +188,8 @@ _BROKEN = (
     "The session has no extensions now, and one of them may be a permission gate. So it "
     "sends nothing to the model until a reload succeeds. Fix the cause and reload."
 )
+MIME = re.compile(r"image/(png|jpeg|gif|webp)")
+"""What an `ImageContent` may have, as `ppi._types` says. Providers refuse the rest."""
 
 
 def _log_error(error: ExtensionError) -> None:
@@ -680,12 +685,23 @@ class AgentSession:
         self,
         text: str,
         *,
+        images: Sequence[ImageContent] = (),
         streaming_behavior: Literal["steer", "followUp"] | None = None,
     ) -> None:
         """Send a message and return once the agent has settled.
 
+        `images` are sent with the text, in their order, as the images of the user's
+        message. A model without `"image"` in its `input` gets a note in their place,
+        and the session keeps them for a model that reads them. Each must be an
+        `ImageContent` whose `data` is base64 and not empty; otherwise a TypeError or
+        ValueError says which image is wrong, before anything is sent or saved. What a
+        provider refuses, such as an image that is too large, is its error. With a text
+        that runs a command of an extension this raises ValueError: a command has no
+        images.
+
         If it is still working, this raises SessionBusyError, unless `streaming_behavior`
-        says how to queue the message: then it does that and returns at once.
+        says how to queue the message: then it does that and returns at once, and the
+        images wait with the text.
 
         As in pi, a provider failure is not raised: the last message then has the
         stopReason "error" and an errorMessage. If it may be over soon, or the answer has
@@ -710,7 +726,13 @@ class AgentSession:
             raise SessionClosedError(
                 "This session is closed. Create a new one to send a prompt."
             )
+        blocks = _checked_images(images)
         if name := self._command(text):
+            if blocks:
+                raise ValueError(
+                    f"The command /{name} cannot take images. Send them with a message "
+                    "instead."
+                )
             if self._is_starting:
                 raise SessionBusyError(_RELOADING)
             await self._run_command(name, text.partition(" ")[2])
@@ -723,9 +745,9 @@ class AgentSession:
                     else "The session is still answering another prompt. Wait for that one "
                     "first, or pass streaming_behavior to queue this one."
                 )
-            self._enqueue(_Queued(_user_message(text), streaming_behavior))
+            self._enqueue(_Queued(_user_message(text, blocks), streaming_behavior))
             return
-        first = _Queued(_user_message(text))
+        first = _Queued(_user_message(text, blocks))
         await self._finish(self._begin(lambda: self._work(first)))
 
     async def compact(self, custom_instructions: str | None = None) -> CompactionResult:
@@ -943,7 +965,9 @@ class AgentSession:
         """Take back the user's messages that have not been sent yet, and return them.
 
         A user interface can give them back to the user, for example before it aborts.
-        What extensions have sent stays, and only they can take it back.
+        What extensions have sent stays, and only they can take it back. Only the texts
+        are returned: images that came with a message are gone, so send them again with
+        `prompt` if they matter.
         """
         mine = [
             [queued for queued in queue if queued.extension is None]
@@ -1846,6 +1870,9 @@ class AgentSession:
             "text": _text(message),
             "source": "extension" if queued.extension else "interactive",
         }
+        if images := _images(message):
+            # As in pi, only if there are any.
+            event["images"] = images
         if queued.behavior:
             event["streamingBehavior"] = queued.behavior
         is_handled = False
@@ -1857,7 +1884,8 @@ class AgentSession:
 
         await self._supervisor.finish(ask())
         self._supervisor.check()
-        message["content"] = [{"type": "text", "text": event["text"]}]
+        # A handler changes the text, never the images: `message_end` can.
+        message["content"] = _content(event["text"], images)
         return None if is_handled else message
 
     def _expand(self, queued: _Queued) -> bool:
@@ -1878,7 +1906,7 @@ class AgentSession:
             return False
         if expanded != text:
             queued.typed = message["content"]
-            message["content"] = [{"type": "text", "text": expanded}]
+            message["content"] = _content(expanded, _images(message))
         return True
 
     # The next methods are for ExtensionAPI, which describes them.
@@ -2310,6 +2338,9 @@ class AgentSession:
         }
         if first["role"] == "user":
             event["prompt"] = _text(first)
+            if images := _images(first):
+                # As in pi, only if there are any.
+                event["images"] = images
         else:
             event["message"] = first
         changes = AgentStartChanges()
@@ -3079,16 +3110,69 @@ class _Supervisor:
         return any(errors)
 
 
-def _user_message(text: str) -> UserMessage:
-    return {
-        "role": "user",
-        "content": [{"type": "text", "text": text}],
-        "timestamp": _now(),
-    }
+def _user_message(text: str, images: Sequence[ImageContent] = ()) -> UserMessage:
+    return {"role": "user", "content": _content(text, images), "timestamp": _now()}
+
+
+def _content(text: str, images: Sequence[ImageContent] = ()) -> list[Content]:
+    """The text and then the images, as the content of a message of the user.
+
+    With an empty text the text block is left out only if there are images: a prompt
+    without either is what it always was.
+    """
+    block: TextContent = {"type": "text", "text": text}
+    return [*([block] if text or not images else []), *images]
+
+
+def _checked_images(images: Sequence[ImageContent]) -> list[ImageContent]:
+    """The images as new blocks, after looking at each one.
+
+    A wrong one is a TypeError if it is no image at all, and a ValueError if its
+    `data` or `mimeType` is wrong. Its data is never in the message.
+    """
+    if isinstance(images, (str, bytes, dict)) or not isinstance(images, Sequence):
+        raise TypeError(
+            f"images must be a list of ImageContent blocks, not {type(images).__name__}"
+        )
+    checked: list[ImageContent] = []
+    for number, given in enumerate(images, 1):
+        where = f"image {number} of {len(images)}"
+        if not isinstance(given, Mapping):
+            raise TypeError(
+                f"{where} is no ImageContent block, but {type(given).__name__}"
+            )
+        if given.get("type") != "image":
+            raise TypeError(
+                f'{where} is no image: its type is {str(given.get("type"))[:40]!r}, not "image"'
+            )
+        kind, data = given.get("mimeType"), given.get("data")
+        if not isinstance(kind, str) or not MIME.fullmatch(kind):
+            raise ValueError(
+                f"{where} has no mimeType of an image: {str(kind)[:40]!r}. "
+                "Use image/png, image/jpeg, image/gif or image/webp."
+            )
+        if not isinstance(data, str):
+            raise TypeError(
+                f"{where} has data that is no string, but {type(data).__name__}"
+            )
+        if not data:
+            raise ValueError(f"{where} has no data: the image is empty")
+        try:
+            is_decoded = bool(base64.b64decode(data, validate=True))
+        except ValueError:
+            is_decoded = False
+        if not is_decoded:
+            raise ValueError(f"{where} has data that is not base64, or is empty")
+        checked.append({"type": "image", "data": data, "mimeType": kind})
+    return checked
 
 
 def _text(message: UserMessage) -> str:
     return "".join(b["text"] for b in message["content"] if b["type"] == "text")
+
+
+def _images(message: UserMessage) -> list[ImageContent]:
+    return [b for b in message["content"] if b["type"] == "image"]
 
 
 def _texts(queue: list[_Queued]) -> list[str]:

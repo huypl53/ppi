@@ -533,6 +533,8 @@ class InputEvent(TypedDict):
 
     type: Literal["input"]
     text: str
+    images: NotRequired[list[ImageContent]]
+    """The images that come with the text, if there are any. Handlers cannot change them."""
     source: Literal["interactive", "extension"]
     """`extension` if it comes from `send_user_message`."""
     streamingBehavior: NotRequired[Literal["steer", "followUp"]]
@@ -556,6 +558,8 @@ class BeforeAgentStartEvent(TypedDict):
     messageType: Literal["user", "custom"]
     prompt: NotRequired[str]
     """The text of the user, if the type is `user`."""
+    images: NotRequired[list[ImageContent]]
+    """The images that come with the prompt, if there are any."""
     message: NotRequired[CustomMessage]
     """The message of an extension that starts the agent, if the type is `custom`."""
     systemPrompt: str

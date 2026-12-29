@@ -51,6 +51,8 @@ What the child session gets from its parent:
 
 So register all that when `extension` is called or in `session_start`, and not once for the process or in a command.
 
+**To have an image read**, pass it to `prompt` of the child session with [`images`](../sdk.md). That needs no tool and no file, so `tools=[]` is enough.
+
 What an extension only remembers is not compared, and a new instance does not know it. **A mode that a command such as `/readonly` switched on in the parent is off in the child session**, unless your extension hands it on:
 
 ```python
