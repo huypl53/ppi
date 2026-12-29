@@ -22,6 +22,7 @@ from test_subagent import (
     assert_valid,
     declared,
     files,
+    left,
     listed,
     mine,
     started,
@@ -111,7 +112,9 @@ async def test_the_answer_comes_by_itself_after_another_one(server: FakeServer) 
         ]
     (message,) = saved()
     assert "not from the user" in message
-    assert message.endswith("Sub-agent #1 (general) has finished: Look\n\nFound it")
+    assert message.endswith(
+        "Sub-agent #1 (general) has finished: Look\n\nFound it" + left(1)
+    )
 
 
 async def test_the_answer_comes_between_two_tool_calls(server: FakeServer) -> None:
@@ -396,7 +399,7 @@ async def test_an_answer_that_nobody_has_read_yet_is_saved(server: FakeServer) -
         await prompt
         assert not told(session.messages)
     (message,) = saved()
-    assert message.endswith("Found it")
+    assert message.endswith("Found it" + left(1))
 
 
 # Gates, dialogs and other extensions
@@ -488,7 +491,9 @@ def test_without_the_setting_the_request_is_as_before(server: FakeServer) -> Non
     )
     assert before["input_schema"]["properties"].pop("background")
     assert after["input_schema"] == before["input_schema"]
-    assert after["input_schema"]["properties"].keys() == {"agent", "task"}
+    assert after["input_schema"]["properties"].keys() == {
+        *("agent", "task", "follow_up_to")
+    }
     assert "background" not in json.dumps(server.requests[1].body)
 
 
@@ -499,7 +504,7 @@ async def test_the_model_waits_if_the_setting_is_off(server: FakeServer) -> None
     script(server, "Go", ("subagent", {"agent": "scout", "task": "Look"}), "Done")
     async with await with_agents(settings=load_settings()) as session:
         await session.prompt("Go")
-        assert results(session) == ["Found it"]
+        assert results(session) == ["Found it" + left(1)]
 
 
 async def test_the_model_waits_without_the_choice(server: FakeServer) -> None:
@@ -507,7 +512,7 @@ async def test_the_model_waits_without_the_choice(server: FakeServer) -> None:
     script(server, "Go", ("subagent", {"agent": "general", "task": "Look"}), "Done")
     async with await with_agents() as session:
         await session.prompt("Go")
-        assert results(session) == ["Found it"]
+        assert results(session) == ["Found it" + left(1)]
     assert not saved()
 
 

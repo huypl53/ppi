@@ -12,6 +12,7 @@ import subprocess
 import sys
 from collections import Counter
 from pathlib import Path
+from typing import Any
 
 import pytest
 from fake_server import (
@@ -24,7 +25,12 @@ from test_builtin import entries, put, results, settings, tool_names
 from test_cli import PPI, run
 from test_interactive import opened
 
-from ppi import create_agent_session, save_project_trust
+from ppi import (
+    ExtensionAPI,
+    PpiError,
+    create_agent_session,
+    save_project_trust,
+)
 
 ROOT = Path(__file__).parent.parent
 ONLINE = "https://github.com/huypl53/ppi/blob/master/"
@@ -37,7 +43,7 @@ EXAMPLES = {
     "docs/sdk.md": {"python": 4},
     "docs/reference/audit.md": {"sh": 1},
     "docs/reference/built-in-extensions.md": {"json": 5, "markdown": 1},
-    "docs/reference/child-sessions.md": {"python": 2},
+    "docs/reference/child-sessions.md": {"python": 3},
     "docs/reference/extensions.md": {"python": 2},
     "docs/reference/running.md": {"sh": 1},
 }
@@ -419,6 +425,25 @@ async def test_a_mode_that_holds_in_a_child_session(server: FakeServer) -> None:
                 await child.prompt("Go")
                 assert results(child) == [expected]
             await session.prompt("/readonly")
+
+
+async def test_a_child_session_that_is_kept(server: FakeServer) -> None:
+    found: dict[str, Any] = {}
+    exec(examples("docs/reference/child-sessions.md", "python")[2], found)
+    put("readonly.py", examples("docs/reference/child-sessions.md", "python")[1])
+    apis: list[ExtensionAPI] = []
+    async with await create_agent_session(
+        extensions=["readonly.py", lambda pi: apis.append(pi)],
+        on_extension_error=fail,
+    ) as session:
+        child = await session.create_child_session()
+        server.reply(*anthropic_reply("Because"))
+        await found["ask_again"](apis[0], child, "Why?")
+        assert child.last_assistant_text == "Because"
+        await session.prompt("/readonly")
+        with pytest.raises(PpiError, match=r"readonly\.py.* has changed what it"):
+            await found["ask_again"](apis[0], child, "Why?")
+    assert len(server.requests) == 1
 
 
 # The SDK

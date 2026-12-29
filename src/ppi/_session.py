@@ -1416,6 +1416,26 @@ class AgentSession:
             )
         return creation.result()
 
+    def check_child_session(self, child: "AgentSession") -> None:
+        """Raise a PpiError if a child session may do what is no longer allowed here.
+
+        Call it right before each further prompt of a child session that you keep. Tools
+        can have been turned off here since, and an extension can have switched on a mode,
+        such as a permission gate, of which its instance there knows nothing.
+
+        So each tool of the child session must still be active here, each extension must
+        hand on the same as when the child session was created, and what is compared then
+        must still hold. Built-in extensions may hand on something else: none is a gate.
+        """
+        if child not in self._children or child._closed or child._is_broken:
+            raise PpiError(
+                "This is no open child session of this session. Create a new one."
+            )
+        self._extensions.check_handed_on(
+            child._extensions, child._all_tools(), self._active_tools()
+        )
+        self._check(child)
+
     def _check(self, child: "AgentSession") -> None:
         """Raise if a permission gate may be missing in the child session."""
         self._extensions.check_child(child._extensions, child._all_tools())

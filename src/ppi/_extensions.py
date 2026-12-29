@@ -10,6 +10,7 @@ from collections import Counter
 from collections.abc import (
     Awaitable,
     Callable,
+    Container,
     Coroutine,
     Iterable,
     Mapping,
@@ -901,6 +902,15 @@ class ExtensionAPI:
             ui=ui,
         )
 
+    def check_child_session(self, child: "AgentSession", /) -> None:
+        """Raise a PpiError if a child session may do what is no longer allowed here.
+
+        Call it right before each further prompt of a child session that you keep: a tool
+        can have been turned off since, or a permission gate switched on. `AgentSession`
+        has the details.
+        """
+        self._session.check_child_session(child)
+
     async def exec(
         self,
         command: str,
@@ -1270,6 +1280,29 @@ class ExtensionHost:
                     "must register its tools each time its function is called, and of the "
                     "built-in extensions a child session gets only some. Repair it and "
                     "then /reload, or leave the tool out with `tools`."
+                )
+
+    def check_handed_on(
+        self, child: "ExtensionHost", tools: Iterable[str], active: Container[str]
+    ) -> None:
+        """Raise if a child session does not know what was restricted here since."""
+        own = [api for api in self._loaded if api._source is not None]
+        states = zip(own, child.handed, self.to_hand_on(), strict=True)
+        changed = [api for api, before, now in states if before != now]
+        for api in changed:
+            if not api._is_builtin:
+                raise PpiError(
+                    f'The extension "{api._name}" has changed what it hands on to child '
+                    "sessions since this one was created, so a permission gate could be "
+                    "missing there. Create a new one."
+                )
+        owners = self._owners()
+        for name in tools:
+            # `/preset` turns `look` on and off with the mode that `presets` hands on.
+            if name not in active and owners.get(name) not in changed:
+                raise PpiError(
+                    f'The tool "{name}" of the child session is not active in its parent '
+                    "any more. Create a new one."
                 )
 
     def _owners(self) -> dict[str, ExtensionAPI]:

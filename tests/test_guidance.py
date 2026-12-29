@@ -848,6 +848,8 @@ def split(text: str) -> tuple[dict[str, Field], str]:
         ("'true'", "true"),
         ("yes", "yes"),
         ("1.2.3", "1.2.3"),
+        ("0", 0),
+        ("12 # c", 12),
         # Lists of names.
         ("[x, 'y-z' ]  # c", ["x", "y-z"]),
         ("[\n  x,\n  y,\n  ]", ["x", "y"]),
@@ -855,7 +857,7 @@ def split(text: str) -> tuple[dict[str, Field], str]:
         ("\n  - x-y\n  # c\n  -  z", ["x-y", "z"]),
         ("[]", []),
         # Anything else.
-        *((text, None) for text in ("12", "~", "[x", "[x y]", "[[x]]", "\n- x: y", "{x: y}", "-1.5e3", "0x1f", "")),
+        *((text, None) for text in ("1.5", "012", "~", "[x", "[x y]", "[[x]]", "\n- x: y", "{x: y}", "-1.5e3", "0x1f", "")),
     ],
 )  # fmt: skip
 def test_front_matter(text: str, value: object) -> None:

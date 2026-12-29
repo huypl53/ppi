@@ -40,8 +40,12 @@ _Avoid_: Lint, validation, fix
 An agent that another agent starts for one task. It has its own context and its own **Session**.
 _Avoid_: Child process, worker, thread
 
+**Follow-up**:
+Another task for a **Sub-agent** that has ended, as the next message of its own conversation. It is no **Follow-up Message**, which waits in a queue.
+_Avoid_: Continuation, resume, reply
+
 **Agent File**:
-A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**, and whether it always runs in the background.
+A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**, whether it always runs in the background, and how many **Follow-ups** it can have.
 _Avoid_: Profile, persona, role
 
 **Child Session**:

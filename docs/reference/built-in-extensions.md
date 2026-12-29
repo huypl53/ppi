@@ -63,12 +63,21 @@ Search widely first, then read only what matters. Answer with paths and line num
 - `check`, `loop_guard`, `fallback` and the [image model of `presets`](#a-model-that-reads-images) work in a sub-agent too, if they are on. What they tell you has the number of the sub-agent. If the loop guard stops one, the model of the conversation gets the reason. If a sub-agent goes on with a fallback model, its answer is that of the new model, and the model of the conversation stays. The other built-in extensions are never there.
 - Ctrl-C stops all sub-agents with the commands that they run, also those in the background. What they have changed until then stays.
 
-You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks and with their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
+You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks, what they used with all follow-ups, and their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
+
+**A follow-up** goes to a sub-agent that has ended, as the next message of its own conversation. So the model can ask "why 09 and not 03?" without paying for all the reading again. It passes the number of the sub-agent as `follow_up_to` of `subagent`. The sub-agent still knows all that it did, and has the same model, tools and instructions. Without `follow_up_to`, a new one starts that knows nothing, and so does not defend an earlier answer.
+
+- A sub-agent can have 3 follow-ups. Its answer ends with how many are left, such as `[sub-agent #3, 2 follow-ups left]`. Set another number with `"subagentFollowUps": 5` in the settings, or for one agent with `followUps: 5` in its Markdown file, which wins. With 0 there are none. One that fails before the model has answered does not count.
+- **What you restrict counts for it too.** `ppi` compares before each follow-up. If a tool of the sub-agent is not active in the conversation any more, or a permission gate has [changed what it hands on](child-sessions.md#keep-one-for-further-prompts), such as after `/readonly`, the follow-up is refused, and the model can start a new one. `/preset` ends none.
+- A sub-agent stays open for that after its work, and then does not count for the limit of four. At most 8 do. Then the one that was unused for longest is closed. One that failed or was stopped in its first task is closed at once, and so is one that you interrupt in a follow-up.
+- Follow-ups to the same sub-agent run one after the other, and those to others at the same time.
+- After `/reload`, `/new` or in a continued session, none of the earlier ones can be continued. The model then gets an error that says so.
 
 **In the background**, the conversation goes on while a sub-agent works. The model chooses that with the input `background` of `subagent`, and gets the number of the sub-agent at once. When it ends, the model gets a message with its number and its answer, or the cause of its failure: at the next chance if it works, and otherwise at once, and goes on with that. It can stop one with `subagent_stop`. The status line shows how many run.
 
 - With `background: true` in its Markdown file, an agent always runs there. `"backgroundAgents": false` in the settings takes the choice from the model, and then this line of the file counts for nothing.
 - The limit of four counts all sub-agents together.
+- A follow-up can run there too. One that works there gets none until the model has its answer.
 - The questions of your permission gates reach you while the conversation waits for you, too.
 - When nothing else runs, Ctrl-C stops the sub-agents in the background, and does not leave `ppi`. The model reads that with your next message.
 - **They end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, so set `"backgroundAgents": false` where a script needs their answers.

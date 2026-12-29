@@ -61,6 +61,11 @@ def delegate(
     server.reply(*anthropic_reply(answer), to="Go")
 
 
+def left(number: int, count: int = 3) -> str:
+    """The last line of an answer."""
+    return f"\n\n[sub-agent #{number}, {count} follow-up{'s' * (count != 1)} left]"
+
+
 def agent_file(place: Path | str, name: str, body: str = "", **fields: str) -> Path:
     head = {"name": name, "description": f"Is {name}.", **fields}
     lines = "\n".join(f"{key}: {value}" for key, value in head.items())
@@ -161,7 +166,7 @@ def test_it_works_apart_and_returns_only_its_answer(server: FakeServer) -> None:
     assert names == ["read", "bash", "edit", "write"]
     assert "noise" not in json.dumps(last)
     (returned,) = last["messages"][-1]["content"]
-    assert returned["content"] == "Found it"
+    assert returned["content"] == "Found it" + left(1)
     # The record.
     parent, (path,) = files()
     header = entries(path)[0]
@@ -217,7 +222,9 @@ async def test_four_run_at_once_and_the_rest_wait(server: FakeServer) -> None:
         for barrier in barriers:
             barrier.release()
         await prompt
-        assert results(session) == [f"Did {task}" for task in tasks]
+        assert results(session) == [
+            f"Did {task}{left(number)}" for number, task in enumerate(tasks, 1)
+        ]
         assert session.usage["totalTokens"] == 8 * PER_REPLY
 
 
@@ -235,7 +242,7 @@ async def test_a_task_with_a_slash_is_no_command(server: FakeServer) -> None:
         extensions=[extension, ON], discover=True
     ) as session:
         await session.prompt("Go")
-        assert results(session) == ["OK", "OK"]
+        assert results(session) == ["OK" + left(1), "OK" + left(2)]
     assert ran == []
 
 
@@ -257,7 +264,7 @@ async def test_a_long_answer_is_cut_like_other_output(server: FakeServer) -> Non
         f"[Showing lines 1001-3000 of 3000. The whole answer is the last message in {file}]"
         in result
     )
-    assert result.endswith("[Cut off: the model reached its output limit.]")
+    assert result.endswith("[Cut off: the model reached its output limit.]" + left(1))
 
 
 async def test_it_waits_for_what_its_extensions_start(server: FakeServer) -> None:
@@ -279,7 +286,7 @@ async def test_it_waits_for_what_its_extensions_start(server: FakeServer) -> Non
         assert len(started(session)) == 1
         barrier.release()
         await prompt
-        assert results(session) == ["Found it"]
+        assert results(session) == ["Found it" + left(1)]
 
 
 async def test_a_run_before_the_task_does_not_answer_it(server: FakeServer) -> None:
@@ -317,7 +324,7 @@ async def test_an_extension_can_answer_with_a_run_of_its_own(
     server.reply(*anthropic_reply("Found it"), to="Better look")
     async with await create_agent_session(extensions=[extension, ON]) as session:
         await session.prompt("Go")
-        assert results(session) == ["Found it"]
+        assert results(session) == ["Found it" + left(1)]
 
 
 async def test_a_session_file_without_a_suffix(server: FakeServer) -> None:
@@ -336,7 +343,7 @@ async def test_a_session_file_without_a_suffix(server: FakeServer) -> None:
         extensions=[ON], session_file=talk
     ) as session:
         await session.prompt("Go")
-        assert results(session) == ["OK"]
+        assert results(session) == ["OK" + left(1)]
         assert Path(started(session)[0]["file"]).parent.name == "talk-agents"
 
 
@@ -433,7 +440,7 @@ async def test_where_agents_come_from(server: FakeServer) -> None:
             extensions=[ON], discover=True, trust_project=trust, thinking_level="high"
         ) as session:
             await session.prompt("Go")
-            assert results(session) == ["OK"]
+            assert results(session) == ["OK" + left(1)]
     assert declared(server).endswith(
         "Agents:\n- general: Is general.\n- scout: Is scout."
     )
@@ -542,7 +549,8 @@ async def test_tools_can_only_be_fewer(server: FakeServer) -> None:
         await session.prompt("Go")
         some, none, unknown = results(session)
         assert len(started(session)) == 1
-    assert some == "OK\n\n[It did not have these tools: edit, subagent, todo, grep]"
+    note = "\n\n[It did not have these tools: edit, subagent, todo, grep]"
+    assert some == "OK" + note + left(1)
     assert [tool["name"] for tool in body_of(server, "As some")["tools"]] == ["read"]
     assert none.startswith("The sub-agent did not start. None of its tools is active")
     assert str(mine() / "none.md") in none

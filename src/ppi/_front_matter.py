@@ -6,11 +6,11 @@ from collections.abc import Collection
 from itertools import dropwhile
 from textwrap import dedent
 
-# shortcut: the part of YAML that texts and lists of names in such files use. Take a YAML
+# shortcut: the part of YAML that texts, counts and lists of names in such files use. Take a YAML
 # library when a field that ppi reads needs more.
 
-type Field = str | bool | list[str] | None
-"""None for a value of any other kind, such as a number or a nested list."""
+type Field = str | bool | int | list[str] | None
+"""None for a value of any other kind, such as 1.5 or a nested list."""
 
 MAX_LENGTH = 64_000
 """Of all fields together. They are read while everything else waits."""
@@ -113,6 +113,8 @@ def _value(first: str, more: list[str]) -> Field:
         )
     if match := _BOOL.fullmatch(text):
         return match[1] is not None
+    if re.fullmatch("0|[1-9][0-9]{0,8}", text):
+        return int(text)
     return None if _NO_TEXT.fullmatch(text) else text
 
 

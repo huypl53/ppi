@@ -71,7 +71,31 @@ def extension(pi):
             return {"block": True, "reason": "Only read is allowed now."}
 ```
 
-`pi.hand_on` takes a function that returns something that fits in JSON. It is called whenever a child session is created, and the new instance there gets a copy as the result of its own `pi.hand_on`. It stays in memory, so the model cannot change it, as it could with a file. If the function fails, there is no child session. A flag that was given at the start is passed on. If your extension creates the child session itself, it can also pass fewer `tools`.
+`pi.hand_on` takes a function that returns something that fits in JSON. It is called whenever a child session is created or checked, and the new instance there gets a copy as the result of its own `pi.hand_on`. It stays in memory, so the model cannot change it, as it could with a file. If the function fails, there is no child session. A flag that was given at the start is passed on. If your extension creates the child session itself, it can also pass fewer `tools`.
+
+## Keep one for further prompts
+
+You can keep a child session open and send it another prompt. It does not know what the user has restricted in the parent since. So call `pi.check_child_session(child)`, or `session.check_child_session(child)`, **right before each further prompt**:
+
+```python
+from ppi import AgentSession, ExtensionAPI
+
+
+async def ask_again(pi: ExtensionAPI, child: AgentSession, question: str) -> None:
+    await child.wait_for_idle()
+    pi.check_child_session(child)  # raises a PpiError
+    await child.prompt(question)
+```
+
+It raises an error that names the extension or the tool if
+
+- a tool of the child session is not active in the parent any more;
+- an extension now hands on something else than when the child session was created. So hand on only what changes what is allowed: with a counter or a time, no child session passes. If the user turns the mode off again, the child session passes again;
+- something of the list above does not hold any more, such as a handler of `tool_call` that a command has registered in the parent since.
+
+What `presets` hands on does not count, and neither does `look` if `/preset` has turned it off. A child session that is closed, or belongs to another session, is an error too. The [sub-agents](built-in-extensions.md#sub-agents) do this before each follow-up.
+
+## What else to know
 
 - It is saved in `session_dir`, under a new name. That can begin with `~`, and a relative one is in the directory of the session. Its header names the file of the parent. Without `session_dir` it is not saved. It has its own [audit entries](audit.md). `ppi -r` and `-c` do not offer what lies in a directory below that of the parent's file, but `--session` takes its path.
 - Its `usage` does not count for the parent until you add it with `append_usage`, or return it as the `usage` of a tool.

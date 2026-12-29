@@ -258,12 +258,12 @@ def _read(path: Path, *, is_place: bool = False) -> str:
 
 def read_front_matter(
     path: str | os.PathLike[str], fields: Collection[str]
-) -> tuple[dict[str, str | bool | list[str] | None], str]:
+) -> tuple[dict[str, str | bool | int | list[str] | None], str]:
     """Read a Markdown file that begins with fields between `---`, as skills do.
 
     Returns those of the `fields` that it has, and the text below. A value is a text, true
-    or false, or a list of names, and None if it is anything else. All other fields are
-    skipped.
+    or false, a whole number from 0, or a list of names, and None if it is anything else.
+    All other fields are skipped.
 
     Raises a PpiError that names the file and the cause if it cannot be read, is no regular
     file or larger than 1 MB, or if one of the fields is wrong.

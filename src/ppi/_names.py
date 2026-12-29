@@ -39,6 +39,7 @@ NAMES: Names = {
     "fallbackModels": {},
     "loopGuardLimit": {},
     "presets": {},
+    "subagentFollowUps": {},
     "todoReminders": {},
 }
 """Every name that `ppi` and its built-in extensions read, with those inside it. In a
