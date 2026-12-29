@@ -16,7 +16,7 @@ from collections.abc import (
     Sequence,
 )
 from contextlib import asynccontextmanager, contextmanager, suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from importlib.metadata import EntryPoint, version
 from pathlib import Path
 from typing import Any, Literal, Self, TypeGuard, cast, get_args
@@ -39,6 +39,7 @@ from ppi._contract import (
     RegisteredTool,
     ToolContext,
     ToolError,
+    json_copy,
     to_result,
 )
 from ppi._contract import call as call_extension
@@ -332,7 +333,9 @@ async def _loaded(
     reason: "_Reason" = "startup",
 ) -> "AgentSession":
     models, found = await resources.find()
-    host = ExtensionHost(report, file.cwd, models, options.handed)
+    host = ExtensionHost(
+        report, file.cwd, models, options.handed, options.child_options
+    )
     try:
         await host.load_all(found)
         if replaces and flags is None:
@@ -415,6 +418,8 @@ class _Options:
     """For a child session. It raises if the extensions of that do less than its parent's."""
     handed: Sequence[object] = ()
     """For a child session. See `ExtensionHost.handed`."""
+    child_options: Mapping[str, object] = field(default_factory=dict)
+    """For a child session. See `ExtensionHost.child_options`."""
 
     def __post_init__(self) -> None:
         check_level(self.thinking_level)
@@ -1255,7 +1260,9 @@ class AgentSession:
 
     def _no_extensions(self) -> ExtensionHost:
         old = self._extensions
-        return ExtensionHost(old._report, self._cwd, self._models, old.handed)
+        return ExtensionHost(
+            old._report, self._cwd, self._models, old.handed, old.child_options
+        )
 
     async def _end_extensions(
         self, reason: Literal["quit", "reload", "new", "resume"]
@@ -1305,6 +1312,7 @@ class AgentSession:
         tools: Sequence[str] | None = None,
         append_system_prompt: str = "",
         ui: UserInterface | None = None,
+        options: Mapping[str, object] | None = None,
     ) -> "AgentSession":
         """Create a session for a part of the work, with a conversation of its own.
 
@@ -1336,6 +1344,12 @@ class AgentSession:
         this session is not passed on. Later failures of the extensions are reported as
         those of this session.
 
+        `options` is a mapping that fits in JSON, and the only way to tell the extensions
+        of the child session something beyond what they are handed on: each reads a copy
+        with `ExtensionAPI.child_options`, and an empty mapping elsewhere. An extension
+        that does not know a key ignores it, so no gate changes with it. It raises a
+        TypeError if it does not fit in JSON, and changes nothing.
+
         Close it after use, for example with `async with`. This session closes it when it
         closes or reloads, but `abort()` here does not stop it. If that happens while it is
         being created, this raises a SessionClosedError.
@@ -1354,7 +1368,15 @@ class AgentSession:
                 raise SessionBusyError(_RELOADING)
             raise PpiError(f"The last reload failed. {_BROKEN}")
         active = list(self._active_tools())
-        options = _Options(
+        if options is None:
+            options = {}
+        if not isinstance(options, Mapping):
+            raise TypeError("options must be a mapping of keys and JSON values")
+        try:
+            passed = cast(Mapping[str, object], json_copy(dict(options)))
+        except (TypeError, ValueError, RecursionError) as error:
+            raise TypeError(f"options must fit in JSON: {error}") from None
+        given = _Options(
             active if tools is None else tools,
             # What was wanted, because another model may have that level.
             thinking_level
@@ -1387,7 +1409,8 @@ class AgentSession:
             **parent,
         )
         host, values = self._extensions, self._flag_values
-        options.handed = host.to_hand_on()
+        given.handed = host.to_hand_on()
+        given.child_options = passed
 
         def report(error: ExtensionError) -> None:
             # One that did not start may not have registered its permission gate.
@@ -1400,7 +1423,7 @@ class AgentSession:
                 file,
                 self._resources.for_child(host.for_child()),
                 report,
-                options,
+                given,
                 lambda flags: {
                     flag.name: values[flag.name]
                     for flag in flags

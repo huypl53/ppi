@@ -42,7 +42,7 @@ EXAMPLES = {
     "docs/packages.md": {"sh": 2, "text": 2, "toml": 1},
     "docs/sdk.md": {"python": 4},
     "docs/reference/audit.md": {"sh": 1},
-    "docs/reference/built-in-extensions.md": {"json": 5, "markdown": 1},
+    "docs/reference/built-in-extensions.md": {"json": 5, "markdown": 2},
     "docs/reference/child-sessions.md": {"python": 3},
     "docs/reference/extensions.md": {"python": 2},
     "docs/reference/running.md": {"sh": 1},
@@ -241,7 +241,7 @@ def test_a_loop_guard_limit_in_the_settings(server: FakeServer) -> None:
 
 
 def test_an_agent_file(server: FakeServer) -> None:
-    (scout,) = examples("docs/reference/built-in-extensions.md", "markdown")
+    scout, _ = examples("docs/reference/built-in-extensions.md", "markdown")
     put(Path.home() / ".ppi" / "agents" / "scout.md", scout)
     task = {"agent": "scout", "task": "Find main"}
     server.reply(*anthropic_tools(("subagent", task)), to="Go")

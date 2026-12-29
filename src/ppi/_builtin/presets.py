@@ -327,9 +327,12 @@ def extension(pi: ExtensionAPI) -> None:
         broken[:] = handed["broken"] if handed else []
         if handed:
             # Not found out again, and no `--preset`: the parent has decided both.
+            # The creator may have chosen the image model for this sub-agent alone,
+            # with `options` of `create_child_session`, as `builtin:subagent` does for
+            # `imageModel` in a file of an agent. It wins over the mode of the parent.
             for cause in broken:
                 ctx.ui.notify(cause, "warning")
-            use(handed["mode"], ctx)
+            use(chosen_image_model() or handed["mode"], ctx)
             return
         for name in presets:
             try:
@@ -427,6 +430,16 @@ def extension(pi: ExtensionAPI) -> None:
             tool.name == name and tool.extension == pi.name
             for tool in pi.get_all_tools()
         )
+
+    def chosen_image_model() -> str | None:
+        """The `imageModel` that the creator of this child session chose, if a fitting one.
+
+        `builtin:subagent` has checked the value against the models, and that `look` is
+        there for a separate one. Anything else is a mistake of the creator, which is
+        reported there, so here it counts as none.
+        """
+        value = pi.child_options.get("imageModel")
+        return value if isinstance(value, str) and value.strip() else None
 
     def is_builtin(name: str) -> bool:
         """Whether the tool of this name is that of ppi itself, and `--tools` has it."""

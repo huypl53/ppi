@@ -25,6 +25,8 @@ from ppi import (
     InterruptEvent,
     MessageEnd,
     Model,
+    ModelNotFoundError,
+    ModelRegistry,
     NewCustomMessage,
     PpiError,
     SessionClosedError,
@@ -56,6 +58,20 @@ FOLLOW_UPS = "subagentFollowUps"
 
 NEVER = ("todo", NAME, STOP)
 """Tools that no sub-agent gets."""
+
+IMAGE_MODEL = "imageModel"
+"""The key of an agent file, and of what `create_child_session` passes on, for how a
+sub-agent reads images. `builtin:presets` reads it there."""
+
+MAIN = "main"
+"""The `imageModel` that lets the model of the sub-agent read images itself."""
+
+PRESETS = "builtin:presets"
+
+LOOK = "look"
+"""The tool that asks a separate image model, which `builtin:presets` offers."""
+
+IMAGE_MODELS = f'"{MAIN}" or provider/model'
 
 MAX_CAUSE = 2000
 """An error of an extension can hold all that it worked on."""
@@ -115,6 +131,8 @@ class Agent:
     """Whether it always runs there."""
     follow_ups: int | None = None
     """How many it can have. None for the number in the settings."""
+    image_model: str | None = None
+    """`MAIN`, or provider/model behind `look`. None: as the conversation reads images."""
 
 
 GENERAL = Agent(
@@ -127,6 +145,7 @@ def read_agent(path: Path) -> Agent:
     names = (
         *("name", "description", "tools", "model", "thinking", "background"),
         "followUps",
+        IMAGE_MODEL,
     )
     fields, instructions = read_front_matter(path, names)
 
@@ -174,6 +193,13 @@ def read_agent(path: Path) -> Agent:
         follow_ups = fields["followUps"]
         if isinstance(follow_ups, bool) or not isinstance(follow_ups, int):
             raise refuse("its followUps is not a whole number from 0")
+    image_model = text(IMAGE_MODEL)
+    if image_model is not None and image_model != MAIN and not _is_model(image_model):
+        raise refuse(
+            f'its {IMAGE_MODEL} is {image_model[:80]!r}. It is {IMAGE_MODELS}: "{MAIN}" '
+            "for a model that reads images itself, or provider/model for a second one "
+            "behind look"
+        )
     return Agent(
         name,
         description,
@@ -184,10 +210,94 @@ def read_agent(path: Path) -> Agent:
         path,
         background,
         follow_ups,
+        image_model,
     )
 
 
-def read_agents(folder: Path, problems: list[str]) -> dict[str, Agent]:
+def _is_model(value: str) -> bool:
+    """Whether it has the form provider/model."""
+    provider, _, model = value.partition("/")
+    return bool(provider.strip() and model.strip())
+
+
+def check_images(agent: Agent, models: ModelRegistry) -> str | None:
+    """Why its `imageModel` cannot be used, as far as the models tell now.
+
+    The files are read at the start and at `/reload`, when every provider is known, so
+    a model that is unknown or does not read images is found here. The rest is only
+    known when the sub-agent starts, in `check_images_now`.
+    """
+    if agent.image_model is None:
+        return None
+
+    def found(name: str, what: str) -> Model | str:
+        try:
+            return models.find(name)
+        except ModelNotFoundError as error:
+            return f"its {what} cannot be used: {error}"
+
+    if agent.image_model == MAIN:
+        if agent.model is None:
+            return None
+        model = found(agent.model, "model")
+        if isinstance(model, str):
+            return model
+        if "image" not in model.input:
+            return (
+                f'its {IMAGE_MODEL} is "{MAIN}", but its model {agent.model} does not '
+                'read images. Add "input": ["text", "image"] to its entry in '
+                f"providers.{model.provider}.models, choose a model that does, or name "
+                "the image model as provider/model"
+            )
+        return None
+    reader = found(agent.image_model, IMAGE_MODEL)
+    if isinstance(reader, str):
+        return reader
+    if "image" not in reader.input:
+        return (
+            f"its {IMAGE_MODEL} {agent.image_model} does not read images. Add "
+            '"input": ["text", "image"] to its entry in '
+            f"providers.{reader.provider}.models, or choose a model that does"
+        )
+    return None
+
+
+def check_images_now(
+    agent: Agent, ctx: ExtensionContext, tools: Sequence[str]
+) -> str | None:
+    """Why the sub-agent cannot read images as its file says, checked when it starts.
+
+    `tools` are those of the sub-agent. What is only known now: the model of the
+    conversation, when the file names none, and whether `look` is there.
+    """
+    if agent.image_model == MAIN and "read" not in tools:
+        return (
+            f'its {IMAGE_MODEL} is "{MAIN}", so the sub-agent needs the tool read, which '
+            "is not in its tools or not active in the conversation"
+        )
+    if agent.image_model == MAIN and agent.model is None:
+        model = f"{ctx.model.provider}/{ctx.model.id}"
+        found = ctx.models.find(model)
+        if "image" not in found.input:
+            return (
+                f'its {IMAGE_MODEL} is "{MAIN}", but {model}, the model of the '
+                'conversation, does not read images. Add "input": ["text", "image"] to '
+                f"its entry in providers.{found.provider}.models, or name a model in "
+                "the file"
+            )
+    if agent.image_model not in (None, MAIN) and LOOK not in tools:
+        return (
+            f"its {IMAGE_MODEL} is {agent.image_model}, so the sub-agent needs the tool "
+            f"{LOOK}, which the conversation does not have here. Turn builtin:presets on "
+            "with a preset that has a separate imageModel, and leave look to the "
+            "conversation and in tools"
+        )
+    return None
+
+
+def read_agents(
+    folder: Path, models: ModelRegistry, problems: list[str]
+) -> dict[str, Agent]:
     """Those of one directory. What cannot be used is added to the problems."""
     try:
         paths = sorted(folder.iterdir())
@@ -202,6 +312,8 @@ def read_agents(folder: Path, problems: list[str]) -> dict[str, Agent]:
             continue
         try:
             agent = read_agent(path)
+            if cause := check_images(agent, models):
+                raise PpiError(f"Could not use {path}: {cause}.")
         except PpiError as error:
             problems.append(str(error))
             continue
@@ -707,14 +819,24 @@ def extension(pi: ExtensionAPI) -> None:
         ctx: ToolContext,
     ) -> AgentSession:
         try:
-            return await pi.create_child_session(
+            child = await pi.create_child_session(
                 session_dir=ctx.session.file and folder_of(ctx.session.file),
                 model=chosen.model,
                 thinking_level=chosen.thinking,
                 tools=tools,
                 append_system_prompt=f"{ROLE}\n\n{chosen.instructions}".rstrip(),
                 ui=voice,
+                options={IMAGE_MODEL: chosen.image_model}
+                if chosen.image_model
+                else None,
             )
+            if chosen.image_model and PRESETS not in child.extensions:
+                await child.close()
+                raise PpiError(
+                    f"Could not use {chosen.path}: its {IMAGE_MODEL} needs {PRESETS}, "
+                    f'which is not on. Add "{PRESETS}" to extensions in the settings.'
+                )
+            return child
         except (Exception, asyncio.CancelledError) as error:
             # Its extensions may have done something already, and no other file
             # tells of it.
@@ -787,6 +909,8 @@ def extension(pi: ExtensionAPI) -> None:
                                 f"{chosen.path} can name these: {', '.join(tools)}."
                             )
                         tools = [tool for tool in tools if tool in wanted]
+                    if cause := check_images_now(chosen, ctx, tools):
+                        raise PpiError(f"Could not use {chosen.path}: {cause}.")
                 number = sub.number if sub else number or new_number()
                 label = f"#{number}"
                 # The user sees the same number in the dialogs and in `/agents`.
@@ -947,10 +1071,10 @@ def extension(pi: ExtensionAPI) -> None:
         problems: list[str] = []
         own = Path.home() / ".ppi" / "agents"
         theirs = Path(ctx.cwd) / ".ppi" / "agents"
-        agents.update(read_agents(own, problems))
+        agents.update(read_agents(own, ctx.models, problems))
         # They are the same if ppi runs in the home directory.
         if ctx.is_project_trusted and theirs.resolve() != own.resolve():
-            agents.update(read_agents(theirs, problems))
+            agents.update(read_agents(theirs, ctx.models, problems))
         register()
         is_ours = any(
             tool.name == NAME and tool.extension == pi.name

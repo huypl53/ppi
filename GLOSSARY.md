@@ -45,12 +45,16 @@ Another task for a **Sub-agent** that has ended, as the next message of its own 
 _Avoid_: Continuation, resume, reply
 
 **Agent File**:
-A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model and **Thinking Level**, whether it always runs in the background, and how many **Follow-ups** it can have.
+A Markdown file that describes a kind of **Sub-agent**: its name, when to use it, its instructions, and optionally its tools, model, **Thinking Level** and **Image Model**, whether it always runs in the background, and how many **Follow-ups** it can have.
 _Avoid_: Profile, persona, role
 
 **Child Session**:
-A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, but of the **Built-in Extensions** only `check`, `loop_guard`, `fallback` and `presets`, and a conversation of its own. A **Sub-agent** works in one.
+A **Session** that an **Extension** or an application starts from another one for a part of the work. It has new instances of the parent's **Extensions** from the same code, but of the **Built-in Extensions** only `check`, `loop_guard`, `fallback` and `presets`, and a conversation of its own. A **Sub-agent** works in one. Its creator can pass **Child Options** to it.
 _Avoid_: Fork, subsession, nested session
+
+**Child Options**:
+A mapping that fits in JSON, which the creator of a **Child Session** passes with `create_child_session(options=...)`. Every **Extension** of the child session reads the same copy with `pi.child_options`; elsewhere that is empty. An **Extension** that does not know a key ignores it.
+_Avoid_: Handoff, context, metadata, settings
 
 **Package**:
 The unit of installation and sharing. It bundles **Extensions**, **Skills** and **Prompt Templates**.
@@ -141,7 +145,7 @@ A model and a **Thinking Level**, and optionally an **Image Model**, that are sw
 _Avoid_: Profile, mode, configuration
 
 **Image Model**:
-The model that reads the images of a conversation, as the **Preset** in use says: the main model itself (`"main"`), a second one behind the tool `look`, or none when the **Preset** names none. Which models read images is declared in the settings, not found out. A **Child Session** gets it from its parent.
+The model that reads the images of a conversation, as the **Preset** in use says: the main model itself (`"main"`), a second one behind the tool `look`, or none when the **Preset** names none. Which models read images is declared in the settings, not found out. A **Child Session** gets it from its parent, unless its creator chooses one with **Child Options**, as an **Agent File** does with `imageModel`.
 _Avoid_: Vision model, reader, captioner
 
 **Steering Message**:

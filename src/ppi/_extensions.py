@@ -267,6 +267,16 @@ class ExtensionAPI:
         self._check()
         return deepcopy(self._host.models._settings)
 
+    @property
+    def child_options(self) -> dict[str, Any]:
+        """What the creator of this child session passed on, by key. Empty elsewhere.
+
+        `create_child_session(options=...)` of the parent gave them, and every extension
+        of the child session reads the same copy, also while it loads and after a reload.
+        Who does not know a key ignores it, so a gate does not change with them.
+        """
+        return deepcopy(self._host.child_options)
+
     def __init__(self, host: "ExtensionHost", name: str) -> None:
         self.events = EventBus(self)
         self._host = host
@@ -886,12 +896,14 @@ class ExtensionAPI:
         tools: Sequence[str] | None = None,
         append_system_prompt: str = "",
         ui: UserInterface | None = None,
+        options: Mapping[str, object] | None = None,
     ) -> "AgentSession":
         """Create a session for a part of the work. `AgentSession` has the details.
 
         It has new instances of all extensions, so that a permission gate works there as
         well. Of the built-in ones it only gets `check`, `loop_guard`, `fallback` and
         `presets`. It is not created if one does not load or start, or does less than here.
+        Its extensions read `options` with `child_options`.
         """
         return await self._session.create_child_session(
             session_dir=session_dir,
@@ -900,6 +912,7 @@ class ExtensionAPI:
             tools=tools,
             append_system_prompt=append_system_prompt,
             ui=ui,
+            options=options,
         )
 
     def check_child_session(self, child: "AgentSession", /) -> None:
@@ -1063,10 +1076,13 @@ class ExtensionHost:
         cwd: str,
         models: Models,
         handed: Sequence[object] = (),
+        child_options: Mapping[str, object] = {},
     ) -> None:
         self.handed = handed
         """What the extensions of a child session get from those of its parent, in the
         order in which they load. Two can have the same name."""
+        self.child_options = dict(child_options)
+        """What the creator of this child session passed on. See `ExtensionAPI.child_options`."""
         self._report = report
         self.models = models
         self._loaded: list[ExtensionAPI] = []

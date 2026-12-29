@@ -58,6 +58,7 @@ Search widely first, then read only what matters. Answer with paths and line num
 
 - The model chooses by the `description`, which it gets with every request, so keep it short. The text below becomes part of the system prompt of the sub-agent. Without a `name`, that of the file counts.
 - Without `tools`, `model` or `thinking`, a sub-agent has what the conversation has. `tools` can only take some away: one that is not active in the conversation is missing, and the answer says so. If none is left, the sub-agent does not start. `todo`, `subagent` and `subagent_stop` are never there.
+- `imageModel` says how this sub-agent [reads images](#an-agent-that-reads-images).
 - An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
 - **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, with the number of the sub-agent, which its line shows while it runs, and the start of its task.
 - `check`, `loop_guard`, `fallback` and the [image model of `presets`](#a-model-that-reads-images) work in a sub-agent too, if they are on. What they tell you has the number of the sub-agent. If the loop guard stops one, the model of the conversation gets the reason. If a sub-agent goes on with a fallback model, its answer is that of the new model, and the model of the conversation stays. The other built-in extensions are never there.
@@ -81,6 +82,31 @@ You see what each one does while it runs. `/agents` lists all of the session wit
 - The questions of your permission gates reach you while the conversation waits for you, too.
 - When nothing else runs, Ctrl-C stops the sub-agents in the background, and does not leave `ppi`. The model reads that with your next message.
 - **They end with the session**, also at `/reload`. `ppi` says which ones it stopped, with `-p` on stderr, and the model reads it if you continue the session. `ppi -p` does not wait for them, so set `"backgroundAgents": false` where a script needs their answers.
+
+### An agent that reads images
+
+A model that reads only text can ask one that sees. Turn on `builtin:presets` too, and describe the reader, such as `~/.ppi/agents/eyes.md`:
+
+```markdown
+---
+name: eyes
+description: Looks at an image file and answers questions about it.
+model: local/eyes
+imageModel: main
+tools: read
+---
+Answer only from what you see. Copy text and numbers exactly.
+```
+
+The conversation gets only its answers, and can ask it again with `follow_up_to`: it still has the image. `imageModel` counts for this agent only, whatever preset the conversation uses:
+
+| `imageModel` | The sub-agent | It needs |
+| --- | --- | --- |
+| `main` | gets the image from `read` | a model that reads images, and `read` |
+| `provider/model` | asks that model with `look` | `look` in the conversation, and in `tools` if the file has it |
+| not set | reads images as the conversation does | |
+
+If something is missing, `ppi` says what, with the name of the file: at the start if the file alone shows it, and otherwise when the sub-agent starts.
 
 ## Background jobs
 
@@ -187,6 +213,6 @@ The model that is best at driving an agent is not always the one that reads imag
 - A preset whose `imageModel`, or whose `model` with `"main"`, does not read images is an error at the start that names the preset and says what to add to its entry in `providers.<name>.models`. As with an unknown model, no request goes out until it is repaired.
 - The mode is that of the preset chosen last, also one without `imageModel`, which ends it. `/model` does not change it. The session records each choice, so `--continue`, `/resume` and `/reload` have the same tools again. A conversation that chose none is as without it, also after `/new`, which keeps the model and the level but no mode.
 - `look` follows `--tools`: if that leaves it out, it is not offered. It exists only when some preset has a separate image model, so a session without such a preset has no `look` at all. Ctrl-C stops a call that runs.
-- **A [sub-agent](#sub-agents) reads images as the conversation does when it starts**, also after `/preset` and `/reload`. It keeps the model and the thinking level of its Markdown file, or of the conversation: `--preset` does not change them. With a separate reader it has `look`, unless `tools` in its file leaves that out, and what `look` uses is part of what the sub-agent used. With `"main"`, `read` gives it images only if its own model reads them, and is otherwise as without a preset. That also holds for the model that `fallback` switches it to.
+- **A [sub-agent](#sub-agents) reads images as the conversation does when it starts**, also after `/preset` and `/reload`, unless its file has `imageModel`, which wins for that sub-agent alone. It keeps the model and the thinking level of its Markdown file, or of the conversation: `--preset` does not change them. With a separate reader it has `look`, unless `tools` in its file leaves that out, and what `look` uses is part of what the sub-agent used. With `"main"`, `read` gives it images only if its own model reads them, and is otherwise as without a preset. That also holds for the model that `fallback` switches it to. `/preset` in the conversation changes nothing in a sub-agent that runs.
 - `ppi` does not make an image smaller, because that needs another dependency. An image over 3.4 MB, or a PNG with a side of more than 8,000 pixels, is an error that states the limit; make it smaller and try again. If a provider refuses an image with `"main"`, it refuses each later request too, because the conversation holds the image: go on with a preset that has a separate image model or none, or with `/new`.
 - A missing file, one that is not an image, and a failed or interrupted call to the image model give an error result, not an empty answer. The error of the image model names that model.
