@@ -358,6 +358,39 @@ async def test_cut_never_separates_a_call_from_its_result(
     assert go_on["content"][0]["text"] == "Go on"
 
 
+async def test_a_long_turn_keeps_one_summary(
+    server: FakeServer, tmp_path: Path
+) -> None:
+    """The first compaction has no other part, and the next one updates its summary."""
+    turn = [
+        user("Read a lot"),
+        answer(called("a"), stop="toolUse"),
+        returned("a", text(LONG)),
+        answer(called("b"), stop="toolUse"),
+        returned("b", text(LONG * 2)),
+    ]
+    server.reply(*anthropic_reply("One"))
+    async with await opened(import_session(write(tmp_path / "1", *turn))) as session:
+        await session.compact()
+        (first,) = compactions(session)
+    context = "**Turn Context (split turn):**\n\nOne"
+    files = "\n\n<read-files>\nx\n</read-files>"
+    assert first["summary"] == context + files
+
+    server.reply(*anthropic_reply("Two"))
+    more = [answer(called("c"), stop="toolUse"), returned("c", text(LONG * 2))]
+    keys = ("type", "summary", "firstKeptEntryId", "tokensBefore", "details")
+    turn = [*turn, {key: first[key] for key in keys}, *more]
+    async with await opened(import_session(write(tmp_path / "2", *turn))) as session:
+        await session.compact()
+        *_, second = compactions(session)
+    assert second["summary"] == f"Two{files}"
+    asked = prompt_of(server.requests[-1].body)
+    # Without the list of files, or the model would copy it.
+    assert f"<previous-summary>\n{context}\n</previous-summary>" in asked
+    assert len(server.requests) == 2
+
+
 async def test_summary_is_updated_with_the_files_of_the_last_one(
     server: FakeServer, tmp_path: Path
 ) -> None:

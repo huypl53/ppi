@@ -7,6 +7,7 @@ that the model still gets word for word.
 import asyncio
 import itertools
 import json
+import re
 import time
 from collections.abc import Mapping
 from contextlib import aclosing
@@ -452,21 +453,32 @@ async def _summarize(
     spent: list[Usage],
 ) -> CompactionResult:
     focus = f"\n\nAdditional focus: {instructions}" if instructions else ""
-    previous = preparation.get("previousSummary")
-    summary = previous or "No prior history."
-    if history := preparation["messagesToSummarize"]:
+    files = preparation["fileOps"]
+    modified = sorted({*files["written"], *files["edited"]})
+    read = [path for path in files["read"] if path not in modified]
+    previous = _without_files(
+        preparation.get("previousSummary", ""), {*read, *modified}
+    )
+    history = preparation["messagesToSummarize"]
+    prefix = preparation["turnPrefixMessages"]
+    if previous and not history:
+        # Unlike in pi. A long turn is compacted again and again, and the summary would
+        # get one more part each time.
+        history, prefix = prefix, []
+    parts: list[str] = []
+    if history:
         text = f"<conversation>\n{_serialized(history)}\n</conversation>\n\n"
         if previous:
             text += f"<previous-summary>\n{previous}\n</previous-summary>\n\n"
         text += (UPDATE_PROMPT if previous else FIRST_PROMPT) + focus
-        summary = await _complete(session, request, text, spent)
-    if prefix := preparation["turnPrefixMessages"]:
+        parts.append(await _complete(session, request, text, spent))
+    elif previous:
+        parts.append(previous)
+    if prefix:
         text = f"# Conversation\n{_serialized(prefix)}\n\n# Instructions\n{TURN_PROMPT}"
         turn = await _complete(session, request, text + focus, spent)
-        summary += f"\n\n---\n\n**Turn Context (split turn):**\n\n{turn}"
-    files = preparation["fileOps"]
-    modified = sorted({*files["written"], *files["edited"]})
-    read = [path for path in files["read"] if path not in modified]
+        parts.append(f"**Turn Context (split turn):**\n\n{turn}")
+    summary = "\n\n---\n\n".join(parts)
     for name, paths in (("read-files", read), ("modified-files", modified)):
         if paths:
             summary += f"\n\n<{name}>\n{'\n'.join(paths)}\n</{name}>"
@@ -477,6 +489,19 @@ async def _summarize(
         "usage": total_usage(spent),
         "details": {"readFiles": read, "modifiedFiles": modified},
     }
+
+
+def _without_files(summary: str, listed: set[str]) -> str:
+    """Without the lists of files that the new summary gets anyway.
+
+    The model would copy them, and each summary would hold one more.
+    """
+    return re.sub(
+        r"\n\n<(read|modified)-files>\n(.*?)\n</\1-files>",
+        lambda found: "" if listed.issuperset(found[2].split("\n")) else found[0],
+        summary,
+        flags=re.DOTALL,
+    )
 
 
 def _serialized(messages: list[AgentMessage]) -> str:
