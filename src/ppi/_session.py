@@ -800,9 +800,17 @@ class AgentSession:
         """What to record of an extension that asks for a compaction, if there is one."""
         if not instructions:
             return {**who}
+        return {**who, **self._quoted(instructions)}
+
+    def _quoted(self, instructions: str) -> dict[str, object]:
+        """The instructions that an extension gave for a summary, if they may be saved.
+
+        They may quote what another handler takes out of the conversation, as for
+        `compaction_requested`.
+        """
         if _audit.may_quote(can_redact_results=self._can_redact_results()):
-            return {**who, "instructions": instructions}
-        return {**who, "isTextOmitted": True}
+            return {"instructions": instructions}
+        return {"isTextOmitted": True}
 
     async def _compact_for(
         self,

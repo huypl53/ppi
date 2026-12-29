@@ -151,6 +151,10 @@ Only summarize information explicitly present above. Do not infer or recreate la
 messages."""
 
 
+type _Note = tuple[str, Mapping[str, object]]
+"""The kind and the fields of an entry of the audit."""
+
+
 class Cancelled(CompactionError):
     def __init__(self) -> None:
         super().__init__("The compaction was cancelled. The conversation is unchanged.")
@@ -192,6 +196,9 @@ async def compact(
         return None
     model, spent = session._model, list[Usage]()
     will_retry = reason == "overflow"
+    notes: list[_Note] = []
+    if requested is not None:
+        notes.append(("compaction_requested", requested))
     session._emit({"type": "compaction_start", "reason": reason})
     try:
         if not preparation:
@@ -216,6 +223,10 @@ async def compact(
             session._supervisor.check()
         if decision.cancel or session._signal.cancelled:
             raise Cancelled
+        if not decision.result:
+            notes += [("summary_instructed", note) for note in decision.instructed]
+        # The handlers may have added to them.
+        instructions = event.get("customInstructions")
         result = decision.result or await _summarize(
             session, request, preparation, instructions, spent
         )
@@ -226,14 +237,14 @@ async def compact(
         if result["firstKeptEntryId"] == preparation["firstKeptEntryId"]:
             if kept_request := preparation.get("requestEntryId"):
                 result["requestEntryId"] = kept_request
-        _save(session, result, failed, requested, is_from_extension=not is_ours)
+        _save(session, result, failed, notes, is_from_extension=not is_ours)
     except Exception as failure:  # noqa: BLE001
         error = failure
         usage = total_usage(spent)
         if usage["totalTokens"] and not isinstance(error, SessionFileError):
             try:
                 with session._file.together():
-                    _record_request(session, requested)
+                    _record_notes(session, notes)
                     session._append_usage(
                         {
                             "kind": "compaction",
@@ -629,19 +640,17 @@ async def _complete(
     )
 
 
-def _record_request(
-    session: "AgentSession", requested: Mapping[str, object] | None
-) -> None:
+def _record_notes(session: "AgentSession", notes: list[_Note]) -> None:
     """Together with what came of it, so that it cannot seem to belong to a later one."""
-    if requested is not None:
-        session._save_note("compaction_requested", requested, save=False)
+    for kind, fields in notes:
+        session._save_note(kind, fields, save=False)
 
 
 def _save(
     session: "AgentSession",
     result: CompactionResult,
     failed: str | None,
-    requested: Mapping[str, object] | None,
+    notes: list[_Note],
     *,
     is_from_extension: bool,
 ) -> None:
@@ -660,7 +669,7 @@ def _save(
             session._file.append(
                 "context_edit", save=False, targetId=failed, replacement=None
             )
-        _record_request(session, requested)
+        _record_notes(session, notes)
         session._file.append("compaction", **fields)
     session._messages = conversation(session._file.branch)
     if usage := result.get("usage"):

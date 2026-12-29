@@ -1037,6 +1037,8 @@ class CompactionDecision:
 
     cancel: bool = False
     result: CompactionResult | None = None
+    instructed: list[dict[str, object]] = field(default_factory=list)
+    """What to record of the handlers that added instructions, with what comes of them."""
 
 
 @dataclass
@@ -1552,6 +1554,15 @@ class ExtensionHost:
                         )
                     decision.result = given
                     self._record("summary_replaced", api, event)
+                added = result.get("customInstructions", "") if result else ""
+                if added.strip():
+                    earlier = event.get("customInstructions")
+                    event["customInstructions"] = (
+                        f"{earlier}\n\n{added}" if earlier else added
+                    )
+                    assert self.session
+                    who = _audit.handling(api._name, event)
+                    decision.instructed.append({**who, **self.session._quoted(added)})
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
 

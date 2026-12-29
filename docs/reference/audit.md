@@ -40,6 +40,7 @@ The file starts with your first prompt. If you open a new session, answer a comm
 | `active_tools_changed` | An extension turned tools on or off. | `tools` with all that are on now |
 | `compaction_requested` | An extension, or the parent, asked for the compaction that follows, or for the summary that failed if a `usage` entry follows. | `instructions`, or `isTextOmitted` if they may quote what another handler takes out, `by` |
 | `compaction_cancelled`, `summary_replaced` | An extension prevented a compaction, or wrote the summary. | |
+| `summary_instructed` | An extension said what matters in the summary of the compaction that follows, or in the one that failed if a `usage` entry follows. | `instructions`, or `isTextOmitted` as for `compaction_requested` |
 | `handler_failed` | A handler or command of an extension failed. For `tool_result` and `message_end`, a `CancelledError` says that it did not finish after an interrupt, so the result or message was saved without its change. | `error` with the type of the exception |
 | `dialog` | An extension asked you something. | `dialog` with `confirm`, `select` or `input`, the texts it showed, `outcome`, `answer` |
 | `run_aborted` | The run was stopped, by the `extension` if there is one, by the parent if `by` is `parent` in a [child session](child-sessions.md), by the failure of `ppi` or an application if there is an `error`, and otherwise by you, the application or a thread of an extension. | `error`, `by` |

@@ -515,6 +515,9 @@ class SessionBeforeCompactResult(TypedDict, total=False):
     cancel: bool
     compaction: CompactionResult
     """Saved instead of the summary that ppi would write."""
+    customInstructions: str
+    """What matters in the summary that ppi asks the model for. It is added to that of the
+    user or application and of earlier handlers, which the event has. Not in pi."""
 
 
 class SessionCompactEvent(TypedDict):

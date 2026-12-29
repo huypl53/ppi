@@ -28,6 +28,7 @@ AUDIT = {
     "compaction_requested": "{who} asked for the compaction that follows",
     "compaction_cancelled": "{who} prevented a compaction",
     "summary_replaced": "{who} wrote the summary",
+    "summary_instructed": "{who} said what matters in the summary",
     "handler_failed": "{who} failed: {error}",
     "dialog": "{who} asked: {question} ({outcome})",
     "run_aborted": "The run was stopped",
