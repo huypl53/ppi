@@ -407,9 +407,8 @@ def test_in_the_terminal_the_read_of_an_image_is_shown_without_the_image(
         assert "read dot.png" in text
         assert PNG[:20] not in text
         window.send("/preset")
-        text = shown("images main", busy=False)
+        text = shown("  plain: local/plain, thinking low\n", busy=False)
         assert "* native: local/eyes, thinking high, images main" in text
-        assert "  plain: local/plain, thinking low\n" in text
         window.send("/preset plain")
         shown("Now using plain: local/plain, thinking low.", busy=False)
         window.send("/quit")
