@@ -163,7 +163,7 @@ An image is a block in a `content`, before, after or without a text: `{"type": "
 - Only a model with `"image"` in its `input` gets them, as [the settings](running.md#models) say. `ctx.models.find(name).input` tells. Any other gets a note instead, in that request only.
 - `AgentSession.prompt(text, images=[...])` sends images with a [message of the user](../sdk.md), also in a child session.
 - The `input` and `before_agent_start` events have `images` if there are any. An `input` handler can change the text, and the images stay. To change or remove them, return another message from `message_end`. `clear_queue()` returns only the texts, so the images of these messages are gone.
-- An image counts as 1,200 tokens in the size of the context, as in pi, until the provider has counted it. A summary of the conversation is made from the texts alone.
+- Until the provider has counted an image, it counts one token for each 28x28 pixels in the size of the context, and at most 1,200. If its size cannot be read, it counts 1,200. A summary of the conversation is made from the texts alone.
 - The terminal shows only that there is an image, as `[image: image/png]`. `/trace` shows the image itself. The session file and `--mode json` hold its data.
 - A content that you get can hold an image now, so look at the `type` of a block before you read its `text`.
 

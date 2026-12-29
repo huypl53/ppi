@@ -12,6 +12,7 @@ from typing import TYPE_CHECKING, Literal, NotRequired, TypedDict, get_args
 from uuid import uuid4
 
 from ppi._http import check_address
+from ppi._images import image_tokens
 from ppi._local import enabled_extensions
 from ppi._names import NEAR, misspelled
 from ppi._types import (
@@ -37,8 +38,6 @@ if TYPE_CHECKING:
 RESERVE_TOKENS = 16_384
 KEEP_RECENT_TOKENS = 20_000
 IDLE_TIMEOUT_MS = 300_000
-IMAGE_LENGTH = 4800
-"""How many characters an image counts as in an estimate. Copied from pi."""
 
 
 class Rates(TypedDict):
@@ -930,7 +929,8 @@ def input_tokens(messages: Iterable[AgentMessage]) -> int:
 
 def estimated_tokens(message: AgentMessage) -> int:
     """An estimate: four characters are about one token."""
-    tools = images = 0
+    tools = 0
+    images: list[ImageContent] = []
     if message["role"] == "system":
         texts = [text for text in message["sections"].values() if text]
         if declared := message.get("toolsAdded"):
@@ -947,8 +947,8 @@ def estimated_tokens(message: AgentMessage) -> int:
         ]
     else:
         texts = [b["text"] for b in message["content"] if b["type"] == "text"]
-        images = len(images_in(message["content"]))
-    return tools + (sum(map(len, texts)) + images * IMAGE_LENGTH + 3) // 4
+        images = images_in(message["content"])
+    return tools + sum(map(image_tokens, images)) + (sum(map(len, texts)) + 3) // 4
 
 
 def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
