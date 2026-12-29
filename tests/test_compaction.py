@@ -358,6 +358,47 @@ async def test_cut_never_separates_a_call_from_its_result(
     assert go_on["content"][0]["text"] == "Go on"
 
 
+@pytest.mark.parametrize("has_note", [False, True])
+async def test_results_that_the_model_has_not_seen_are_kept(
+    server: FakeServer, tmp_path: Path, has_note: bool
+) -> None:
+    """Also if a note of an extension follows them. Once it has seen them, they can go."""
+    image = {"type": "image", "data": "iVBORw0KGgo=", "mimeType": "image/png"}
+    huge = "y" * 100_000
+    note: Any = {"customType": "note", "content": "A reminder", "display": True}
+
+    def extension(pi: ExtensionAPI) -> None:
+        async def look() -> Any:
+            """Look."""
+            return {"content": [text(huge), image]}
+
+        pi.register_tool(look)
+
+        @pi.on("turn_end")
+        def end(event: Any, ctx: ExtensionContext) -> None:
+            if has_note and event["toolResults"]:
+                pi.send_message(note, trigger_turn=False)
+
+    server.reply(*full(anthropic_tools(("look", {}))))
+    server.reply(*anthropic_reply("The past"))
+    server.reply(*anthropic_reply("This turn"))
+    server.reply(*full(anthropic_reply("Seen")))
+    server.reply(*anthropic_reply("All of it"))
+    async with await opened(history(tmp_path), extensions=[extension]) as session:
+        await session.prompt("Look at it")
+        first, second = compactions(session)
+        entries = {entry["id"]: entry for entry in stored(session)}
+    sent = json.dumps(server.requests[3].body["messages"])
+    assert huge in sent and image["data"] in sent
+    assert ("A reminder" in sent) == has_note
+    # What came before is summarized, so the context did get shorter.
+    assert "The past" in sent and LONG not in sent
+    assert entries[first["firstKeptEntryId"]]["message"]["stopReason"] == "toolUse"
+    ids = list(entries)
+    results = next(i for i in ids if "toolResult" == outline([entries[i]])[0])
+    assert ids.index(second["firstKeptEntryId"]) > ids.index(results)
+
+
 async def test_a_long_turn_keeps_one_summary(
     server: FakeServer, tmp_path: Path
 ) -> None:

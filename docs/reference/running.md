@@ -86,6 +86,7 @@ When the cut falls inside a turn, `ppi` also keeps the user's request word for w
 - After a request that was refused as too long, the user's request and the recent part together are at most half of the conversation, so less of the recent part is kept beside it. If the request alone is more than that, it is left to the summary.
 - A request that was left out for lack of room comes back with the next compaction that has enough. What an extension replaced or removed with a `context_edit` does not come back.
 - When the kept request is the only thing to summarize, nothing is compacted.
+- The results of tools that the model has not seen yet are kept, also if they are longer than `keepRecentTokens`. Only if the provider refused them as too long can they go into the summary.
 
 `compaction` in `~/.ppi/settings.json`, or in the settings of a project, decides when this happens, as in `"compaction": { "thresholdPercent": 70, "modelOverrides": { "my-service/big-model": { "thresholdPercent": 60 } } }`:
 

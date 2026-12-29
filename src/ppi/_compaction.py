@@ -391,9 +391,33 @@ def _cut(
             first = index + (reason == "overflow")
             cut = next((place for place in cuts if place >= first), cuts[-1])
             break
+    # The provider has refused them after an overflow.
+    if reason != "overflow":
+        cut = min(cut, _unseen(entries))
     while cut and not entries[cut - 1][1]:
         cut -= 1
     return cut
+
+
+def _unseen(entries: list[tuple[Entry, list[AgentMessage]]]) -> int:
+    """Where the answer is whose tool results the model has yet to get, or the end.
+
+    What an extension adds after them is no answer. Pi would cut there, and the model
+    would never see the results. A request of the user begins something new.
+    """
+    has_results = False
+    for index in reversed(range(len(entries))):
+        for message in reversed(entries[index][1]):
+            if message["role"] == "user":
+                return len(entries)
+            if message["role"] == "toolResult":
+                has_results = True
+            elif message["role"] == "assistant" and message["stopReason"] not in (
+                "error",
+                "aborted",
+            ):
+                return index if has_results else len(entries)
+    return len(entries)
 
 
 def _request(
