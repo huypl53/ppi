@@ -482,6 +482,8 @@ class AgentSession:
         self._resources = resources
         self._check_child = options.check_child
         self._is_child = options.check_child is not None
+        self._is_of_extension = False
+        """Whether an extension created it, as a child session."""
         self._children: list[AgentSession] = []
         """The child sessions that may still be open."""
         self._creations: dict[asyncio.Task[AgentSession], AgentSession | None] = {}
@@ -635,6 +637,19 @@ class AgentSession:
     def messages(self) -> list[AgentMessage]:
         """The conversation. As in pi, it lacks failed answers that were retried."""
         return list(self._messages)
+
+    def get_branch(self) -> list[dict[str, Any]]:
+        """Copies of the entries that lead to the present, oldest first.
+
+        They are as in the session file, also those that are not saved yet, and those of a
+        session that is never saved. With `auditChanges`, the entries of the audit have
+        their `change`, which can hold what an extension took out. It is left out, as in
+        `ctx.session.get_branch()`, if an extension created this session with
+        `ExtensionAPI.create_child_session`.
+        """
+        if self._is_of_extension:
+            return ReadonlySession(self._file).get_branch()
+        return json_copy(self._file.branch)
 
     @property
     def history(self) -> list[HistoryItem]:

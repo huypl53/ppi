@@ -104,4 +104,6 @@ An image is not saved again. In place of its base64 there is a text with its typ
 
 If a value is nested hundreds of levels deep, the entry has no `change`.
 
-The model never gets this, and `get_branch()` leaves it out, so other extensions do not get it from there. [`/trace`](built-in-extensions.md#trace) shows it, with the texts in place of each `sameAs`, when you open the entry.
+The model never gets this, and `ctx.session.get_branch()` leaves it out, so other extensions do not get it from there. [`/trace`](built-in-extensions.md#trace) shows it, with the texts in place of each `sameAs`, when you open the entry.
+
+A program that embeds `ppi` reads it with [`session.get_branch()`](../sdk.md), also with `persist=False`, for example for a log of its own. A child session that the program creates has it too. One that an extension creates, such as a sub-agent, does not, or that extension could read there what another one took out.

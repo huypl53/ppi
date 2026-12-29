@@ -905,7 +905,7 @@ class ExtensionAPI:
         `presets`. It is not created if one does not load or start, or does less than here.
         Its extensions read `options` with `child_options`.
         """
-        return await self._session.create_child_session(
+        child = await self._session.create_child_session(
             session_dir=session_dir,
             model=model,
             thinking_level=thinking_level,
@@ -914,6 +914,9 @@ class ExtensionAPI:
             ui=ui,
             options=options,
         )
+        # So that no extension reads there what another one took out.
+        child._is_of_extension = True
+        return child
 
     def check_child_session(self, child: "AgentSession", /) -> None:
         """Raise a PpiError if a child session may do what is no longer allowed here.
