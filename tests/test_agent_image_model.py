@@ -2,7 +2,7 @@
 
 The issue #80: a sub-agent whose own model reads images, under a parent that reads only
 text, with a question and answer from the same reader. `imageModel` in the agent file
-means the same as in a preset, for this sub-agent only.
+means the same as in a preset, for this sub-agent only: `"main"` or not there (#83).
 """
 
 import asyncio
@@ -34,9 +34,6 @@ DELEGATE = openai_tools(
     [openai_call("subagent", json.dumps({"agent": "look", "task": "See dot.png"}))]
 )
 READ = openai_tools([openai_call("read", json.dumps({"path": "dot.png"}))])
-LOOK = openai_tools(
-    [openai_call("look", json.dumps({"path": "dot.png", "question": "What is it?"}))]
-)
 
 
 def agent(head: str = HEAD, body: str = "Answer from what you see.") -> Path:
@@ -56,7 +53,7 @@ def picture() -> Path:
 
 @pytest.fixture
 def on(server: FakeServer, monkeypatch: pytest.MonkeyPatch) -> dict[str, Any]:
-    """Presets with a separate image model, and sub-agents."""
+    """Presets, one with `imageModel: main`, and sub-agents."""
     monkeypatch.setenv("LOCAL_KEY", "local-secret")
     settings = sdk_settings(server)
     settings["extensions"].append(ON)
@@ -100,13 +97,11 @@ def tool_results(sent: list[dict[str, Any]]) -> list[str]:
     return [m["content"] for m in sent if m["role"] == "tool"]
 
 
-# 1. A parent that reads only text, with a preset whose imageModel is another model.
-#    The sub-agent has `imageModel: main` and a model that reads images.
+# 1. A parent that reads only text. The sub-agent has `imageModel: main` and a model
+#    that reads images.
 
 
-@pytest.mark.parametrize(
-    ("preset", "parent"), [("split", "plain"), ("native", "eyes"), (None, "plain")]
-)
+@pytest.mark.parametrize(("preset", "parent"), [("native", "eyes"), (None, "plain")])
 async def test_the_sub_agent_reads_the_image_itself_and_the_parent_gets_text(
     server: FakeServer,
     on: dict[str, Any],
@@ -139,7 +134,7 @@ async def test_the_sub_agent_reads_the_image_itself_and_the_parent_gets_text(
     assert URL not in server.requests[3].raw.decode()
     assert tool_results(messages(server, 3)) == [f"A red dot{LEFT}"]
     # Its own way of reading images is that of its mode, as before.
-    assert ("look" in declared(server, 0)) is (preset == "split")
+    assert "look" not in declared(server, 0)
     assert (
         TOLD in server.requests[0].raw.decode()
         if preset == "native"
@@ -148,12 +143,10 @@ async def test_the_sub_agent_reads_the_image_itself_and_the_parent_gets_text(
 
 
 # 2. The requests of the parent are byte for byte the same as with the same agent file
-#    without `imageModel`, before the sub-agent is used; and its own look works after.
+#    without `imageModel`, before the sub-agent is used.
 
 
-@pytest.mark.parametrize(
-    ("preset", "parent"), [("split", "plain"), ("native", "eyes"), (None, "plain")]
-)
+@pytest.mark.parametrize(("preset", "parent"), [("native", "eyes"), (None, "plain")])
 async def test_the_requests_of_the_parent_are_the_same_as_without_the_key(
     server: FakeServer,
     on: dict[str, Any],
@@ -165,19 +158,12 @@ async def test_the_requests_of_the_parent_are_the_same_as_without_the_key(
         """The raw requests of the parent with the agent file with this key."""
         agent(f"{HEAD}\n{key}" if key else HEAD)
         server.reply(*openai_reply("Hello"))
-        if preset == "split":
-            # Its own look, then the answer of the image model and of the parent.
-            server.reply(*LOOK)
-            server.reply(*openai_reply("It is a red dot."))
-            server.reply(*openai_reply("A red dot."))
         flags = {"preset": preset} if preset else None
         begin = len(server.requests)
         async with await create_agent_session(
             settings=on, extensions=[PRESETS], persist=False, flags=flags
         ) as session:
             await session.prompt("What is in dot.png?")
-            if preset == "split":
-                await session.prompt("Look at it")
         return [request.raw for request in server.requests[begin:]]
 
     before = await run_with("")
@@ -187,15 +173,9 @@ async def test_the_requests_of_the_parent_are_the_same_as_without_the_key(
     assert [re.sub(ids, b"call_X", raw) for raw in before] == [
         re.sub(ids, b"call_X", raw) for raw in after
     ]
-    # One request of the parent; with `split` its own look, which still works.
-    assert len(before) == (4 if preset == "split" else 1)
-    assert [r.body["model"] for r in server.requests[len(before) :]] == (
-        [parent, parent, "eyes", parent] if preset == "split" else [parent]
-    )
-    if preset == "split":
-        assert tool_results(messages(server, len(before) + 3)) == [
-            "[local/eyes]\nIt is a red dot."
-        ]
+    # One request of the parent, which reads text only.
+    assert len(before) == 1
+    assert [r.body["model"] for r in server.requests[len(before) :]] == [parent]
 
 
 # 4. /preset in the parent while the sub-agent runs changes nothing in it.
@@ -211,7 +191,7 @@ async def test_a_preset_in_the_parent_does_not_change_the_sub_agent(
     server.reply(*openai_reply("dot.png shows a red dot"))
     server.reply(*openai_reply("Done"))
     async with await create_agent_session(
-        settings=on, extensions=[PRESETS], persist=True, flags={"preset": "split"}
+        settings=on, extensions=[PRESETS], persist=True, flags={"preset": "plain"}
     ) as session:
         await session.prompt("What is in dot.png?")
         assert models(server) == ["plain", "eyes", "eyes", "plain"]
@@ -228,39 +208,24 @@ async def test_a_preset_in_the_parent_does_not_change_the_sub_agent(
     assert URL not in server.requests[-1].raw.decode()
 
 
-# 3. A separate reader: `imageModel: provider/model` stands behind `look`. The conversation
-#    must have `look` itself, as a child session has no tool that its parent lacks.
+# 3. `provider/model` in the file is an error that names the file (#83).
 
 
-async def test_a_separate_reader_in_the_file_stands_behind_look(
+def test_a_separate_reader_in_the_file_is_an_error_that_names_the_file(
     server: FakeServer, on: dict[str, Any], picture: Path
 ) -> None:
-    # A second reader, so that the file's choice differs from the preset's.
-    on["providers"]["local"]["models"].append(
-        {"id": "eyes2", "input": ["text", "image"]}
-    )
-    put(Path.home() / ".ppi" / "settings.json", on)
-    agent(
-        "name: look\ndescription: Reads an image.\nmodel: local/blind\n"
-        "tools: read, look\nimageModel: local/eyes2"
-    )
-    server.reply(*DELEGATE)
-    server.reply(*LOOK)
-    for _ in range(3):
-        server.reply(*openai_reply("A red dot"))
-    # The parent is in the mode `split`, whose reader is local/eyes: not for this one.
-    async with await create_agent_session(
-        settings=on, extensions=[PRESETS], persist=True, flags={"preset": "split"}
-    ) as session:
-        await session.prompt("What is in dot.png?")
-        (result,) = results(session)
-    assert models(server) == ["plain", "blind", "eyes2", "blind", "plain"]
-    assert declared(server, 1) == ["read", "look"]
-    assert images_in(messages(server, 2)) == [PICTURE]
-    assert messages(server, 2)[-1]["content"][0]["text"] == "What is it?"
-    # The child got the answer of its reader, and the parent only the child's answer.
-    assert tool_results(messages(server, 3)) == ["[local/eyes2]\nA red dot"]
-    assert result == f"A red dot{LEFT}"
+    path = agent(f"{HEAD_BLIND}\nimageModel: local/eyes")
+    stderr = stderr_of(server, on)
+    (line,) = (line for line in stderr.splitlines() if "look.md" in line)
+    assert line.startswith("Could not use ") and f"{path}: " in line
+    assert "its imageModel is 'local/eyes'" in line
+    assert 'Write that model as "model: local/eyes", with "imageModel: main"' in line
+    [tool] = [
+        t
+        for t in server.requests[0].body["tools"]
+        if t["function"]["name"] == "subagent"
+    ]
+    assert "look:" not in tool["function"]["description"]
 
 
 # Counter-cases: errors, each names the file and no request goes out.
@@ -279,11 +244,13 @@ def stderr_of(server: FakeServer, settings: dict[str, Any], *args: str) -> str:
     [
         (
             "imageModel: yes",
-            "its imageModel is 'yes'. It is \"main\" or provider/model",
+            "its imageModel is 'yes'. It is \"main\" for a model that reads images "
+            "itself, or left out",
         ),
         (
             "imageModel: local",
-            "its imageModel is 'local'. It is \"main\" or provider/model",
+            "its imageModel is 'local'. It is \"main\" for a model that reads images "
+            "itself, or left out",
         ),
         ("imageModel: /eyes", "its imageModel is '/eyes'. It is \"main\""),
         ("imageModel:", "its imageModel is not a text"),
@@ -328,17 +295,6 @@ def test_an_unknown_model_with_image_model_is_an_error_that_names_the_file(
     assert "nowhere/eyes" in line
 
 
-@pytest.mark.parametrize("model", ["local/blind", None])
-def test_an_unknown_image_model_is_an_error_that_names_the_file(
-    server: FakeServer, on: dict[str, Any], model: str | None
-) -> None:
-    agent(f"{HEAD_BLIND if model else HEAD_NO_MODEL}\nimageModel: nowhere/eyes")
-    stderr = stderr_of(server, on)
-    (line,) = (line for line in stderr.splitlines() if "look.md" in line)
-    assert "Could not use" in line and "its imageModel cannot be used" in line
-    assert "nowhere/eyes" in line
-
-
 def test_an_agent_with_an_error_is_not_offered(
     server: FakeServer, on: dict[str, Any]
 ) -> None:
@@ -376,38 +332,6 @@ async def test_without_a_model_the_one_of_the_conversation_must_read_images(
         "not read images"
     ) in result
     assert models(server) == ["plain", "plain"]
-
-
-async def test_a_separate_reader_without_look_in_the_conversation(
-    server: FakeServer, on: dict[str, Any], picture: Path
-) -> None:
-    agent(f"{HEAD}\nimageModel: local/eyes")
-    server.reply(*DELEGATE)
-    server.reply(*openai_reply("Done"))
-    async with await create_agent_session(settings=on, extensions=[PRESETS]) as session:
-        await session.prompt("What is in dot.png?")
-        (result,) = results(session)
-    assert result.startswith("The sub-agent did not start.")
-    assert "needs the tool look, which the conversation does not have here" in result
-    assert "Turn builtin:presets on" in result
-    assert str(Path.home() / ".ppi" / "agents" / "look.md") in result
-    assert models(server) == ["plain", "plain"]
-
-
-async def test_without_presets_on_there_is_no_look_and_an_error(
-    server: FakeServer, on: dict[str, Any], picture: Path
-) -> None:
-    agent(
-        "name: look\ndescription: Reads an image.\nmodel: local/blind\n"
-        "tools: read, look\nimageModel: local/eyes"
-    )
-    server.reply(*DELEGATE)
-    server.reply(*openai_reply("Done"))
-    async with await create_agent_session(settings=on) as session:
-        await session.prompt("What is in dot.png?")
-        (result,) = results(session)
-    assert result.startswith("The sub-agent did not start.")
-    assert "needs the tool look, which the conversation does not have here" in result
 
 
 @pytest.mark.parametrize(
@@ -448,7 +372,7 @@ async def test_a_follow_up_still_has_the_image(
     server.reply(*openai_reply("Dark red"))
     server.reply(*openai_reply("Done"))
     async with await create_agent_session(
-        settings=on, extensions=[PRESETS], flags={"preset": "split"}
+        settings=on, extensions=[PRESETS], flags={"preset": "plain"}
     ) as session:
         await session.prompt("What is in dot.png?")
         await asyncio.to_thread(picture.unlink)
@@ -485,7 +409,7 @@ async def test_a_fallback_to_a_model_without_images_reads_text(
     server.reply(*openai_reply("A file"))
     server.reply(*openai_reply("dot.png is a file"))
     async with await create_agent_session(
-        settings=on, extensions=[PRESETS], flags={"preset": "split"}
+        settings=on, extensions=[PRESETS], flags={"preset": "plain"}
     ) as session:
         await session.prompt("What is in dot.png?")
         await session.wait_for_idle()

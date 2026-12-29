@@ -616,41 +616,37 @@ async def test_it_is_checked_after_the_wait(server: FakeServer) -> None:
 
 
 async def test_a_preset_does_not_end_it(server: FakeServer) -> None:
-    """Also if that turns off `look`, which the sub-agent has."""
-    models = {"models": [{"id": "eyes", "input": ["text", "image"]}, {"id": "plain"}]}
-    provider = {"baseUrl": f"{server.url}/v1", **models}
-    main = {"model": "anthropic/claude-opus-5-6", "thinking": "low"}
+    """`/preset` changes the model of the parent, never its tools."""
     given: dict[str, object] = {
-        "providers": {"local": provider},
         "presets": {
-            "split": {**main, "imageModel": "local/eyes"},
+            "strong": {"model": "anthropic/claude-opus-5-6", "thinking": "low"},
             "other": {"model": "anthropic/claude-haiku-5-5", "thinking": "low"},
         },
     }
     script(server, "Look", "OK", "Because", "Late")
     script(server, "Go", new("Look"), "Done", ask(1, "Why?"), "Done")
 
-    def no_look(pi: ExtensionAPI) -> None:
+    def no_bash(pi: ExtensionAPI) -> None:
         @pi.register_command("blind")
         def blind(arguments: str, ctx: ExtensionContext) -> None:
-            """Turn off look"""
-            names = [name for name in pi.get_active_tools() if name != "look"]
+            """Turn off bash"""
+            names = [name for name in pi.get_active_tools() if name != "bash"]
             pi.set_active_tools(names)
 
     async with await with_agents(
-        "builtin:presets", no_look, settings=given, flags={"preset": "split"}
+        "builtin:presets", no_bash, settings=given, flags={"preset": "strong"}
     ) as session:
         await session.prompt("Go")
-        assert "look" in json.dumps(server.requests[1].body["tools"])
+        assert "bash" in json.dumps(server.requests[1].body["tools"])
         await session.prompt("/preset other")
         await session.prompt("Ask")
         assert results(session)[-1] == "Because" + left(1, 2)
-        # Here somebody else has turned it off, so it counts.
-        await session.prompt("/preset split")
+        # Here somebody else has turned a tool of the sub-agent off, so it counts.
+        await session.prompt("/preset strong")
         await session.prompt("/blind")
         script(server, "Go", ask(1, "Why?"), "Done")
         await session.prompt("Ask")
-        assert 'The tool "look" of the child session' in results(session)[-1]
+        assert 'The tool "bash" of the child session' in results(session)[-1]
 
 
 async def test_check_child_session(server: FakeServer) -> None:

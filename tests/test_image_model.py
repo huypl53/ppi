@@ -1,4 +1,8 @@
-"""A preset names the model that reads images: a separate one behind `look`, or the main."""
+"""A preset names the model that reads images: the main one, with `imageModel: "main"`.
+
+Until 0.3.0 a preset could also name a separate model behind the tool `look`. That is
+gone (#83): a sub-agent is the one way to have another model read images.
+"""
 
 import base64
 import json
@@ -37,11 +41,6 @@ ON: dict[str, Any] = {
         }
     },
     "presets": {
-        "split": {
-            "model": "local/plain",
-            "thinking": "low",
-            "imageModel": "local/eyes",
-        },
         "native": {
             "model": "local/eyes",
             "thinking": "high",
@@ -89,7 +88,7 @@ def last_entries() -> list[dict[str, Any]]:
     return read_all(newest_session())
 
 
-def last_result(name: str = "look") -> dict[str, Any]:
+def last_result(name: str = "read") -> dict[str, Any]:
     """The last result of the tool in the newest session."""
     found = [
         e["message"]
@@ -109,26 +108,8 @@ def models(server: FakeServer) -> list[str]:
     return [request.body["model"] for request in server.requests]
 
 
-def look(question: str = "What colour is the dot?", path: str = "dot.png") -> list[Any]:
-    """An answer of the main model that calls `look` on a file."""
-    return openai_tools(
-        [openai_call("look", json.dumps({"path": path, "question": question}))]
-    )
-
-
 def read(path: str = "dot.png") -> list[Any]:
     return openai_tools([openai_call("read", json.dumps({"path": path}))])
-
-
-def image_request(server: FakeServer, index: int = 1) -> dict[str, Any]:
-    """The request to the image model, as chat completions has it."""
-    body = server.requests[index].body
-    assert body["model"] == "eyes", body
-    return body
-
-
-def asked(body: dict[str, Any]) -> list[Any]:
-    return body["messages"][-1]["content"]
 
 
 def seen_by_main(server: FakeServer, index: int = -1) -> str:
@@ -138,165 +119,7 @@ def seen_by_main(server: FakeServer, index: int = -1) -> str:
     return last["content"]
 
 
-# 1. With `split`, a `look` call sends the image and the exact question to the image
-#    model. The main model gets only the text answer.
-
-
-def test_split_sends_the_image_and_the_question_to_the_image_model(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    question = "Which colour is the dot? Answer in one word."
-    server.reply(*look(question))
-    server.reply(*openai_reply("It is red."))
-    server.reply(*openai_reply("The dot is red."))
-    result = run("-p", "What is in dot.png?", "--preset", "split")
-    assert (result.returncode, result.stdout) == (0, "The dot is red.\n"), result.stderr
-
-    assert models(server) == ["plain", "eyes", "plain"]
-    assert "look" in declared(server, 0)
-    body = image_request(server, 1)
-    assert asked(body) == [{"type": "text", "text": question}, PICTURE]
-    assert body.get("tools") in (None, [])
-
-    # The main model gets only the text answer, with the name of the image model.
-    assert URL not in server.requests[2].raw.decode()
-    assert seen_by_main(server, 2) == "[local/eyes]\nIt is red."
-
-    saved = last_result()
-    assert saved["isError"] is False
-    assert saved["content"] == [{"type": "text", "text": "[local/eyes]\nIt is red."}]
-
-
-def test_the_usage_of_the_image_model_counts_in_the_session(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    server.reply(*look())
-    server.reply(*openai_reply("Red."))
-    server.reply(*openai_reply("The dot is red."))
-    assert run("-p", "Go", "--preset", "split").returncode == 0
-    usages = [e for e in last_entries() if e["type"] == "usage"]
-    assert [(e["kind"], e["model"], e["usage"]["totalTokens"]) for e in usages] == [
-        ("look", "eyes", 1200)
-    ]
-    # Not also in the result, where it would count twice.
-    assert "usage" not in last_result()
-
-
-def test_an_empty_question_is_rejected_before_any_model_call(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    for question in ("", "   ", None):
-        server.requests.clear()
-        arguments: dict[str, Any] = {"path": "dot.png"}
-        if question is not None:
-            arguments["question"] = question
-        server.reply(*openai_tools([openai_call("look", json.dumps(arguments))]))
-        server.reply(*openai_reply("The dot is red."))
-        result = run("-p", "Go", "--preset", "split")
-        assert result.returncode == 0, result.stderr
-        assert models(server) == ["plain", "plain"]
-        assert "question" in seen_by_main(server)
-        assert last_result()["isError"] is True
-
-
-def test_a_missing_file_and_one_that_is_no_image_give_an_error(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    Path("notes.txt").write_text("not an image", encoding="utf-8")
-    Path("fake.png").write_text("PNG, honest", encoding="utf-8")
-    Path("folder").mkdir()
-    for name, why in (
-        ("nope.png", "nope.png"),
-        ("notes.txt", "not an image"),
-        ("fake.png", "not an image"),
-        ("folder", "not a regular file"),
-    ):
-        server.requests.clear()
-        server.reply(*look("What?", name))
-        server.reply(*openai_reply("I could not see it."))
-        result = run("-p", "Go", "--preset", "split")
-        assert result.returncode == 0, result.stderr
-        assert models(server) == ["plain", "plain"]
-        assert why in seen_by_main(server)
-        assert last_result()["isError"] is True
-
-
-def test_a_failed_call_to_the_image_model_gives_its_error_with_its_name(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    server.reply(*look())
-    server.reply(
-        '{"error": {"message": "Rate limit reached", "type": "rate_limit"}}',
-        status=429,
-        content_type="application/json",
-    )
-    server.reply(*openai_reply("I could not see it."))
-    result = run("-p", "Go", "--preset", "split")
-    assert result.returncode == 0, result.stderr
-    assert models(server) == ["plain", "eyes", "plain"]
-    seen = seen_by_main(server)
-    assert "local/eyes" in seen
-    assert "429" in seen
-    assert last_result()["isError"] is True
-
-
-def test_a_jpeg_is_told_by_its_content(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    server.reply(*look("What is it?", "dot.jpeg"))
-    server.reply(*openai_reply("A dot."))
-    server.reply(*openai_reply("A dot."))
-    assert run("-p", "Go", "--preset", "split").returncode == 0
-    assert asked(image_request(server, 1))[1] == {
-        "type": "image_url",
-        "image_url": {"url": f"data:image/jpeg;base64,{JPEG}"},
-    }
-
-
-def test_look_takes_png_jpeg_gif_and_webp(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    heads = {
-        "a.png": base64.b64decode(PNG),
-        "b.jpeg": b"\xff\xd8\xff\xe0xx",
-        "c.gif": b"GIF89a\x01\x00\x01\x00",
-        "d.webp": b"RIFF\x00\x00\x00\x00WEBPVP8 xx",
-        "f.png": b"\xff\xd8\xff\xe0 it is a jpeg",
-    }
-    for name, data in heads.items():
-        Path(name).write_bytes(data)
-        server.reply(*look("Q", name))
-        server.reply(*openai_reply("Yes."))
-        server.reply(*openai_reply("Done."))
-        result = run("-p", "Go", "--preset", "split")
-        assert result.returncode == 0, result.stderr
-    kinds = []
-    for name, request in zip(heads, server.requests[1::3], strict=True):
-        assert request.body["model"] == "eyes", (name, request.body)
-        kinds.append(asked(request.body)[1]["image_url"]["url"].split(";")[0])
-    assert kinds == [
-        "data:image/png",
-        "data:image/jpeg",
-        "data:image/gif",
-        "data:image/webp",
-        "data:image/jpeg",
-    ]
-
-
-def test_a_bmp_is_not_read_as_an_image(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    Path("e.bmp").write_bytes(b"BM\x00\x00\x00\x00 rest")
-    server.reply(*look("Q", "e.bmp"))
-    server.reply(*openai_reply("Done."))
-    result = run("-p", "Go", "--preset", "split")
-    assert result.returncode == 0, result.stderr
-    assert models(server) == ["plain", "plain"]
-    assert "e.bmp is not an image" in seen_by_main(server)
-    assert last_result()["isError"] is True
-
-
-# 2. With `native`, `look` is not among the declared tools, and an image that is read
+# 1. With `native`, `look` is not among the declared tools, and an image that is read
 #    reaches the main model.
 
 
@@ -373,8 +196,7 @@ def test_without_image_model_read_stays_as_it_is(
     assert last_result("read")["content"][0]["type"] == "text"
 
 
-# 3. `/preset` switches between the two in one session, and the next request has the
-#    right set of tools.
+# 2. `/preset` switches between the two in one session: with `read` giving images, or not.
 
 
 def test_the_command_switches_the_tools_for_the_next_request(
@@ -385,22 +207,23 @@ def test_the_command_switches_the_tools_for_the_next_request(
     path = newest_session()
     assert "look" not in declared(server, 0)
 
-    assert run("-p", "/preset split", "--session", str(path)).returncode == 0
+    assert run("-p", "/preset native", "--session", str(path)).returncode == 0
+    server.reply(*read())
     server.reply(*openai_reply("Two"))
     assert run("-p", "Go", "--session", str(path)).returncode == 0
-    assert "look" in declared(server, 1)
-
-    assert run("-p", "/preset native", "--session", str(path)).returncode == 0
-    server.reply(*openai_reply("Three"))
-    assert run("-p", "Go", "--session", str(path)).returncode == 0
-    assert "look" not in declared(server, 2)
-    assert server.requests[2].body["model"] == "eyes"
+    assert server.requests[1].body["model"] == "eyes"
+    assert URL in server.requests[2].raw.decode()
+    assert "read gives you an image file" in server.requests[1].raw.decode()
 
     assert run("-p", "/preset plain", "--session", str(path)).returncode == 0
+    server.reply(*openai_reply("Three"))
+    assert run("-p", "Go", "--session", str(path)).returncode == 0
+    server.reply(*read())
     server.reply(*openai_reply("Four"))
     assert run("-p", "Go", "--session", str(path)).returncode == 0
-    assert "look" not in declared(server, 3)
+    assert URL not in server.requests[4].raw.decode()
     assert server.requests[3].body["model"] == "plain"
+    assert server.requests[4].body["model"] == "plain"
     assert len(sessions()) == 1
     # The session records each choice, so it is there for an auditor.
     chosen = [
@@ -408,66 +231,38 @@ def test_the_command_switches_the_tools_for_the_next_request(
         for e in last_entries()
         if e["type"] == "custom" and e.get("customType") == "builtin:presets"
     ]
-    assert chosen == [{"preset": "split"}, {"preset": "native"}, {"preset": "plain"}]
+    assert chosen == [{"preset": "native"}, {"preset": "plain"}]
 
 
 def test_a_continued_session_has_the_same_tools_again(
     server: FakeServer, settings: dict, picture: Path
 ) -> None:
     server.reply(*openai_reply("One"))
-    assert run("-p", "Hi", "--preset", "split").returncode == 0
+    assert run("-p", "Hi", "--preset", "native").returncode == 0
     path = newest_session()
     server.reply(*openai_reply("Two"))
     result = run("-p", "Go on", "--session", str(path))
     assert result.returncode == 0, result.stderr
-    assert "look" in declared(server, 1)
-    # And with native, where the note is not sent a second time.
-    assert run("-p", "/preset native", "--session", str(path)).returncode == 0
+    assert "look" not in declared(server, 1)
+    # The model is told once that read gives it images, also over the resumes.
+    assert server.requests[1].raw.decode().count("read gives you an image file") == 1
     server.reply(*openai_reply("Three"))
     assert run("-p", "Go on", "--session", str(path)).returncode == 0
+    assert server.requests[2].raw.decode().count("read gives you an image file") == 1
+    # And with plain, which ends the mode: no note, and read reads text.
+    assert run("-p", "/preset plain", "--session", str(path)).returncode == 0
+    server.reply(*read())
     server.reply(*openai_reply("Four"))
     assert run("-p", "Go on", "--session", str(path)).returncode == 0
-    assert "look" not in declared(server, 2)
-    assert "look" not in declared(server, 3)
-    # The model is told once that read gives it images, also over the resumes.
-    assert server.requests[2].raw.decode().count("read gives you an image file") == 1
-    assert server.requests[3].raw.decode().count("read gives you an image file") == 1
-
-
-# 4. `ppi -p --preset split` does the same from the first request.
-
-
-def test_the_flag_applies_from_the_first_request(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    server.reply(*look())
-    server.reply(*openai_reply("Red."))
-    server.reply(*openai_reply("The dot is red."))
-    result = run("-p", "Go", "--preset", "split")
-    assert (result.returncode, result.stdout) == (0, "The dot is red.\n"), result.stderr
-    assert "look" in declared(server, 0)
+    assert URL not in server.requests[4].raw.decode()
 
 
 # Counter-cases.
 
 
-def test_an_unknown_image_model_is_an_error_at_the_start_that_names_the_preset(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    settings["presets"]["split"]["imageModel"] = "nowhere/eyes"
-    write(settings)
-    for extra in ([], ["--preset", "split"]):
-        result = run("-p", "Go", *extra)
-        assert (result.returncode, result.stdout) == (1, ""), result.stderr
-        assert 'The preset "split" cannot be used' in result.stderr
-        assert "nowhere/eyes" in result.stderr
-    assert server.requests == []
-
-
 def test_an_image_model_that_cannot_read_images_names_what_to_add(
     server: FakeServer, settings: dict, picture: Path
 ) -> None:
-    settings["presets"]["split"]["imageModel"] = "local/blind"
     settings["presets"]["main-blind"] = {
         "model": "local/blind",
         "thinking": "low",
@@ -476,9 +271,6 @@ def test_an_image_model_that_cannot_read_images_names_what_to_add(
     write(settings)
     result = run("-p", "Go")
     assert (result.returncode, result.stdout) == (1, ""), result.stderr
-    assert 'The preset "split" cannot be used: its imageModel local/blind' in (
-        result.stderr
-    )
     assert 'The preset "main-blind" cannot be used: its model local/blind' in (
         result.stderr
     )
@@ -492,38 +284,13 @@ def test_a_wrong_image_model_key_is_an_error_that_names_the_preset(
     server: FakeServer, settings: dict, picture: Path
 ) -> None:
     for value in (["local/eyes"], "", 3, True):
-        settings["presets"]["split"]["imageModel"] = value
+        settings["presets"]["native"]["imageModel"] = value
         write(settings)
         result = run("-p", "Go")
         assert (result.returncode, result.stdout) == (1, ""), result.stderr
-        assert "presets.split" in result.stderr
+        assert "presets.native" in result.stderr
         assert "imageModel" in result.stderr
     assert server.requests == []
-
-
-def test_look_follows_the_tools_option(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    server.reply(*openai_reply("Hello"))
-    result = run("-p", "Go", "--preset", "split", "--tools", "read,bash")
-    assert (result.returncode, result.stdout) == (0, "Hello\n"), result.stderr
-    assert declared(server, 0) == ["read", "bash"]
-
-
-def test_an_image_that_is_too_large_is_an_error_that_states_the_limit(
-    server: FakeServer, settings: dict, picture: Path
-) -> None:
-    Path("big.png").write_bytes(base64.b64decode(PNG) + b"\x00" * (4 * 1024 * 1024))
-    server.reply(*look("What?", "big.png"))
-    server.reply(*openai_reply("Red."))
-    server.reply(*openai_reply("I could not see it."))
-    result = run("-p", "Go", "--preset", "split")
-    assert result.returncode == 0, result.stderr
-    assert models(server) == ["plain", "plain"]
-    seen = seen_by_main(server)
-    assert "big.png is 4.0MB, which is too large" in seen
-    assert "at most 3.4MB" in seen
-    assert last_result()["isError"] is True
 
 
 def test_a_png_that_is_too_long_is_an_error(
@@ -543,34 +310,36 @@ def test_a_png_that_is_too_long_is_an_error(
 async def test_a_reload_keeps_the_preset_chosen_last(
     server: FakeServer, settings: dict, picture: Path
 ) -> None:
-    for chosen, model, has_look in (
-        ("native", "eyes", False),
+    for chosen, model, gives in (
+        ("native", "eyes", True),
         ("plain", "plain", False),
-        ("split", "plain", True),
     ):
         async with await create_agent_session(
             settings=settings,
             extensions=["builtin:presets"],
-            flags={"preset": "split"},
+            flags={"preset": "native"},
         ) as session:
             await session.prompt(f"/preset {chosen}")
             await session.reload()
+            server.reply(*read())
             server.reply(*openai_reply("Hello"))
             await session.prompt("Go")
-            assert models(server)[-1] == model
-            assert ("look" in declared(server)) is has_look
+            assert models(server)[-2:] == [model, model]
+            assert "look" not in declared(server)
+            assert (URL in server.requests[-1].raw.decode()) is gives
 
 
 async def test_a_flag_that_could_not_be_used_applies_after_the_repair(
     server: FakeServer, settings: dict, picture: Path
 ) -> None:
-    settings["presets"]["split"]["imageModel"] = "local/blind"
+    # A preset whose model does not read images, repaired by naming one that does.
+    settings["presets"]["native"]["model"] = "local/blind"
     async with await create_agent_session(
         settings=settings,
         extensions=["builtin:presets"],
         flags={"preset": "native"},
     ) as session:
-        settings["presets"]["split"]["imageModel"] = "local/eyes"
+        settings["presets"]["native"]["model"] = "local/eyes"
         await session.reload()
         server.reply(*openai_reply("Hello"))
         await session.prompt("Go")
@@ -588,7 +357,7 @@ async def test_the_list_shows_the_image_model() -> None:
     given["presets"]["only"] = {
         "model": "anthropic/claude-opus-5-6",
         "thinking": "low",
-        "imageModel": "anthropic/claude-haiku-5-5",
+        "imageModel": "main",
     }
     async with await create_agent_session(
         model="local/plain",
@@ -598,25 +367,23 @@ async def test_the_list_shows_the_image_model() -> None:
     ) as session:
         await session.prompt("/preset")
     listed = ui.seen[-1][1]
-    assert "  split: local/plain, thinking low, images local/eyes" in listed
     assert "  native: local/eyes, thinking high, images main" in listed
     assert "  plain: local/plain, thinking low\n" in listed
-    assert "images anthropic/claude-haiku-5-5" in listed
+    assert "  only: anthropic/claude-opus-5-6, thinking low, images main" in listed
 
 
-def test_in_the_terminal_the_call_is_shown_without_the_image(
+def test_in_the_terminal_the_read_of_an_image_is_shown_without_the_image(
     server: FakeServer, settings: dict, picture: Path, tmp_path: Path
 ) -> None:
-    """What the user sees: the call of `look`, its answer, the list, and the note."""
+    """What the user sees: the call of `read`, its line, the list, and the note."""
     import time
     from collections.abc import Callable
 
     from test_interactive import started
 
-    server.reply(*look("Which colour?"))
+    server.reply(*read())
     server.reply(*openai_reply("It is red."))
-    server.reply(*openai_reply("The dot is red."))
-    with started(PPI, "--preset", "split", columns=120) as window:
+    with started(PPI, "--preset", "native", columns=120) as window:
 
         def shown(wanted: str | Callable[[str], bool], *, busy: bool = True) -> str:
             def is_there() -> bool:
@@ -633,30 +400,28 @@ def test_in_the_terminal_the_call_is_shown_without_the_image(
             return window.text
 
         shown(
-            lambda text: text.rpartition("\n")[2].startswith("local/plain"), busy=False
+            lambda text: text.rpartition("\n")[2].startswith("local/eyes"), busy=False
         )
         window.send("What is in dot.png?")
-        text = shown("The dot is red.", busy=False)
-        assert "look" in text
-        assert "It is red." in text
+        text = shown("It is red.", busy=False)
+        assert "read dot.png" in text
         assert PNG[:20] not in text
         window.send("/preset")
-        text = shown("images local/eyes", busy=False)
-        assert "* split: local/plain, thinking low, images local/eyes" in text
-        assert "  native: local/eyes, thinking high, images main" in text
-        window.send("/preset native")
-        shown("Now using native: local/eyes, thinking high.", busy=False)
-        shown("read gives you an image file", busy=False)
+        text = shown("images main", busy=False)
+        assert "* native: local/eyes, thinking high, images main" in text
+        assert "  plain: local/plain, thinking low\n" in text
+        window.send("/preset plain")
+        shown("Now using plain: local/plain, thinking low.", busy=False)
         window.send("/quit")
         assert window.leave() == 0
-    assert models(server) == ["plain", "eyes", "plain"]
+    assert models(server) == ["eyes", "eyes"]
     [path] = (tmp_path / "home").rglob("*.jsonl")
     chosen = [
         e["data"]
         for e in read_all(path)
         if e["type"] == "custom" and e.get("customType") == "builtin:presets"
     ]
-    assert chosen == [{"preset": "split"}, {"preset": "native"}]
+    assert chosen == [{"preset": "native"}, {"preset": "plain"}]
 
 
 def test_the_example_of_the_documentation_works(
@@ -674,21 +439,19 @@ def test_the_example_of_the_documentation_works(
     given.update(json.loads(code))
     # The example names models of a provider that it leaves to the user, and says
     # nothing of the default model: the presets switch away from it anyway.
-    assert '"imageModel": "main"' in code and '"imageModel": "local/eyes"' in code
+    assert '"imageModel": "main"' in code
     write(given)
-    server.reply(*look())
-    server.reply(*openai_reply("Red."))
-    server.reply(*openai_reply("The dot is red."))
-    result = run("-p", "Go", "--preset", "split")
-    assert (result.returncode, result.stdout) == (0, "The dot is red.\n"), result.stderr
-    assert models(server) == ["plain", "eyes", "plain"]
-    server.requests.clear()
     server.reply(*read())
     server.reply(*openai_reply("A dot."))
     result = run("-p", "Go", "--preset", "native")
     assert (result.returncode, result.stdout) == (0, "A dot.\n"), result.stderr
     assert "look" not in declared(server, 0)
     assert URL in server.requests[1].raw.decode()
+    server.requests.clear()
+    server.reply(*openai_reply("Nothing."))
+    result = run("-p", "Go", "--preset", "cheap")
+    assert (result.returncode, result.stdout) == (0, "Nothing.\n"), result.stderr
+    assert "read gives you an image file" not in server.requests[0].raw.decode()
 
 
 def sdk_settings(server: FakeServer) -> dict[str, Any]:
@@ -759,25 +522,26 @@ DELEGATE = openai_tools(
 )
 
 
-@pytest.mark.parametrize("tools", ["", "tools: read, look", "tools: read"])
-def test_a_sub_agent_looks_as_its_parent_does(
-    server: FakeServer, settings: dict, picture: Path, tools: str
+@pytest.mark.parametrize(("model", "gives"), [("blind", False), ("eyes", True)])
+def test_a_sub_agent_reads_images_as_its_parent_does(
+    server: FakeServer, settings: dict, picture: Path, model: str, gives: bool
 ) -> None:
+    """In the mode `main`, `read` gives the sub-agent the image if its model reads them."""
     settings["extensions"].append("builtin:subagent")
     write(settings)
-    head = f"name: scout\ndescription: Finds.\nmodel: local/blind\n{tools}"
+    head = f"name: scout\ndescription: Finds.\nmodel: local/{model}\ntools: read"
     put(Path.home() / ".ppi" / "agents" / "scout.md", f"---\n{head}\n---\n")
-    has_look = tools != "tools: read"
     server.reply(*DELEGATE)
-    server.reply(*look("What is it?"))
+    server.reply(*read())
     for _ in range(3):
         server.reply(*openai_reply("A dot"))
-    result = run("-p", "Go", "--preset", "split", "--usage")
+    result = run("-p", "Go", "--preset", "native", "--usage")
     assert (result.returncode, result.stdout) == (0, "A dot\n"), result.stderr
-    eyes = ["eyes"] if has_look else []
     # `--preset` has not switched the sub-agent to the model of the preset.
-    assert models(server) == ["plain", "blind", *eyes, "blind", "plain"]
-    assert ("look" in declared(server, 1)) is has_look
+    assert models(server) == ["eyes", model, model, "eyes"]
+    assert "look" not in declared(server, 1)
+    assert (URL in server.requests[2].raw.decode()) is gives
+    assert (NOTE in server.requests[1].raw.decode()) is gives
 
     (parent,) = sessions()
     (child,) = parent.parent.glob("*/*.jsonl")
@@ -785,10 +549,7 @@ def test_a_sub_agent_looks_as_its_parent_does(
         [(e["kind"], e["usage"]["totalTokens"]) for e in read_all(file) if "kind" in e]
         for file in (parent, child)
     ]
-    assert counted == [
-        [("subagent", 1200 * (2 + len(eyes)))],
-        [("look", 1200) for _ in eyes],
-    ]
+    assert counted == [[("subagent", 1200 * 2)], []]
     requests = len(server.requests)
     assert f"{1000 * requests:,} input" in result.stderr
 
@@ -821,14 +582,15 @@ async def test_each_child_session_has_the_mode_of_that_moment(
 
     # The flag is passed on, and must not switch a child session.
     async with await create_agent_session(
-        **ready, flags={"preset": "split"}
+        **ready, flags={"preset": "native"}
     ) as session:
-        assert URL not in await reads(session, "local/eyes")
-        assert "look" in declared(server)
-        await session.prompt("/preset native")
         sent = await reads(session)
         assert URL in sent and sent.count(NOTE) == 1
         assert "look" not in declared(server)
+        await session.prompt("/preset plain")
+        sent = await reads(session, "local/eyes")
+        assert URL not in sent and NOTE not in sent
+        await session.prompt("/preset native")
         sent = await reads(session, "local/blind")
         assert URL not in sent and NOTE not in sent and "IHDR" in sent
         assert "omitted" not in sent
@@ -841,17 +603,20 @@ async def test_each_child_session_has_the_mode_of_that_moment(
 
 
 async def test_a_child_session_keeps_the_mode_when_it_reloads(
-    server: FakeServer, ready: dict[str, Any]
+    server: FakeServer, picture: Path, ready: dict[str, Any]
 ) -> None:
     async with await create_agent_session(**ready) as session:
-        await session.prompt("/preset split")
-        async with await session.create_child_session(model="local/blind") as child:
+        await session.prompt("/preset native")
+        async with await session.create_child_session(model="local/eyes") as child:
             await session.prompt("/preset plain")
             await child.reload()
+            server.reply(*read())
             server.reply(*openai_reply("Done"))
             await child.prompt("See")
-    assert "look" in declared(server)
-    assert models(server) == ["blind"]
+    assert "look" not in declared(server)
+    assert models(server) == ["eyes", "eyes"]
+    # The child session keeps the mode of its parent from when it was created.
+    assert URL in server.requests[-1].raw.decode()
 
 
 async def test_a_child_session_is_stopped_by_presets_just_as_its_parent(

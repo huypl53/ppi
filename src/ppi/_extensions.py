@@ -1312,10 +1312,8 @@ class ExtensionHost:
                     "sessions since this one was created, so a permission gate could be "
                     "missing there. Create a new one."
                 )
-        owners = self._owners()
         for name in tools:
-            # `/preset` turns `look` on and off with the mode that `presets` hands on.
-            if name not in active and owners.get(name) not in changed:
+            if name not in active:
                 raise PpiError(
                     f'The tool "{name}" of the child session is not active in its parent '
                     "any more. Create a new one."

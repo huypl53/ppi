@@ -61,7 +61,7 @@ Search widely first, then read only what matters. Answer with paths and line num
 - `imageModel` says how this sub-agent [reads images](#an-agent-that-reads-images).
 - An agent of the project wins over yours of the same name, and yours over `general`. The files are read at the start and at `/reload`. `ppi` names each one that it cannot use, and why, and goes on with the others.
 - **Your permission gates hold in a sub-agent, too**, and it does not start if one of them would do less there. Their questions reach you, with the number of the sub-agent, which its line shows while it runs, and the start of its task.
-- `check`, `loop_guard`, `fallback` and the [image model of `presets`](#a-model-that-reads-images) work in a sub-agent too, if they are on. What they tell you has the number of the sub-agent. If the loop guard stops one, the model of the conversation gets the reason. If a sub-agent goes on with a fallback model, its answer is that of the new model, and the model of the conversation stays. The other built-in extensions are never there.
+- `check`, `loop_guard`, `fallback` and the [image mode of `presets`](#a-model-that-reads-images) work in a sub-agent too, if they are on. What they tell you has the number of the sub-agent. If the loop guard stops one, the model of the conversation gets the reason. If a sub-agent goes on with a fallback model, its answer is that of the new model, and the model of the conversation stays. The other built-in extensions are never there.
 - Ctrl-C stops all sub-agents with the commands that they run, also those in the background. What they have changed until then stays.
 
 You see what each one does while it runs. `/agents` lists all of the session with the start of their tasks, what they used with all follow-ups, and their files, which hold everything that they did. They lie in a directory next to the file of the session, with its name. What they cost is part of the total, and `ppi` warns you if it does not know the price of a model. If one fails, or is stopped, the model is told the cause.
@@ -103,7 +103,6 @@ The conversation gets only its answers, and can ask it again with `follow_up_to`
 | `imageModel` | The sub-agent | It needs |
 | --- | --- | --- |
 | `main` | gets the image from `read` | a model that reads images, and `read` |
-| `provider/model` | asks that model with `look` | `look` in the conversation, and in `tools` if the file has it |
 | not set | reads images as the conversation does | |
 
 If something is missing, `ppi` says what, with the name of the file: at the start if the file alone shows it, and otherwise when the sub-agent starts.
@@ -179,7 +178,7 @@ Its limits: a file that `bash` changes is not checked, and nothing is checked at
 
 ## presets
 
-A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than `model`, `thinking` and `imageModel`, or a thinking level that does not exist, is an error that names the preset.
+A preset is a model and a thinking level that you switch to together, for example a cheap one for small changes and a strong one for hard ones. You name them in the settings, under `presets`: each is an object with `model`, as `provider/model`, and `thinking`, a thinking level. So `"presets": {"cheap": {"model": "local/flash", "thinking": "low"}}` makes one named `cheap`. A key other than `model`, `thinking` and `imageModel`, a thinking level that does not exist, or an `imageModel` other than `"main"`, is an error that names the preset.
 
 - `/preset strong` switches to a preset from the next request on. The session records the model and the level as it does for `/model`, and names `builtin:presets` in the [audit](audit.md). `/preset` lists them and marks the one in use with a `*`, and after `/preset ` a menu offers those that have what you type in their name.
 - `ppi --preset cheap` starts with one. The first request already has its model and level.
@@ -190,29 +189,28 @@ Nothing chooses a preset by itself. A new session starts with the default model,
 
 ### A model that reads images
 
-The model that is best at driving an agent is not always the one that reads images best. A preset has a third key, `imageModel`, and [which models read images is declared](running.md#models), not found out:
+A model that reads images is not always the one that drives an agent best, so the main model may read text only. A preset has a third key, `imageModel`, and [which models read images is declared](running.md#models), not found out:
 
 ```json
 {
   "extensions": ["builtin:presets"],
   "presets": {
-    "split": {"model": "local/plain", "thinking": "high", "imageModel": "local/eyes"},
-    "native": {"model": "local/eyes", "thinking": "high", "imageModel": "main"}
+    "native": {"model": "local/eyes", "thinking": "high", "imageModel": "main"},
+    "cheap": {"model": "local/flash", "thinking": "low"}
   }
 }
 ```
 
 | `imageModel` | Behaviour |
 | --- | --- |
-| `provider/model` | The model can call a tool `look(path, question)`, and that model answers in text. |
-| `"main"` | There is no `look`. The model reads images itself: `read` gives it the image. |
-| not set | As without it: no `look`, and `read` reads text. |
+| `"main"` | The model reads images itself: `read` gives it the image. |
+| not set | `read` reads text. |
 
-- **Separate reader.** `look` takes a PNG, JPEG, GIF or WebP file, told by its content and not by its name, and a `question`. The question reaches the image model unchanged, together with the image, and the main model gets only its answer, with the name of the image model before it. The description of `look` asks the model to state what it needs, why, and in what form, since the image model sees nothing else of the conversation: "Describe this image" is a poor question. What the image model uses counts towards the usage of the session, as a `usage` entry with the kind `look`, which `--usage` includes.
+To have another model read images, [describe an agent](#an-agent-that-reads-images). Until 0.3.0, `imageModel` could also be `provider/model`, for a tool `look`. That is now an error that says how to change it. Sessions with calls of `look` still work.
+
 - **Native.** With `"main"`, `read` gives the model an image file as it is, with a line that names the file and its type, as pi does. A text file is read as text, whatever its name says. The model is told once in the conversation that `read` now gives it images, and again after a compaction. If another extension has a `read` of its own, it is left alone.
-- A preset whose `imageModel`, or whose `model` with `"main"`, does not read images is an error at the start that names the preset and says what to add to its entry in `providers.<name>.models`. As with an unknown model, no request goes out until it is repaired.
-- The mode is that of the preset chosen last, also one without `imageModel`, which ends it. `/model` does not change it. The session records each choice, so `--continue`, `/resume` and `/reload` have the same tools again. A conversation that chose none is as without it, also after `/new`, which keeps the model and the level but no mode.
-- `look` follows `--tools`: if that leaves it out, it is not offered. It exists only when some preset has a separate image model, so a session without such a preset has no `look` at all. Ctrl-C stops a call that runs.
-- **A [sub-agent](#sub-agents) reads images as the conversation does when it starts**, also after `/preset` and `/reload`, unless its file has `imageModel`, which wins for that sub-agent alone. It keeps the model and the thinking level of its Markdown file, or of the conversation: `--preset` does not change them. With a separate reader it has `look`, unless `tools` in its file leaves that out, and what `look` uses is part of what the sub-agent used. With `"main"`, `read` gives it images only if its own model reads them, and is otherwise as without a preset. That also holds for the model that `fallback` switches it to. `/preset` in the conversation changes nothing in a sub-agent that runs.
-- `ppi` does not make an image smaller, because that needs another dependency. An image over 3.4 MB, or a PNG with a side of more than 8,000 pixels, is an error that states the limit; make it smaller and try again. If a provider refuses an image with `"main"`, it refuses each later request too, because the conversation holds the image: go on with a preset that has a separate image model or none, or with `/new`.
-- A missing file, one that is not an image, and a failed or interrupted call to the image model give an error result, not an empty answer. The error of the image model names that model.
+- A preset whose `model` with `"main"` does not read images is an error at the start that names the preset and says what to add to its entry in `providers.<name>.models`. As with an unknown model, no request goes out until it is repaired.
+- The mode is that of the preset chosen last, also one without `imageModel`, which ends it. `/model` does not change it. The session records each choice, so `--continue`, `/resume` and `/reload` have the same mode again. A conversation that chose none is as without it, also after `/new`, which keeps the model and the level but no mode.
+- **A [sub-agent](#sub-agents) reads images as the conversation does when it starts**, also after `/preset` and `/reload`, unless its file has `imageModel`, which wins for that sub-agent alone. It keeps the model and the thinking level of its Markdown file, or of the conversation: `--preset` does not change them. With `"main"`, `read` gives it images only if its own model reads them, and is otherwise as without a preset. That also holds for the model that `fallback` switches it to. `/preset` in the conversation changes nothing in a sub-agent that runs.
+- `ppi` does not make an image smaller, because that needs another dependency. An image over 3.4 MB, or a PNG with a side of more than 8,000 pixels, is an error that states the limit; make it smaller and try again. If a provider refuses an image with `"main"`, it refuses each later request too, because the conversation holds the image: go on with a preset without `"main"`, or with `/new`.
+- A missing file or one that is too large gives an error result from `read`, not an empty answer.

@@ -145,7 +145,7 @@ A model and a **Thinking Level**, and optionally an **Image Model**, that are sw
 _Avoid_: Profile, mode, configuration
 
 **Image Model**:
-The model that reads the images of a conversation, as the **Preset** in use says: the main model itself (`"main"`), a second one behind the tool `look`, or none when the **Preset** names none. Which models read images is declared in the settings, not found out. A **Child Session** gets it from its parent, unless its creator chooses one with **Child Options**, as an **Agent File** does with `imageModel`.
+Whether the main model reads the images of a conversation itself (`imageModel: "main"`), as the **Preset** in use says, or none when the **Preset** names none. Which models read images is declared in the settings, not found out. A **Child Session** gets it from its parent, unless its creator chooses one with **Child Options**, as an **Agent File** does with `imageModel`. Another model that reads images is a **Sub-agent**, not a tool.
 _Avoid_: Vision model, reader, captioner
 
 **Steering Message**:

@@ -1,29 +1,26 @@
-"""Presets of a model, a thinking level and the model that reads images.
+"""Presets of a model, a thinking level, and whether the model reads images itself.
 
 The settings hold them under `presets`, by name. Nothing is chosen by itself: a session
 starts with its own model and level, and a preset applies only when the user asks for it.
 
 A preset has `model`, `thinking` and, optionally, `imageModel`: `"main"`, when the model
-reads images itself, or `provider/model` for a second model behind the tool `look`.
+reads images itself. Another model that reads them is a sub-agent, not a tool (#83).
 """
 
 import asyncio
 import base64
 import stat
 import struct
-import time
 from collections.abc import Callable
 from contextlib import suppress
 from pathlib import Path
 from typing import NotRequired, TypedDict, cast, get_args
 
 from ppi import (
-    AssistantMessage,
     BeforeAgentStartEvent,
     ExtensionAPI,
     ExtensionContext,
     ImageContent,
-    Model,
     ModelNotFoundError,
     ModelRegistry,
     PpiError,
@@ -31,11 +28,8 @@ from ppi import (
     SessionStartEvent,
     SettingsError,
     ThinkingLevel,
-    ToolContext,
-    ToolResult,
     ToolResultEvent,
     ToolResultPatch,
-    UserMessage,
 )
 
 LEVELS: tuple[ThinkingLevel, ...] = get_args(ThinkingLevel)
@@ -43,7 +37,6 @@ FLAG = "preset"
 SETTING = "presets"
 MAIN = "main"
 """The `imageModel` that lets the main model read images itself."""
-LOOK = "look"
 READ = "read"
 KEYS = ("model", "thinking", "imageModel")
 
@@ -55,35 +48,6 @@ MAX_PNG_SIDE = 8000
 
 shortcut: only checked for PNG, read the size of JPEG, GIF and WebP too if that matters.
 """
-
-LOOK_DESCRIPTION = """\
-Have another model look at an image and answer a question about it in text. Use it for \
-PNG, JPEG, GIF and WebP files, told by their content. The image does not reach you: only \
-the answer does. State in the question what you need to know, why, and in which form you \
-want the answer, since the model sees nothing else of the conversation. "Describe this \
-image" is a poor question; "Read the text in the top-left corner of this screenshot of an \
-error dialog, exactly as written, so that I can search for it" is a good one."""
-LOOK_PARAMETERS = {
-    "type": "object",
-    "properties": {
-        "path": {
-            "type": "string",
-            "description": "Path to the image file (relative or absolute)",
-        },
-        "question": {
-            "type": "string",
-            "minLength": 1,
-            "pattern": r"\S",
-            "description": "What to find out about the image, why, and the form of the "
-            "answer. It reaches the other model unchanged.",
-        },
-    },
-    "required": ["path", "question"],
-}
-LOOK_GUIDELINES = [
-    "Use look for an image, with a question that says what you need and why. You cannot "
-    "see images yourself"
-]
 
 # Told by their content, as pi does, and not by their name.
 KINDS: tuple[tuple[str, Callable[[bytes], bool]], ...] = (
@@ -116,7 +80,7 @@ class Choice(TypedDict):
     model: str
     thinking: ThinkingLevel
     image_model: NotRequired[str]
-    """The model behind `look`, or `"main"`."""
+    """Only `"main"`, the `imageModel` that lets the model read images itself."""
 
 
 class Handed(TypedDict):
@@ -160,13 +124,21 @@ def read(settings: dict[str, object]) -> dict[str, Choice]:
                 f"{', '.join(LEVELS)}"
             )
         image_model = value.get("imageModel")
-        if image_model is not None and (
-            not isinstance(image_model, str) or not image_model.strip()
-        ):
+        if image_model not in (None, MAIN):
+            # 0.3.0 took provider/model, for its tool `look`.
+            is_model = isinstance(image_model, str) and "/" in image_model
             raise SettingsError(
                 f'{where} has the imageModel {image_model!r}. It is "{MAIN}" for a '
-                "model that reads images itself, or provider/model for a second one, or "
-                "left out."
+                "model that reads images itself, or left out."
+                + (
+                    " To have another model read images, remove the key from the preset, "
+                    f'and describe an agent with "model: {image_model}" and '
+                    '"imageModel: main" in ~/.ppi/agents/ or in .ppi/agents/ of the '
+                    'project. See "An agent that reads images" in '
+                    "docs/reference/built-in-extensions.md."
+                    if is_model
+                    else ""
+                )
             )
         found[name] = {
             "model": model,
@@ -192,16 +164,7 @@ def extension(pi: ExtensionAPI) -> None:
     got: dict[str, ThinkingLevel] = {}
     """The level that the model really got from a preset, if it lacks the wanted one."""
     mode: str | None = None
-    """The `imageModel` of the preset in use: None, `MAIN` or provider/model."""
-
-    def reader(preset: Choice) -> tuple[str, str] | None:
-        """The model that reads images, and the key of the preset that names it."""
-        image_model = preset.get("image_model")
-        if image_model is None:
-            return None
-        if image_model == MAIN:
-            return preset["model"], "model"
-        return image_model, "imageModel"
+    """The `imageModel` of the preset in use: None or `MAIN`."""
 
     def checked(name: str, models: ModelRegistry) -> Choice:
         """The preset, once all providers are known. Raises a Preset that names it.
@@ -210,24 +173,17 @@ def extension(pi: ExtensionAPI) -> None:
         models read images is declared and not found out, as in pi.
         """
         preset = presets[name]
-
-        def find(model: str) -> Model:
-            try:
-                return models.find(model)
-            except ModelNotFoundError as error:
-                raise Preset(name, f"cannot be used: {error}") from None
-
-        find(preset["model"])
-        if reads := reader(preset):
-            model, key = reads
-            found = find(model)
-            if "image" not in found.input:
-                raise Preset(
-                    name,
-                    f"cannot be used: its {key} {model} does not read images. Add "
-                    '"input": ["text", "image"] to its entry in '
-                    f"providers.{found.provider}.models, or choose a model that does",
-                )
+        try:
+            found = models.find(preset["model"])
+        except ModelNotFoundError as error:
+            raise Preset(name, f"cannot be used: {error}") from None
+        if preset.get("image_model") == MAIN and "image" not in found.input:
+            raise Preset(
+                name,
+                f"cannot be used: its model {found.provider}/{found.id} does not read "
+                'images. Add "input": ["text", "image"] to its entry in '
+                f"providers.{found.provider}.models, or choose a model that does",
+            )
         return preset
 
     def apply(name: str, ctx: ExtensionContext) -> None:
@@ -257,7 +213,7 @@ def extension(pi: ExtensionAPI) -> None:
         use(preset.get("image_model"), ctx, preset["model"])
 
     def use(image_model: str | None, ctx: ExtensionContext, model: str = "") -> None:
-        """Offer `look`, and the image of `read`, from the next request on.
+        """From the next request on, `read` gives the image to the model, or not.
 
         In `MAIN`, the model is told that `read` gives it images, since the description
         of that tool stays as it is. `model` is the main model as provider/id, or the
@@ -269,16 +225,6 @@ def extension(pi: ExtensionAPI) -> None:
         if gives_images(ctx):
             # The context still has the model from before a switch in this handler.
             tell(model or ctx.model.provider + "/" + ctx.model.id, ctx)
-        if not is_ours(LOOK):
-            return
-        active = pi.get_active_tools()
-        wanted = image_model not in (None, MAIN) and LOOK in {
-            tool.name for tool in pi.get_all_tools()
-        }
-        if wanted and LOOK not in active:
-            pi.set_active_tools([*active, LOOK])
-        elif not wanted and LOOK in active:
-            pi.set_active_tools([name for name in active if name != LOOK])
 
     def tell(model: str, ctx: ExtensionContext) -> None:
         """Say in the conversation that `read` gives the model images, unless it is there."""
@@ -424,22 +370,14 @@ def extension(pi: ExtensionAPI) -> None:
             and chosen.get("image_model") == mode
         )
 
-    def is_ours(name: str) -> bool:
-        """Whether the tool of this name is this extension's own, and `--tools` has it."""
-        return any(
-            tool.name == name and tool.extension == pi.name
-            for tool in pi.get_all_tools()
-        )
-
     def chosen_image_model() -> str | None:
         """The `imageModel` that the creator of this child session chose, if a fitting one.
 
-        `builtin:subagent` has checked the value against the models, and that `look` is
-        there for a separate one. Anything else is a mistake of the creator, which is
-        reported there, so here it counts as none.
+        `builtin:subagent` has checked the value against the models. Anything else is a
+        mistake of the creator, which is reported there, so here it counts as none.
         """
         value = pi.child_options.get("imageModel")
-        return value if isinstance(value, str) and value.strip() else None
+        return MAIN if value == MAIN else None
 
     def is_builtin(name: str) -> bool:
         """Whether the tool of this name is that of ppi itself, and `--tools` has it."""
@@ -456,74 +394,6 @@ def extension(pi: ExtensionAPI) -> None:
             mode == MAIN
             and is_builtin(READ)
             and (handed is None or "image" in ctx.model.input)
-        )
-
-    # ---- The tool `look`, for a preset with a separate image model ----
-
-    async def look(arguments: dict[str, object], ctx: ToolContext) -> ToolResult:
-        """Have another model look at an image, and answer a question in text"""
-        question = arguments.get("question")
-        if not isinstance(question, str) or not question.strip():
-            raise ValueError(
-                "The question is empty. Say what you need to know about the image, why, "
-                "and in which form you want the answer."
-            )
-        reader = mode
-        if reader in (None, MAIN):
-            raise ValueError(
-                "No preset with a separate image model is in use. Choose one with "
-                "/preset NAME, or look at the image yourself with read."
-            )
-        shown = str(arguments.get("path", ""))
-        picture = await image_at(ctx, shown)
-        if picture is None:
-            raise ValueError(f"{shown} {NOT_AN_IMAGE}")
-        # The question reaches the image model unchanged, together with the image.
-        message: UserMessage = {
-            "role": "user",
-            "content": [{"type": "text", "text": question}, picture],
-            "timestamp": _now(),
-        }
-        reply: AssistantMessage = await ctx.models.complete(reader, [message])
-        usage = reply["usage"]
-        if usage["totalTokens"]:
-            # Here and not in the result, which is lost if this is given up.
-            found = ctx.models.find(reader)
-            pi.append_usage(
-                {
-                    "kind": LOOK,
-                    "provider": found.provider,
-                    "model": found.id,
-                    "usage": usage,
-                }
-            )
-        answer = "\n".join(
-            block["text"] for block in reply["content"] if block["type"] == "text"
-        )
-        if reply["stopReason"] != "stop" or not answer.strip():
-            why = {
-                "error": reply.get("errorMessage") or "it failed",
-                "aborted": "it was interrupted",
-            }.get(reply["stopReason"], reply.get("errorMessage") or "it did not answer")
-            return {
-                "content": [
-                    {
-                        "type": "text",
-                        "text": f"The image model {reader} did not answer: {why}",
-                    }
-                ],
-                "isError": True,
-            }
-        return {"content": [{"type": "text", "text": f"[{reader}]\n{answer}"}]}
-
-    if any(reader(preset) for preset in presets.values()):
-        # Only then is there a `look` to offer: without such a preset, this adds nothing.
-        pi.register_tool(
-            look,
-            name=LOOK,
-            description=LOOK_DESCRIPTION,
-            parameters=LOOK_PARAMETERS,
-            prompt_guidelines=LOOK_GUIDELINES,
         )
 
     # ---- `read` gives the image to the main model, with a preset whose imageModel is
@@ -564,10 +434,6 @@ def _holds(content: object, text: str) -> bool:
     return isinstance(content, list) and any(
         isinstance(block, dict) and block.get("text") == text for block in content
     )
-
-
-def _now() -> int:
-    return time.time_ns() // 1_000_000
 
 
 async def image_at(ctx: ExtensionContext, shown: str) -> ImageContent | None:
@@ -615,12 +481,6 @@ def _read_image(cwd: str, shown: str) -> ImageContent | None:
     except OSError as error:
         raise ValueError(f"{shown}: {error.strerror or error}") from None
     return {"type": "image", "data": base64.b64encode(data).decode(), "mimeType": kind}
-
-
-NOT_AN_IMAGE = (
-    "is not an image. Only PNG, JPEG, GIF and WebP are read, told by their content and "
-    "not by their name. Use bash or read for the file as text."
-)
 
 
 def _size(count: int) -> str:
