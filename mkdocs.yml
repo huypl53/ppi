@@ -11,6 +11,7 @@ site_dir: site
 exclude_docs: |
   agents/
   _hooks.py
+  __pycache__/
 
 hooks:
   - docs/_hooks.py
