@@ -94,6 +94,9 @@ summary { cursor: pointer; }
 .tool[open] .peek, .peek:empty { display: none; }
 h3 { font-size: 11px; font-weight: 600; color: var(--muted); margin: 6px 0 2px; }
 .tool > .text { max-height: 420px; overflow: auto; background: var(--panel); border: 1px solid var(--line); border-radius: 3px; padding: 5px 8px; margin-bottom: 6px; }
+.change { overflow-wrap: anywhere; }
+.change del, .change ins { display: block; padding: 0 8px 4px; margin: 4px 0; text-decoration: none; border-left: 3px solid var(--tool); }
+.change del { border-left: 3px dashed var(--err); }
 .kv { display: grid; grid-template-columns: fit-content(200px) minmax(0, 1fr); gap: 0 10px; }
 .kv > div { display: contents; }
 .kv dt { color: var(--muted); font-family: var(--mono); font-size: 12px; overflow-wrap: anywhere; }

@@ -43,6 +43,7 @@ from ppi._contract import (
     to_result,
 )
 from ppi._contract import call as call_extension
+from ppi._diff import difference
 from ppi._extensions import (
     AgentStartChanges,
     CommandInfo,
@@ -494,6 +495,7 @@ class AgentSession:
         """Those that the model was told about."""
         self._allowed = None if options.tools is None else frozenset(options.tools)
         self._inactive: set[str] = set()
+        self._known_changes = _audit.KnownChanges()
         self._messages = restored.messages
         self._usage = restored.usage
         self._steering: list[_Queued] = []
@@ -2021,6 +2023,20 @@ class AgentSession:
                 self._fail(error)
             return False
         return True
+
+    def _change(
+        self, kind: str, extension: str, before: object, after: object
+    ) -> dict[str, object]:
+        """What the entry about a change holds of it: nothing, unless that is wanted."""
+        if not self._models.audits_changes:
+            return {}
+        try:
+            parts = difference(before, after)
+        except RecursionError:
+            # It is nested too deeply. The change counts all the same.
+            return {}
+        branch = self._file.branch
+        return {"change": self._known_changes.refer(branch, kind, extension, parts)}
 
     def _save_note(
         self, kind: str, fields: Mapping[str, object], *, save: bool = True

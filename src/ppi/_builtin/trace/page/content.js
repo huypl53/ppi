@@ -57,7 +57,28 @@ function drawCall({ name, arguments: args, result }) {
     images.map(drawImage));
 }
 
+const changes = new Map(); // the parts of each change, by the ID of its entry
+
+const drawPath = (path) => [path].flat().map((key, i) => (typeof key === 'number' ? `[${key}]` : (i ? '.' : '') + key)).join('');
+
+function drawSides(part) {
+  const side = (tag, title, value) => value !== undefined && h(tag, {}, h('h3', {}, title), value === '' ? h('p', { class: 'muted' }, '(empty)') : drawValue(value));
+  return [side('del', '− Removed', part.before), side('ins', '+ Added', part.after)].filter(Boolean);
+}
+
+/** What an extension changed. The texts of an earlier entry are only put in when somebody opens them, because many can refer to them. */
+function drawPart(part) {
+  const { path, sameAs } = part, source = sameAs ? changes.get(sameAs.entryId)?.[sameAs.part] : part;
+  const box = h('div', { class: 'change' }, h('p', {}, h('code', {}, drawPath(path)),
+    source?.line != null && ` from line ${source.line}`, sameAs && h('span', { class: 'muted' }, ` the same as in ${sameAs.entryId}`),
+    !source && ', which this file does not have'));
+  if (sameAs) box.onOpen = () => box.append(...drawSides(source ?? {}));
+  else box.append(...drawSides(part));
+  return box;
+}
+
 function drawBlock(block, asMarkdown) {
+  if (block.type === 'change') return block.parts.map(drawPart);
   if (block.type === 'text') return drawText(String(block.text), asMarkdown);
   if (block.type === 'toolCall') return drawCall(block);
   if (block.type === 'image') return drawImage(block);
@@ -78,6 +99,7 @@ const STOPS = { error: 'Error', aborted: 'Stopped', length: 'Cut off at the limi
 export function drawEvent(ev, asMarkdown) {
   const { kind, usage } = ev;
   let body;
+  for (const block of ev.blocks) if (block.type === 'change') changes.set(ev.id, block.parts);
   if (kind === 'assistant') {
     const stop = STOPS[ev.stopReason] ?? (ev.error != null ? 'Error' : null);
     body = ev.blocks.map((b) => drawBlock(b, asMarkdown));
@@ -91,6 +113,7 @@ export function drawEvent(ev, asMarkdown) {
     const isLong = ev.blocks.length > 1 || text !== firstLine(text) || ev.blocks[0]?.type === 'image';
     body = isLong ? fold(tag, text, ev.blocks.map((b) => drawBlock(b, false)))
       : h('p', {}, h('span', { class: 'tag' }, tag), ' ', text);
+    body.addEventListener('toggle', () => body.querySelectorAll('.change').forEach((box) => box.onOpen?.()), { once: true });
   }
   return h('article', { id: 'ev-' + ev.id, class: `ev ${kind}${ev.inactive ? ' inactive' : ''}${failed(ev) ? ' failed' : ''}` },
     h('time', { title: fmtDateTime(ev.ts) }, fmtClock(ev.ts)),

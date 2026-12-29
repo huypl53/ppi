@@ -122,7 +122,7 @@ When a job ends, the model gets a message with its number, its exit code and its
 
 ## trace
 
-`/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. You can search in it, and show only the errors. What is saved while the page is open appears within about two seconds, and you keep your place: only at the end of the page does the view go along. _Auto refresh_ turns that off, and _Reload_ then shows what has come since.
+`/trace` opens the session in your browser, and shows the address. The page has every message, thinking, tool call with its output, failed request, change of the settings and [audit entry](audit.md), also of branches that you have left. With [`auditChanges`](audit.md#what-an-extension-changed) in the settings, it also has what an extension changed. You can search in it, and show only the errors. What is saved while the page is open appears within about two seconds, and you keep your place: only at the end of the page does the view go along. _Auto refresh_ turns that off, and _Reload_ then shows what has come since.
 
 | Command | Shows |
 | --- | --- |

@@ -243,6 +243,11 @@ class Models:
         self.idle_seconds = idle_seconds(
             self._settings.get("httpIdleTimeoutMs", IDLE_TIMEOUT_MS)
         )
+        audits_changes = self._settings.get("auditChanges", False)
+        if not isinstance(audits_changes, bool):
+            raise SettingsError("auditChanges must be true or false.")
+        self.audits_changes = audits_changes
+        """Whether the audit also holds what an extension changed."""
 
     def registration(
         self,

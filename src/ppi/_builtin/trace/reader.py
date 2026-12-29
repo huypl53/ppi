@@ -41,7 +41,9 @@ class Event(TypedDict):
     kind: Literal["user", "assistant", "system", "marker"]
     ts: object
     blocks: list[Json]
-    """As pi's format has them. A `toolCall` also has its `result`, a whole message."""
+    """As pi's format has them. A `toolCall` also has its `result`, a whole message. A
+    `change` has the `parts` of an audit entry, where `sameAs` is left to the page: with
+    the texts in its place, a long session would be many times as large."""
     label: NotRequired[str]
     model: NotRequired[object]
     usage: NotRequired[object]
@@ -216,7 +218,13 @@ def _event(id_: str, entry: Json, message: Json) -> Event:
         event["blocks"] = _blocks(text)
         event["usage"] = entry.get("usage")
         if label in ("audit", "other"):
-            event["blocks"].append({"type": "data", "data": entry.get("data", entry)})
+            data = entry.get("data", entry)
+            if label == "audit" and isinstance(data, dict):
+                change = data.get("change")
+                if isinstance(change, list) and change == _blocks(change):
+                    event["blocks"].append({"type": "change", "parts": change})
+                    data = {key: data[key] for key in data if key != "change"}
+            event["blocks"].append({"type": "data", "data": data})
     return event
 
 

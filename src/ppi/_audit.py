@@ -10,16 +10,18 @@ import inspect
 import json
 import os
 import sys
-from collections.abc import Callable, Generator, Mapping
+from collections.abc import Callable, Generator, Mapping, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from importlib.metadata import Distribution, EntryPoint
 from importlib.metadata import version as installed_version
+from itertools import islice
 from pathlib import Path
 from types import ModuleType
 from typing import Any
 
 from ppi import _builtin
+from ppi._diff import Part
 from ppi._local import Imported, file_hash, is_builtin, python_files
 
 TYPE = "ppi.audit"
@@ -108,6 +110,54 @@ def is_same(one: object, other: object) -> bool:
 
 def is_audit(entry: Mapping[str, object]) -> bool:
     return entry.get("type") == "custom" and entry.get("customType") == TYPE
+
+
+class KnownChanges:
+    """Where a branch already holds a change, so that no text is saved twice.
+
+    It only keeps hashes, because the texts can be long.
+    """
+
+    def __init__(self) -> None:
+        self._places: dict[bytes, dict[str, object]] = {}
+        self._length = 0
+        """How much of the branch has been read."""
+
+    def refer(
+        self,
+        branch: Sequence[Mapping[str, object]],
+        kind: str,
+        extension: str,
+        parts: list[Part],
+    ) -> list[Part]:
+        """The parts, each with `sameAs` if an entry like the next one has it already.
+
+        The entries themselves are read, because one that could not be saved is not there.
+        """
+        for entry in islice(branch, self._length, None):
+            data = entry.get("data")
+            if not (is_audit(entry) and isinstance(data, Mapping)):
+                continue
+            change = data.get("change")
+            for number, part in enumerate(change if isinstance(change, list) else ()):
+                if isinstance(part, Mapping) and "sameAs" not in part:
+                    name = _hash_of(data.get("kind"), data.get("extension"), part)
+                    place = {"entryId": entry["id"], "part": number}
+                    self._places.setdefault(name, place)
+        self._length = len(branch)
+        return [
+            {"path": part["path"], "sameAs": place}
+            if (place := self._places.get(_hash_of(kind, extension, part)))
+            else part
+            for part in parts
+        ]
+
+
+def _hash_of(kind: object, extension: object, part: Mapping[str, object]) -> bytes:
+    # Without the path, because a message moves as the conversation grows.
+    texts = {name: value for name, value in part.items() if name != "path"}
+    text = json.dumps([kind, extension, texts], sort_keys=True)
+    return hashlib.sha256(text.encode()).digest()
 
 
 def code_of(source: Callable[..., object]) -> Any:

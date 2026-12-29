@@ -1457,13 +1457,22 @@ class ExtensionHost:
         return result
 
     def _record(
-        self, kind: str, api: ExtensionAPI, event: Mapping[str, Any], **more: object
+        self,
+        kind: str,
+        api: ExtensionAPI,
+        event: Mapping[str, Any],
+        change: tuple[object, object] | None = None,
+        **more: object,
     ) -> None:
         """Record what the handler of an event has done.
+
+        `change` is what the handler got, and what it made of that.
 
         The event must be ppi's own, and not the copy that the handler got.
         """
         assert self.session
+        if change:
+            more |= self.session._change(kind, api._name, *change)
         self.session._note(kind, _audit.handling(api._name, event), **more)
 
     def _failed(
@@ -1505,10 +1514,11 @@ class ExtensionHost:
                 if decision and decision["action"] == "transform":
                     if "text" not in decision:
                         raise TypeError('"transform" needs the new "text"')
-                    is_changed = event["text"] != decision["text"]
+                    before = {"text": event["text"]}
                     event["text"] = decision["text"]
-                    if is_changed:
-                        self._record("input_rewritten", api, event)
+                    after = {"text": event["text"]}
+                    if before != after:
+                        self._record("input_rewritten", api, event, (before, after))
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
         return False
@@ -1560,11 +1570,14 @@ class ExtensionHost:
                 if result and "message" in result:
                     changes.messages.append(new_message(result["message"]))
                 if result and "systemPrompt" in result:
-                    is_changed = event["systemPrompt"] != result["systemPrompt"]
+                    before = {"systemPrompt": event["systemPrompt"]}
+                    after = {"systemPrompt": result["systemPrompt"]}
                     changes.system_prompt = result["systemPrompt"]
                     event["systemPrompt"] = result["systemPrompt"]
-                    if is_changed:
-                        self._record("system_prompt_changed", api, event)
+                    if before != after:
+                        self._record(
+                            "system_prompt_changed", api, event, (before, after)
+                        )
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
 
@@ -1586,11 +1599,15 @@ class ExtensionHost:
                     for key in ("role", "toolCallId"):
                         if message.get(key) != event["message"].get(key):
                             raise ValueError(f'the new message has another "{key}"')
-                    is_changed = not _audit.is_same(event["message"], message)
+                    before = event["message"]
                     event["message"] = message
-                    if is_changed:
+                    if not _audit.is_same(before, message):
                         self._record(
-                            "message_replaced", api, given, role=message["role"]
+                            "message_replaced",
+                            api,
+                            given,
+                            (before, message),
+                            role=message["role"],
                         )
             except Exception as error:  # noqa: BLE001
                 self._failed(api, given, error)
@@ -1604,10 +1621,11 @@ class ExtensionHost:
                 )
                 messages = result["messages"] if result else given["messages"]
                 wanted: list[AgentMessage] = [*_checked(_CONVERSATION, messages)]
-                is_changed = not _audit.is_same(event["messages"], wanted)
+                before = event["messages"]
                 event["messages"] = wanted
-                if is_changed:
-                    self._record("context_changed", api, event)
+                if not _audit.is_same(before, wanted):
+                    change = {"messages": before}, {"messages": wanted}
+                    self._record("context_changed", api, event, change)
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
 
@@ -1622,10 +1640,10 @@ class ExtensionHost:
                 )
                 payload = given["payload"] if result is None else result
                 payload = _fitting(payload, "The payload")
-                is_changed = not _audit.is_same(event["payload"], payload)
+                before = event["payload"]
                 event["payload"] = payload
-                if is_changed:
-                    self._record("request_changed", api, event)
+                if not _audit.is_same(before, payload):
+                    self._record("request_changed", api, event, (before, payload))
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
 
@@ -1664,8 +1682,11 @@ class ExtensionHost:
                     # permission gate, sees what would run without those after it.
                     wanted = tool.check(given["input"])
                     if not _audit.is_same(arguments, wanted):
-                        # Without the input, because this may not be the last change.
-                        self._record("tool_input_changed", api, event)
+                        # By default without the input, because this may not be the
+                        # last change.
+                        self._record(
+                            "tool_input_changed", api, event, (arguments, wanted)
+                        )
                         if api._name not in changed_by:
                             changed_by.append(api._name)
                     arguments = wanted
@@ -1706,7 +1727,7 @@ class ExtensionHost:
                     event = {**event, **patch}
                     take(event)
                     if not _audit.is_same(before, event):
-                        self._record("tool_result_patched", api, event)
+                        self._record("tool_result_patched", api, event, (before, event))
             except Exception as error:  # noqa: BLE001
                 self._failed(api, event, error)
 

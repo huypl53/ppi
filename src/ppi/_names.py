@@ -25,6 +25,7 @@ NAMES: Names = {
     "defaultProvider": {},
     "defaultModel": {},
     "httpIdleTimeoutMs": {},
+    "auditChanges": {},
     "extensions": {},
     "providers": {ANY: {"baseUrl": {}, "apiKey": {}, "api": {}, "models": _MODEL}},
     "compaction": {**_COMPACTION, "enabled": {}, "modelOverrides": {ANY: _COMPACTION}},

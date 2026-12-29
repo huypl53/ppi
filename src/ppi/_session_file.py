@@ -380,11 +380,22 @@ class ReadonlySession:
 
         They are as in the session file, also those that are not saved yet. Those of
         `append_entry` have the `type` "custom", a `customType`, and the `data`, unless it
-        was None.
+        was None. The entries of the audit are without their `change`, which can hold what
+        another extension took out.
         """
         # shortcut: copies the whole branch on each call, add a filter by type when long
         # sessions make that slow.
-        return json.loads(json.dumps(self._file.branch))
+        return json.loads(
+            json.dumps([_without_change(entry) for entry in self._file.branch])
+        )
+
+
+def _without_change(entry: Entry) -> Entry:
+    data = entry.get("data")
+    if entry.get("customType") != "ppi.audit" or not isinstance(data, dict):
+        return entry
+    kept = {name: value for name, value in data.items() if name != "change"}
+    return {**entry, "data": kept}
 
 
 @dataclass

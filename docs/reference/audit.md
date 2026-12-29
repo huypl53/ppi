@@ -56,7 +56,7 @@ The `outcome` of a dialog tells an answer from none:
 
 A [child session](child-sessions.md) has a record of its own, in its own file. What its extensions do is only there, and so is what they ask you, also if the question reaches you through the parent. If an extension of the parent stops the child, or the parent ends, the `run_aborted` of the child has `by` with `parent`, and no tool call, because that call is not in this file: look at the parent's.
 
-**The entries do not hold what an extension took out, with two exceptions.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. A tool can return what you answered, so the texts of its dialogs are left out too if any loaded extension handles `tool_result` or `message_end`. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`. The exceptions are:
+**The entries do not hold what an extension took out, unless you [turn that on](#what-an-extension-changed), and with two exceptions.** They only say that a result, a message, your input or the context was changed. The type of an exception is there, but not its text. An extension that is about to remove a secret may quote it in a question, so the texts of dialogs from handlers of `input`, `before_agent_start`, `context`, `before_provider_request`, `tool_result`, `message_start`, `message_update`, `message_end`, `tool_execution_update` and `tool_execution_end` are left out. A tool can return what you answered, so the texts of its dialogs are left out too if any loaded extension handles `tool_result` or `message_end`. Such an entry has `isTextOmitted`, a yes or no, and for `select` the number of the option as `choice`. The exceptions are:
 
 - A handler lets a task ask that was started elsewhere, for example while the extension loaded. `ppi` cannot tell then what the question is about, and records its text.
 - A `tool_call` handler quotes the input of a call in its question, and an extension that comes later removes something from that input. What you approved is recorded as you saw it.
@@ -80,3 +80,28 @@ An extension that could not be loaded is reported, but is not in the list. Nor d
 **The record explains what happened, but it does not prove it.** Extensions run with the same rights as `ppi`, and can change the file or keep silent about what they do. The same is true for anybody who can write to your files.
 
 If an entry cannot be saved, for example because the disk is full, the run ends with that error like for a message, and no more tools start. If it was your answer to a dialog, the extension gets none.
+
+## What an extension changed
+
+With `"auditChanges": true` in your settings, in those of a trusted project or in `settings=` of the SDK, the entries also hold what was changed. It is off by default. **The file then holds what an extension took out, so also a secret that it removed.** Turn it on to check what your extensions do, and do not share such a file.
+
+The entries of the kinds `tool_result_patched`, `message_replaced`, `tool_input_changed`, `input_rewritten`, `system_prompt_changed`, `context_changed` and `request_changed` then have a `change`. It is a list with a part for each place that differs from what the handler got:
+
+```json
+[
+  {"path": ["messages", 0, "content", 0, "text"], "sameAs": {"entryId": "1f0c2a9b", "part": 0}},
+  {"path": ["messages", 2, "content", 0, "text"], "line": 7, "before": "password: hunter2", "after": "password: [gone]"},
+  {"path": ["messages", 4, "content", 1], "after": {"type": "text", "text": "[note] open items: 3"}}
+]
+```
+
+- `path`: the keys and numbers that lead to the place, from zero. The numbers are those after the change. If something was removed, the last one is that before it.
+- `before` and `after`: without `before` it was added, and without `after` it was removed. Something that moved in a list was removed and added.
+- `line`: in a text of several lines, `before` and `after` have only the lines from the first to the last that differ, and this is the number of the first, from one.
+- `sameAs`: the extension has made the same change before. The `before`, `after` and `line` are in that part, counted from zero, of the `change` of that entry. It comes earlier on the same branch, and never refers to another one itself.
+
+An image is not saved again. In place of its base64 there is a text with its type, its size and the `sha256` of the image.
+
+If a value is nested hundreds of levels deep, the entry has no `change`.
+
+The model never gets this, and `get_branch()` leaves it out, so other extensions do not get it from there. [`/trace`](built-in-extensions.md#trace) shows it, with the texts in place of each `sameAs`, when you open the entry.
