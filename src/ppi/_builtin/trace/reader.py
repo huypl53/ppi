@@ -3,7 +3,7 @@
 import json
 import math
 from collections import defaultdict
-from pathlib import Path
+from pathlib import Path, PurePosixPath, PureWindowsPath
 from typing import Literal, NotRequired, TypedDict
 
 type Json = dict[str, object]
@@ -247,11 +247,44 @@ def _marker(kind: str, entry: Json) -> tuple[str, str]:
     return "other", kind
 
 
+def _extension_name(name: object) -> object:
+    """The file or package directory name when an extension is a path."""
+    if not isinstance(name, str) or not name:
+        return name
+    is_win_drive = (
+        len(name) >= 3
+        and name[0].isalpha()
+        and name[1] == ":"
+        and name[2] in ("/", "\\")
+    )
+    if is_win_drive or "\\" in name:
+        if not is_win_drive:
+            if ":" in name.split("\\", 1)[0]:
+                return name
+            if not (
+                name.startswith(("\\", ".\\", "..\\", "~\\")) or name.endswith(".py")
+            ):
+                return name
+        path: PurePosixPath | PureWindowsPath = PureWindowsPath(name)
+    elif "/" in name:
+        if ":" in name.split("/", 1)[0]:
+            return name
+        if not (name.startswith(("/", "./", "../", "~/")) or name.endswith(".py")):
+            return name
+        path = PurePosixPath(name)
+    else:
+        return name
+    special = ("", ".", "..", "~")
+    if path.name == "__init__.py" and path.parent.name not in special:
+        return path.parent.name
+    return path.name if path.name not in special else name
+
+
 def _audit_text(data: Json) -> str:
     kind = str(data.get("kind"))
     by = "the parent session" if data.get("by") == "parent" else "an extension"
     fields = defaultdict(lambda: "?", data)
-    fields["who"] = data.get("extension") or by
+    fields["who"] = _extension_name(data.get("extension")) or by
     if kind == "dialog":
         texts = [str(data[key]) for key in ("title", "message") if data.get(key)]
         fields["question"] = " ".join(texts) or "(the text is left out)"

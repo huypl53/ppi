@@ -407,6 +407,57 @@ def test_every_kind_of_audit_entry_is_told(tmp_path: Path) -> None:
     assert shown == [*data, {"kind": "dialog"}]
 
 
+def test_extension_paths_are_shortened_on_the_folded_line(tmp_path: Path) -> None:
+    long_file = (
+        "/var/folders/tv/302h3lqn5bj1396jxzt30x0000gn/T/"
+        "very_long_extension_directory_name_exceeding_100_chars/my_extension.py"
+    )
+    assert len(long_file) > 100
+    pkg_init = (
+        "/var/folders/tv/302h3lqn5bj1396jxzt30x0000gn/T/"
+        "another_long_directory_path/my_package/__init__.py"
+    )
+    same_a = "/first/project/extensions/guard.py"
+    same_b = "/second/project/extensions/guard.py"
+    data: list[dict[str, Any]] = [
+        {"kind": "context_changed", "extension": long_file},
+        {"kind": "context_changed", "extension": pkg_init},
+        {"kind": "context_changed", "extension": "builtin:todo"},
+        {"kind": "context_changed", "extension": "package:name"},
+        {"kind": "context_changed", "extension": "package:scope/name"},
+        {"kind": "context_changed", "extension": "acme/guard"},
+        {"kind": "context_changed"},
+        {"kind": "tool_blocked", "extension": same_a, "toolName": "bash"},
+        {"kind": "tool_blocked", "extension": same_b, "toolName": "bash"},
+        {"kind": "run_aborted", "extension": long_file},
+        {"kind": "context_changed", "extension": "~/__init__.py"},
+    ]
+    file = write(
+        tmp_path / "paths.jsonl",
+        *({"type": "custom", "customType": "ppi.audit", "data": d} for d in data),
+    )
+    before = file.read_bytes()
+    trace = traced(file)
+    assert file.read_bytes() == before
+    assert said(trace) == [
+        "my_extension.py changed the messages that the model gets",
+        "my_package changed the messages that the model gets",
+        "builtin:todo changed the messages that the model gets",
+        "package:name changed the messages that the model gets",
+        "package:scope/name changed the messages that the model gets",
+        "acme/guard changed the messages that the model gets",
+        "An extension changed the messages that the model gets",
+        "guard.py blocked a call of bash",
+        "guard.py blocked a call of bash",
+        "The run was stopped by my_extension.py",
+        "__init__.py changed the messages that the model gets",
+    ]
+    opened = [event["blocks"][1]["data"] for event in trace["events"]]
+    assert opened == data
+    assert "302h3lqn5bj1396jxzt30x0000gn" in json.dumps(trace["events"][0])
+    assert opened[7]["extension"] != opened[8]["extension"]
+
+
 def test_one_odd_entry_does_not_take_the_page_away(tmp_path: Path) -> None:
     def refuse(name: str) -> None:
         raise AssertionError(f"{name} is no JSON for a browser")
