@@ -1061,7 +1061,7 @@ async def test_a_whole_list_costs_only_the_progress_in_the_result(
     # The schema has no anyOf or oneOf at the top, and nothing required.
     (tool,) = [t for t in server.requests[0].body["tools"] if t["name"] == "todo"]
     assert set(tool["input_schema"]) == {"type", "properties"}
-    assert set(tool["input_schema"]["properties"]) == {"todos", "update"}
+    assert set(tool["input_schema"]["properties"]) == {"todos", "update", "add"}
 
 
 async def test_an_empty_update_shows_the_list(server: FakeServer) -> None:
@@ -1094,8 +1094,8 @@ async def test_an_empty_update_shows_the_list(server: FakeServer) -> None:
         ("todo", {"update": [{"status": "done"}]}),
         ("todo", {"update": [{"id": 3, "status": "started"}]}),
         ("todo", {"update": [{"id": "three", "status": "done"}]}),
-        # Only a status can change.
-        ("todo", {"update": [{"id": 3, "status": "done", "text": "Other"}]}),
+        # A field that an item of update does not take.
+        ("todo", {"update": [{"id": 3, "status": "done", "colour": "red"}]}),
     ],
 )
 async def test_a_wrong_update_changes_nothing(server: FakeServer, bad: Any) -> None:
@@ -1129,8 +1129,8 @@ async def test_a_wrong_update_changes_nothing(server: FakeServer, bad: Any) -> N
         ),
         (("todo", {}), "Send either todos with the whole list, or update"),
         (
-            ("todo", {"update": [{"id": 2, "status": "done", "text": "Other"}]}),
-            "changes only the status",
+            ("todo", {"update": [{"id": 2, "status": "done", "colour": "red"}]}),
+            "changes only status, text and note",
         ),
     ],
 )

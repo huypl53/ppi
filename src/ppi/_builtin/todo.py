@@ -32,8 +32,8 @@ from ppi import (
 )
 
 SETTING = "todoReminders"
-STATUSES = ("pending", "in_progress", "blocked", "done")
-UNFINISHED = STATUSES[:3]
+STATUSES = ("pending", "in_progress", "blocked", "done", "dropped")
+UNFINISHED = ("pending", "in_progress", "blocked")
 WORK = ("bash", "edit", "write")
 
 WORK_LIMIT = 12
@@ -45,21 +45,29 @@ MAX_STOPS = 3
 MAX_SHOWN = 20
 MAX_LENGTH = 200
 """Of the items in a reminder, how many and how much of each. The list stays as it is."""
+MAX_NOTES = 20
+"""How many finished items with a note are repeated after a compaction."""
 
 SKIPPED = ("Ps", "Pe", "Pi", "Pf", "So", "Sk")
 """The Unicode categories of brackets, quotes and emoji."""
 
+NOTE = {"type": "string", "description": "One line with what came of the item"}
+
 DESCRIPTION = """\
-Keep the todo list of the current work. Make the list with todos. After that, change the \
-status of items with update, such as {"update": [{"id": 1, "status": "done"}, {"id": 2, \
-"status": "in_progress"}]}: id is the place in the list, from 1. The result shows the \
-unfinished items, also if update is empty. Use the status blocked for what you cannot \
-finish without the user or something else."""
+Keep the todo list of the current work. Make the list with todos, or add items with add. \
+Change single items with update, such as {"update": [{"id": 1, "status": "done"}, \
+{"id": 2, "status": "in_progress"}]}: id is the number of the item, from 1. An item \
+of update can also have text, which rewords it, and note, one line with what came of \
+it. The result shows the unfinished items, also if update and add are empty. Dropped is \
+for a step that is no longer needed, and not for one that is hard: that is blocked. Use \
+the status blocked for what you cannot finish without the user or something else."""
 GUIDELINES = [
     "Use todo to plan work that takes three or more separate steps. Do not use it for "
     "questions and small changes",
     "When you start or finish a step, call todo with update, and not with the whole list "
     "again. Set an item to done only once it really is",
+    "When a step is done, give its note: the result, and where the proof is, such as a "
+    "file path",
     "Send todo in the same reply as the next tool call of the work, not alone",
 ]
 PARAMETERS = {
@@ -68,31 +76,49 @@ PARAMETERS = {
         "todos": {
             "type": "array",
             "description": "The whole list, also the done items. Only for a new list, or "
-            "to add, remove or reword items",
+            "to remove items or change their order",
             "items": {
                 "type": "object",
                 "properties": {
                     "text": {"type": "string", "minLength": 1},
                     "status": {"type": "string", "enum": list(STATUSES)},
+                    "note": NOTE,
                 },
                 "required": ["text", "status"],
             },
         },
         "update": {
             "type": "array",
-            "description": "Only the items whose status changes",
+            "description": "Only the items that change",
             "items": {
                 "type": "object",
                 "properties": {
                     "id": {"type": "integer", "minimum": 1},
                     "status": {"type": "string", "enum": list(STATUSES)},
+                    "text": {"type": "string", "minLength": 1},
+                    "note": NOTE,
                 },
-                "required": ["id", "status"],
+                "required": ["id"],
+            },
+        },
+        "add": {
+            "type": "array",
+            "description": "New items, which come at the end of the list unless after "
+            "names the item they belong behind",
+            "items": {
+                "type": "object",
+                "properties": {
+                    "text": {"type": "string", "minLength": 1},
+                    "status": {"type": "string", "enum": list(STATUSES)},
+                    "note": NOTE,
+                    "after": {"type": "integer", "minimum": 1},
+                },
+                "required": ["text"],
             },
         },
     },
-    # Exactly one of them. The tool checks that, because some providers refuse a schema
-    # with oneOf at the top.
+    # Exactly one of todos, or update and add. The tool checks that, because some
+    # providers refuse a schema with oneOf at the top.
 }
 
 # The model reads these as if the user had sent them, so they say who did.
@@ -116,11 +142,16 @@ COMPACTED = """\
 [Automatic note from the todo tool, not from the user]
 The conversation was summarized. The todo list still has:
 {items}"""
+FINISHED = "Finished, with what came of it:"
 
 
-class Item(TypedDict):
+class Item(TypedDict, total=False):
     text: str
     status: str
+    note: str
+    """One line with what came of the item."""
+    after: int
+    """The number of the item this one is shown behind. Its own number is its place."""
 
 
 @dataclass
@@ -162,23 +193,46 @@ def extension(pi: ExtensionAPI) -> None:
         # The calls of a reply start in their order, and nothing here waits, so each one
         # sees what those before it made.
         nonlocal latest
-        if ("todos" in arguments) == ("update" in arguments):
+        base = items if latest is None else latest
+        if "todos" in arguments and ("update" in arguments or "add" in arguments):
             raise ValueError(
-                "Send either todos with the whole list, or update with the number and the "
-                "new status of each item to change. The list has not changed."
+                "Send either todos with the whole list, or update or add with the items "
+                "to change or add, not both. The list has not changed."
             )
-        if "update" in arguments:
-            new = updated(items if latest is None else latest, arguments["update"])
-            lines = [progress(new), *map(describe, numbered(new, UNFINISHED))]
-        else:
-            new = read(arguments)
+        new: list[Item] | None
+        if "todos" in arguments:
+            # The whole list says the order itself, so no item keeps an `after`.
+            new = read({**arguments, "todos": without_after(arguments["todos"])})
             if new is None:
                 raise ValueError(
-                    "An item has an empty text. The list has not changed. Send all items "
-                    "again, each with a text."
+                    "An item of todos is not valid: each needs a text with a letter or a "
+                    "sign, and a status. The list has not changed. Send all items again."
                 )
+            new = keep_notes(base, new)
             # The model has just written the items.
             lines = [progress(new)]
+        elif "update" in arguments or "add" in arguments:
+            # Nothing of a call that is wrong is kept, so the new list is made first.
+            changes = arguments.get("update", [])
+            if not base and changes:
+                raise ValueError(
+                    "There is no todo list yet, so there is no item to update. Send all "
+                    "items with todos, or the new ones with add. The list has not changed."
+                )
+            made = updated(base, changes)
+            made = added(made, arguments.get("add", []))
+            if not made:
+                raise ValueError(
+                    "There is no todo list yet. Send all items with todos, or the new "
+                    "ones with add. The list has not changed."
+                )
+            new = made
+            lines = [progress(new), *map(describe, shown(new, UNFINISHED))]
+        else:
+            raise ValueError(
+                "Send either todos with the whole list, or update or add with the "
+                "items to change or add. The list has not changed."
+            )
         latest = new
         return {
             "content": [{"type": "text", "text": "\n".join(lines)}],
@@ -195,7 +249,7 @@ def extension(pi: ExtensionAPI) -> None:
                 "extension, or --tools or --no-tools leaves it out."
             )
         elif items:
-            ctx.ui.notify("\n".join([*map(describe, numbered(items)), progress(items)]))
+            ctx.ui.notify("\n".join([*map(describe, shown(items)), progress(items)]))
         else:
             ctx.ui.notify("The todo list is empty.")
 
@@ -272,7 +326,7 @@ def extension(pi: ExtensionAPI) -> None:
         show_status(ctx)
         if not results or prompt.work < WORK_LIMIT or not may_remind(ctx):
             return
-        if unfinished := numbered(items, UNFINISHED):
+        if unfinished := shown(items, UNFINISHED):
             if prompt.stale < MAX_STALE:
                 prompt.stale += 1
                 prompt.work = 0
@@ -283,7 +337,7 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("agent_end")
     def _(event: AgentEndEvent, ctx: ExtensionContext) -> None:
-        left = numbered(items, ("pending", "in_progress"))
+        left = shown(items, ("pending", "in_progress"))
         answers = [m for m in event["messages"] if m["role"] == "assistant"]
         if (
             left
@@ -306,9 +360,17 @@ def extension(pi: ExtensionAPI) -> None:
 
     @pi.on("session_compact")
     def _(_: SessionCompactEvent, __: ExtensionContext) -> None:
-        unfinished = numbered(items, UNFINISHED)
+        unfinished = shown(items, UNFINISHED)
         if unfinished and is_usable():
-            add(COMPACTED, unfinished)
+            # The finished items with a note, the last ones, because they are what the
+            # work came to. The unfinished ones come first, as ever.
+            notes = [
+                (number, item)
+                for number, item in shown(items, ("done",))
+                if item.get("note")
+            ][-MAX_NOTES:]
+            tail = f"\n{FINISHED}\n{shorten(notes)}" if notes else ""
+            add(COMPACTED + tail, unfinished)
 
     def is_ours() -> bool:
         return any(
@@ -349,50 +411,228 @@ def read(details: object) -> list[Item] | None:
     for item in given:
         match item:
             case {"text": str(text), "status": str(status)} if (
-                status in STATUSES
-                # A letter or sign, and not only white space or what is invisible.
-                and any(unicodedata.category(char)[0] not in "ZC" for char in text)
+                status in STATUSES and is_text(text)
             ):
                 # On one line, so that a text cannot look like several items.
-                items.append({"text": " ".join(text.split()), "status": status})
+                new: Item = {"text": " ".join(text.split()), "status": status}
             case _:
                 return None
+        if note := one_line(item.get("note")):
+            new["note"] = note
+        match item.get("after"):
+            case int(after) | float(after) if after >= 1:
+                new["after"] = int(after)
+            case None:
+                pass
+            case _:
+                return None
+        items.append(new)
     return items
 
 
+def without_after(given: object) -> object:
+    """The items of a whole list, without the `after` of any of them."""
+    if not isinstance(given, list):
+        return given
+    return [
+        {key: value for key, value in item.items() if key != "after"}
+        if isinstance(item, dict)
+        else item
+        for item in given
+    ]
+
+
+def one_line(text: object) -> str | None:
+    """The note on one line, or None if it is empty or not a string."""
+    if not isinstance(text, str):
+        return None
+    return " ".join(text.split())
+
+
+def is_text(text: str) -> bool:
+    """Whether a text has a letter or a sign, and not only white space or the invisible."""
+    return any(unicodedata.category(char)[0] not in "ZC" for char in text)
+
+
+def shown(
+    items: list[Item], statuses: Iterable[str] = STATUSES
+) -> list[tuple[int, Item]]:
+    """The items with one of the statuses, in the order they are shown in.
+
+    That is the order of the list, with each item that has `after` right behind the item
+    it names, behind those that were put there earlier. The number is the place in the
+    whole list, which never changes.
+    """
+    wanted = {number for number, _ in numbered(items, statuses)}
+    # The order of the list, with each item that has `after` right behind the item it
+    # names, behind those that were put there earlier. An anchor always has the smaller
+    # number: `add` only takes one that exists or comes earlier in the same `add`.
+    behind: dict[int, list[int]] = {}
+    order: list[int] = []
+    for number, item in numbered(items):
+        if number not in wanted:
+            continue
+        after = item.get("after")
+        if after in wanted:
+            behind.setdefault(after, []).append(number)
+        else:
+            order.append(number)
+    placed: list[int] = []
+
+    def with_behind(number: int) -> None:
+        placed.append(number)
+        for other in behind.get(number, []):
+            with_behind(other)
+
+    for number in order:
+        with_behind(number)
+    return [(number, items[number - 1]) for number in placed]
+
+
+def keep_notes(old: list[Item], new: list[Item]) -> list[Item]:
+    """The new list with the note of each item whose text is that of an old one.
+
+    A model that sends the whole list again often leaves the notes out. Without this,
+    they would be lost without a word.
+    """
+    notes: dict[str, str] = {}
+    for item in old:
+        if item.get("note"):
+            notes.setdefault(item["text"], item["note"])
+    return [
+        {**item, "note": notes[item["text"]]}
+        if item.get("note") is None and item["text"] in notes
+        else item
+        for item in new
+    ]
+
+
 def updated(items: list[Item], changes: object) -> list[Item]:
-    """The list with other statuses. Raises ValueError if a change does not fit it."""
-    if not items:
-        raise ValueError("There is no todo list yet. Send all items with todos first.")
+    """The list with items changed. Raises ValueError if a change does not fit it."""
     new = dict(numbered(items))
     changed: set[int] = set()
-    for change in changes if isinstance(changes, list) else [changes]:
+    if not isinstance(changes, list):
+        raise ValueError(
+            "update must be a list of items, each with an id and at least one of status, "
+            "text and note. The list has not changed."
+        )
+    for change in changes:
         match change:
             # JSON Schema takes 3.0 for an integer, too.
-            case {"id": int(id_) | float(id_), "status": str(status), **more}:
+            case {"id": int(id_) | float(id_), **fields}:
                 number = int(id_)
             case _:
                 raise ValueError(
-                    "Each item of update needs an id and a status. The list has not changed."
+                    "Each item of update needs an id and at least one of status, text "
+                    "and note. The list has not changed."
                 )
         if number not in new:
+            # A new step sent as an update is the mistake behind this: say the way out.
+            how = (
+                ' To add a step, send add with its text, such as {"add": [{"text": '
+                '"Run the suite"}]}; add gives it the next number itself.'
+                if "text" in fields
+                else ""
+            )
             raise ValueError(
-                f"There is no item {number}, only 1 to {len(items)}. The list has not "
-                "changed."
+                f"There is no item {number}, only 1 to {len(items)}.{how} The list has "
+                "not changed."
             )
         if number in changed:
             raise ValueError(
                 f"Item {number} is there twice in update. The list has not changed."
             )
-        if more:
+        if not fields or not set(fields) <= {"status", "text", "note"}:
             raise ValueError(
-                f"update changes only the status, but item {number} also has "
-                f"{', '.join(map(str, more))}. The list has not changed. Send all items "
-                "with todos to change more."
+                f"Item {number} of update has {', '.join(map(str, fields)) or 'nothing'}"
+                ", but changes only status, text and note. Send at least one of them, "
+                'such as {"id": 2, "status": "done"}. The list has not changed.'
             )
+        item: Item = {**new[number]}
+        status = fields.get("status")
+        if "status" in fields:
+            if status not in STATUSES:
+                raise ValueError(
+                    f"Item {number} of update has status {status!r}, but a status is "
+                    f"{', '.join(STATUSES[:-1])} or {STATUSES[-1]}. The list has not "
+                    "changed."
+                )
+            item["status"] = str(status)
+        if "text" in fields:
+            text = fields["text"]
+            if not isinstance(text, str) or not is_text(text):
+                raise ValueError(
+                    f"Item {number} of update has an empty text. Send a text with a letter "
+                    "or a sign, or leave text out. The list has not changed."
+                )
+            # `is_text` has seen a letter or a sign, so this is not empty.
+            item["text"] = one_line(text) or text
+        if "note" in fields:
+            note = one_line(fields["note"])
+            # An empty note takes the note away.
+            if note:
+                item["note"] = note
+            else:
+                item.pop("note", None)
         changed.add(number)
-        new[number] = {**new[number], "status": status}
+        new[number] = item
     return list(new.values())
+
+
+def added(items: list[Item], new: object) -> list[Item]:
+    """The list with new items at the end, each with its number after the last one.
+
+    Raises ValueError if an item does not fit it. Without a list yet, `add` makes one.
+    """
+    if not isinstance(new, list):
+        raise ValueError(
+            "add must be a list of items, each with a text. The list has not changed."
+        )
+    known = {number for number, _ in numbered(items)}
+    made: list[Item] = []
+    for item in new:
+        match item:
+            case {"text": str(text), **more} if is_text(text):
+                pass
+            case _:
+                raise ValueError(
+                    "Each item of add needs a text with a letter or a sign, such as "
+                    '{"text": "Run the suite"}. The list has not changed.'
+                )
+        if not set(more) <= {"status", "note", "after"}:
+            raise ValueError(
+                f"An item of add has {', '.join(map(str, more))}, but takes only text, "
+                "status, note and after. The list has not changed."
+            )
+        status = more.get("status", "pending")
+        if status not in STATUSES:
+            raise ValueError(
+                f"An item of add has status {status!r}, but a status is "
+                f"{', '.join(STATUSES[:-1])} or {STATUSES[-1]}. The list has not changed."
+            )
+        made_item: Item = {"text": one_line(text) or text, "status": str(status)}
+        if note := one_line(more.get("note")):
+            made_item["note"] = note
+        if "after" in more:
+            after = more["after"]
+            # JSON Schema takes 3.0 for an integer, too.
+            after_number = (
+                int(after)
+                if isinstance(after, (int, float)) and not isinstance(after, bool)
+                else -1
+            )
+            # It names an item that exists, or one that comes earlier in the same add.
+            if after_number < 1 or after_number not in known | {
+                len(items) + i + 1 for i in range(len(made))
+            }:
+                raise ValueError(
+                    f"An item of add has after {after!r}, but there is no item with "
+                    f"that number. Send after with the number of an item, or leave it "
+                    "out to add at the end. The list has not changed."
+                )
+            made_item["after"] = after_number
+        made.append(made_item)
+    return [*items, *made]
 
 
 def numbered(
@@ -408,19 +648,20 @@ def numbered(
 
 def describe(numbered_item: tuple[int, Item]) -> str:
     number, item = numbered_item
-    mark = "x" if item["status"] == "done" else " "
-    note = (
-        f" ({item['status']})" if item["status"] in ("in_progress", "blocked") else ""
-    )
-    return f"{number}. [{mark}] {item['text']}{note}"
+    status = item["status"]
+    mark = "x" if status == "done" else "-" if status == "dropped" else " "
+    state = f" ({status})" if status in ("in_progress", "blocked", "dropped") else ""
+    note = f" — {item['note']}" if item.get("note") else ""
+    return f"{number}. [{mark}] {item['text']}{state}{note}"
 
 
 def progress(items: list[Item]) -> str:
-    """How much is done, and what the model works on."""
-    done = sum(item["status"] == "done" for item in items)
-    now = next((i["text"] for i in items if i["status"] == "in_progress"), "")
+    """How much is done, and what the model works on. A dropped item is in neither."""
+    counted = [item for item in items if item["status"] != "dropped"]
+    done = sum(item["status"] == "done" for item in counted)
+    now = next((i["text"] for i in counted if i["status"] == "in_progress"), "")
     now = f": {now[:59]}…" if len(now) > 60 else now and f": {now}"
-    return f"{done}/{len(items)} done{now}"
+    return f"{done}/{len(counted)} done{now}"
 
 
 def shorten(items: list[tuple[int, Item]]) -> str:
@@ -430,7 +671,13 @@ def shorten(items: list[tuple[int, Item]]) -> str:
         text = item["text"]
         if len(text) > MAX_LENGTH:
             text = f"{text[: MAX_LENGTH - 1]}…"
-        lines.append(describe((number, {**item, "text": text})))
+        note = item.get("note")
+        if note is not None and len(note) > MAX_LENGTH:
+            note = f"{note[: MAX_LENGTH - 1]}…"
+        shown_item: Item = {**item, "text": text}
+        if note is not None:
+            shown_item["note"] = note
+        lines.append(describe((number, shown_item)))
     if left := len(items) - len(lines):
         lines.append(f"({left} more)")
     return "\n".join(lines)
