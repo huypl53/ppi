@@ -16,6 +16,10 @@ _Avoid_: Plugin, hook, addon
 An **Extension** that ships with the agent, is off until the user turns it on, and uses only the public API.
 _Avoid_: Core feature, module
 
+**Extended Tool**:
+A tool whose declaration an **Extension** has added optional arguments to with `extend_tool`, whoever registered it. The model may send them and `tool_call` handlers see them, but the function of the tool does not. Registering a tool of the same name again does not extend it: the first one wins.
+_Avoid_: Wrapped tool, overridden tool, patched tool
+
 **Todo List**:
 The steps of longer work that the model keeps with the **Built-in Extension** `todo`. It belongs to one **Session**.
 _Avoid_: Task list, plan, checklist

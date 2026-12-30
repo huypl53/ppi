@@ -32,8 +32,10 @@ from ppi._contract import (
     ToolError,
     ToolFunction,
     call,
+    checked_extension,
     contained,
     define_tool,
+    extended,
     json_copy,
     problems,
 )
@@ -296,6 +298,8 @@ class ExtensionAPI:
         self._registrations: list[Callable[[], None]] | None = []
         """The providers to add once it has loaded. None after that."""
         self._tools: dict[str, RegisteredTool] = {}
+        self._extended: dict[str, tuple[dict[str, dict[str, Any]], str]] = {}
+        """By tool name, what `extend_tool` has added to it."""
         self._handlers: dict[str, list[Handler[Any, Any]]] = {}
         self._commands: dict[
             str, tuple[CommandHandler, str, CompletionFunction | None]
@@ -379,6 +383,34 @@ class ExtensionAPI:
             return function
 
         return register if function is None else register(function)
+
+    def extend_tool(
+        self,
+        name: str,
+        *,
+        parameters: Mapping[str, Mapping[str, Any]],
+        description: str = "",
+    ) -> None:
+        """Add optional arguments to a tool, whoever registered it: ppi, an extension,
+        or one that is registered later. Several extensions can extend the same tool.
+
+        `parameters` maps the name of each new argument to its JSON Schema, as in
+        `register_tool`. `description` is added after the description of the tool. The
+        model gets the extended declaration, and the arguments are checked against it,
+        so `tool_call` handlers find the new argument in `event["input"]`. The function
+        of the tool never gets it: ppi takes it out after the last handler, so the tool
+        keeps its timeouts, limits and result. The session keeps the call as the model
+        made it.
+
+        It applies to whichever tool has that name, so the order of loading does not
+        matter. An argument that the tool, or an earlier extension, already has is not
+        replaced; that is told to `on_extension_error`, as is a tool that no extension
+        has registered when the first request is sent. A schema that is not valid raises
+        here, as in `register_tool`.
+        """
+        checked = checked_extension(name, parameters, description)
+        earlier, told = self._extended.get(name, ({}, ""))
+        self._extended[name] = ({**earlier, **checked}, f"{told} {description}".strip())
 
     def register_provider(
         self,
@@ -855,8 +887,10 @@ class ExtensionAPI:
     def get_all_tools(self) -> list[ToolInfo]:
         """The tools of ppi and of all extensions, also those that are not active.
 
-        If several have the same name, it is the one that counts. Those that `--tools`
-        leaves out are missing.
+        If several extensions have registered the same name, it is the one that counts,
+        and the others are told so through `on_extension_error`, once each. A tool that
+        `extend_tool` has added arguments to has the extended description.
+        Those that `--tools` leaves out are missing.
         """
         return [
             ToolInfo(name, tool.declaration["description"], tool.extension)
@@ -1102,6 +1136,8 @@ class ExtensionHost:
         self._closed = False
         self._cannot_complete: set[str] = set()
         """The commands whose `completions` have failed, which is reported once."""
+        self._told: set[tuple[ExtensionAPI, str, str | None, str]] = set()
+        """Which registrations without effect have been told of, each once."""
         self._modules: list[str] = []
         self.failed: ExtensionError | None = None
         """Of the first extension that could not be loaded."""
@@ -1179,6 +1215,14 @@ class ExtensionHost:
             if self.session:
                 self.session._fail(failure)
 
+    def _tell(self, error: ExtensionError) -> None:
+        """Report a registration that has no effect, which stops nothing."""
+        try:
+            self._report(error)
+        except Exception as failure:  # noqa: BLE001, the one told decides
+            if self.session:
+                self.session._fail(failure)
+
     async def close(self, seconds: float) -> None:
         """Refuse all calls from now on, and end what runs in the background."""
         self._closed = True
@@ -1251,12 +1295,74 @@ class ExtensionHost:
         return [api._name for api in self._loaded]
 
     def tools(self) -> dict[str, RegisteredTool]:
-        """The first extension to register a name wins."""
+        """The first extension to register a name wins; each other one is told so."""
         tools: dict[str, RegisteredTool] = {}
-        for api in self._loaded:
-            for name, tool in list(api._tools.items()):
-                tools.setdefault(name, tool)
+        for name, api in self._owners().items():
+            tools[name] = api._tools[name]
         return tools
+
+    def extended(
+        self, tools: Mapping[str, RegisteredTool]
+    ) -> dict[str, RegisteredTool]:
+        """The tools with what `extend_tool` has added to each, as of now.
+
+        An argument that exists is left as it is, and that is told once.
+        """
+        result = dict(tools)
+        for api in self._loaded:
+            for name, (parameters, description) in api._extended.items():
+                if tool := result.get(name):
+                    tool, existing = extended(
+                        tool, parameters, description, _described(api)
+                    )
+                    result[name] = tool
+                    for key in existing:
+                        self._no_effect(api, name, argument=key, whose=tool.whose(key))
+        return result
+
+    def unknown_extensions(self, tools: Iterable[str]) -> None:
+        """Tell once of each extended tool that nothing has registered."""
+        for api in self._loaded:
+            for name in api._extended:
+                if name not in tools:
+                    self._no_effect(api, name, whose="")
+
+    def _no_effect(
+        self,
+        api: ExtensionAPI,
+        name: str,
+        *,
+        whose: str = "",
+        argument: str | None = None,
+    ) -> None:
+        """Tell, once in this session, that a registration of `api` has no effect.
+
+        `whose` says who has the tool or the argument that is in the way.
+        """
+        key = (api, name, argument, whose)
+        if key in self._told:
+            return
+        self._told.add(key)
+        if argument:
+            event = "extend_tool"
+            doing = (
+                f'cannot add the argument "{argument}" to the tool "{name}", which has '
+                "no effect"
+            )
+            text = f"{whose} has that argument already, and it is not replaced. Use another name for the argument."
+        elif whose:
+            event = "register_tool"
+            doing = f'registered the tool "{name}", which has no effect'
+            text = (
+                f"{whose} has a tool of that name, and the first one wins. Give it "
+                "another name, load it before that extension, or extend that tool with "
+                "extend_tool()."
+            )
+        else:
+            event = "extend_tool"
+            doing = f'extends the tool "{name}", which has no effect'
+            text = "No tool of that name is registered. Check the name, or register the tool."
+        self._tell(ExtensionError(api._name, event, PpiError(text), doing=doing))
 
     def for_child(self) -> "list[Source]":
         """The same code for a child session, whatever became of the files."""
@@ -1325,9 +1431,12 @@ class ExtensionHost:
                 )
 
     def _owners(self) -> dict[str, ExtensionAPI]:
+        """The first extension to register a name wins; each other one is told so."""
         owners: dict[str, ExtensionAPI] = {}
         for api in self._loaded:
             for name in list(api._tools):
+                if name in owners and owners[name] is not api:
+                    self._no_effect(api, name, whose=_described(owners[name]))
                 owners.setdefault(name, api)
         return owners
 

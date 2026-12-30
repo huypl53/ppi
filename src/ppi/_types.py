@@ -708,16 +708,28 @@ def describe(error: BaseException, *, with_type: bool = False) -> str:
 
 
 class ExtensionError(PpiError):
-    """An extension failed. The exception that it raised is the `__cause__`."""
+    """An extension failed, or one of its registrations has no effect.
 
-    def __init__(self, extension: str, event: str | None, cause: Exception) -> None:
+    The exception that explains it is the `__cause__`.
+    """
+
+    def __init__(
+        self,
+        extension: str,
+        event: str | None,
+        cause: Exception,
+        *,
+        doing: str | None = None,
+    ) -> None:
         self.extension = extension
         """The path of its file, the full name of its function, or, for an entry point,
         `package:name`, or `builtin:name`. Empty for a skill that could not be read, and
         for a message of the user that waited for a reload and could not be sent then."""
         self.event = event
-        """The event it was handling, or None if it failed to load."""
-        doing = f"failed in {event}" if event else "could not be loaded"
+        """The event it was handling, `register_tool` or `extend_tool` for a registration
+        that has no effect, or None if it failed to load."""
+        told = doing is not None
+        doing = doing or (f"failed in {event}" if event else "could not be loaded")
         where = ""
         for error in (*_leaves(cause), cause, *_leaves(cause.__cause__ or cause)):
             frames = traceback.extract_tb(error.__traceback__)
@@ -731,8 +743,9 @@ class ExtensionError(PpiError):
             what = f"The {event} failed"
         else:
             what = "The message that waited for the reload could not be sent"
-        # Our own errors say enough without their type.
-        with_type = bool(extension) or not isinstance(cause, PpiError)
+        # Our own errors say enough without their type, as does what ppi itself says
+        # of a registration that has no effect.
+        with_type = not told and (bool(extension) or not isinstance(cause, PpiError))
         super().__init__(f"{what}: {describe(cause, with_type=with_type)}{where}")
         self.__cause__ = cause
 

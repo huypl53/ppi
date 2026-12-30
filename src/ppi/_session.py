@@ -1441,6 +1441,9 @@ class AgentSession:
             # One that did not start may not have registered its permission gate.
             if error.event in (None, "session_start"):
                 raise error
+            # The parent has the same extensions, and has told of these.
+            if error.event in ("register_tool", "extend_tool"):
+                return
             host._report(error)
 
         async def create() -> AgentSession:
@@ -2123,7 +2126,9 @@ class AgentSession:
     def _all_tools(self) -> dict[str, RegisteredTool]:
         return {
             name: tool
-            for name, tool in {**_tools.TOOLS, **self._extensions.tools()}.items()
+            for name, tool in self._extensions.extended(
+                {**_tools.TOOLS, **self._extensions.tools()}
+            ).items()
             if self._allowed is None or name in self._allowed
         }
 
@@ -2653,6 +2658,11 @@ class AgentSession:
 
     async def _declare_tools(self) -> None:
         """Tell the model what became of the tools and the prompt since the last request."""
+        # Before the first request, so that an extension that extends a tool nobody has
+        # is told of once. A tool that `--tools` leaves out is still registered.
+        self._extensions.unknown_extensions(
+            self._extensions.tools() | _tools.TOOLS.keys()
+        )
         self._tools = self._active_tools()
         if change := self._system_change(self._tools):
             await self._tell({"type": "message_start", "message": change})
@@ -2809,7 +2819,7 @@ class AgentSession:
                     "changed_input_ran",
                     about,
                     changedBy=changed_by,
-                    input=arguments,
+                    input=tool.own(arguments),
                 )
             args = arguments if changed_by else call["arguments"]
             # Whatever an extension made of its own cancellation, nothing starts now. The

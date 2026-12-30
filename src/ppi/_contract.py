@@ -9,9 +9,9 @@ import json
 import re
 import threading
 import typing
-from collections.abc import Awaitable, Callable, Generator
+from collections.abc import Awaitable, Callable, Generator, Mapping
 from contextlib import contextmanager
-from dataclasses import dataclass, field
+from dataclasses import dataclass, field, replace
 from typing import TYPE_CHECKING, Any
 
 import jsonschema
@@ -157,6 +157,20 @@ class RegisteredTool:
     """The run waits for the built-in tools that do, so that nothing changes after it."""
     extension: str | None = None
     """The one that registered it. None for a built-in tool."""
+    added: Mapping[str, str] = field(default_factory=dict)
+    """The arguments that extensions have added with `extend_tool`, and by whom, as
+    `ExtensionError.extension` says it. The model may send them and `tool_call` handlers
+    see them, but the function of the tool does not."""
+
+    def own(self, arguments: Mapping[str, object]) -> dict[str, object]:
+        """The arguments as the function of the tool gets them."""
+        return {key: value for key, value in arguments.items() if key not in self.added}
+
+    def whose(self, argument: str) -> str:
+        """Who has the argument: the extension that added it, or the one whose tool it is."""
+        if by := self.added.get(argument):
+            return by
+        return f'the extension "{self.extension}"' if self.extension else "ppi itself"
 
     def check(self, arguments: dict[str, object]) -> dict[str, object]:
         """The arguments to run the tool with, and the defaults. Raises ToolError."""
@@ -180,7 +194,7 @@ class RegisteredTool:
             ]
             if not errors and self.convert:
                 with contained():
-                    self.convert(given)
+                    self.convert(self.own(given))
         except ValidationError as error:
             errors = problems(error)
         except RecursionError:
@@ -200,6 +214,7 @@ class RegisteredTool:
 
     async def run(self, arguments: dict[str, object], ctx: ToolContext) -> ToolResult:
         """Raises ToolError with what to tell the model if the tool fails."""
+        arguments = self.own(arguments)
 
         def start() -> Awaitable[ToolOutput | Awaitable[ToolOutput]] | ToolOutput:
             # Checked here, because `call` starts this a moment later.
@@ -292,6 +307,93 @@ def define_tool(
         sequential,
         convert,
         defaults,
+    )
+
+
+def checked_extension(
+    name: str, parameters: Mapping[str, object] | None, description: object
+) -> dict[str, dict[str, Any]]:
+    """What `extend_tool` was given, checked as `define_tool` checks a schema.
+
+    Raises ValueError or TypeError, so that the extension that gave it fails to load.
+    """
+    if not isinstance(name, str) or not re.fullmatch(r"[a-zA-Z0-9_-]{1,64}", name):
+        raise ValueError(
+            f'"{name}" cannot be the name of a tool. Use up to 64 letters, digits, '
+            "underscores and dashes."
+        )
+    if not isinstance(parameters, Mapping) or not parameters:
+        raise TypeError(
+            f"extend_tool needs parameters=, a dictionary of the arguments to add to "
+            f'the tool "{name}", each with its JSON Schema. It got {parameters!r}.'
+        )
+    if not isinstance(description, str):
+        raise TypeError(
+            f'The description that extends the tool "{name}" must be a string, not '
+            f"{description!r}"
+        )
+    checked: dict[str, dict[str, Any]] = {}
+    for key, schema in parameters.items():
+        if not isinstance(key, str) or not key:
+            raise TypeError(
+                f'The arguments of the tool "{name}" are named by strings, not {key!r}'
+            )
+        if not isinstance(schema, Mapping):
+            raise TypeError(
+                f'The argument "{key}" of the tool "{name}" must have a JSON Schema as '
+                f"a dictionary, not {schema!r}"
+            )
+        try:
+            schema = json_copy(dict(schema))
+        except (TypeError, ValueError) as error:
+            raise ValueError(
+                f'The schema of the argument "{key}" of the tool "{name}" does not fit '
+                f"in JSON: {error}"
+            ) from None
+        try:
+            jsonschema.validators.validator_for(
+                schema, default=jsonschema.Draft202012Validator
+            ).check_schema(schema)
+        except jsonschema.SchemaError as error:
+            raise ValueError(
+                f'The schema of the argument "{key}" of the tool "{name}" is not a '
+                f"valid JSON Schema: {error.message}"
+            ) from None
+        checked[key] = schema
+    return checked
+
+
+def extended(
+    tool: RegisteredTool,
+    parameters: Mapping[str, Mapping[str, Any]],
+    description: str,
+    by: str,
+) -> tuple[RegisteredTool, list[str]]:
+    """The tool with the arguments and the description added, and those it has already.
+
+    `by` is the extension that adds them, as `ExtensionError.extension` names it. An
+    argument that exists is not replaced, as an extension may count on its schema.
+    """
+    declaration = json_copy(tool.declaration)
+    properties = declaration["parameters"].setdefault("properties", {})
+    existing = [key for key in parameters if key in properties]
+    for key, schema in parameters.items():
+        properties.setdefault(key, json_copy(schema))
+    if description:
+        own = tool.declaration["description"]
+        declaration["description"] = (
+            own + description if own.endswith((" ", "\n")) else f"{own} {description}"
+        )
+    return (
+        replace(
+            tool,
+            declaration=declaration,
+            added={
+                **tool.added,
+                **dict.fromkeys(frozenset(parameters) - set(existing), by),
+            },
+        ),
+        existing,
     )
 
 
