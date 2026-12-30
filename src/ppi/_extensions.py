@@ -1735,7 +1735,14 @@ class ExtensionHost:
             except Exception as error:  # noqa: BLE001
                 self._failed(api, given, error)
 
-    async def context(self, event: ContextEvent, ctx: ExtensionContext) -> None:
+    async def context(
+        self, event: ContextEvent, ctx: ExtensionContext, *, asking: bool = False
+    ) -> None:
+        """Let the handlers change the messages of the next request.
+
+        With `asking`, nothing is recorded of what they would change: ppi only wants to
+        know how large the request would be, and sends nothing.
+        """
         for api, handler in self._handlers("context"):
             try:
                 given = json_copy(event)
@@ -1746,7 +1753,7 @@ class ExtensionHost:
                 wanted: list[AgentMessage] = [*_checked(_CONVERSATION, messages)]
                 before = event["messages"]
                 event["messages"] = wanted
-                if not _audit.is_same(before, wanted):
+                if not asking and not _audit.is_same(before, wanted):
                     change = {"messages": before}, {"messages": wanted}
                     self._record("context_changed", api, event, change)
             except Exception as error:  # noqa: BLE001

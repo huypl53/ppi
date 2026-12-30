@@ -57,13 +57,18 @@ def stream(
     system: SystemMessage,
     messages: list[AgentMessage],
     prepare: Prepare,
+    size: int | None = None,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
-    """Ask the model to go on with a conversation of any origin."""
+    """Ask the model to go on with a conversation of any origin.
+
+    `size` is how many tokens the input has, if that is known better than the providers
+    can tell: the room for the output is computed from it.
+    """
     context = [system, *map(for_provider, messages)]
     context = with_user_first(with_missing_results(context))
     context = for_model(context, model)
     provider = _custom if model._stream_simple else PROVIDERS[model.api]
-    return provider.stream(client, key, model, level, context, prepare)
+    return provider.stream(client, key, model, level, context, prepare, size)
 
 
 class ModelRegistry:

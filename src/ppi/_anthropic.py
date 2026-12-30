@@ -61,6 +61,7 @@ async def stream(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None = None,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -84,7 +85,7 @@ async def stream(
     try:
         usage: dict[str, int] = {}
         async with aclosing(
-            _events(client, key, model, level, messages, prepare)
+            _events(client, key, model, level, messages, prepare, size)
         ) as replies:
             # Read past message_stop to the end, so that the connection is reused.
             async for event in replies:
@@ -180,13 +181,14 @@ def _events(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None,
 ) -> AsyncGenerator[dict[str, Any]]:
     system = [message for message in messages if message["role"] == "system"]
     is_disabled = level == "off" and model.is_known
     request: dict[str, object] = {
         "model": model.id,
         "max_tokens": output_limit(
-            model.max_tokens or MAX_TOKENS, model.context_window, messages
+            model.max_tokens or MAX_TOKENS, model.context_window, messages, size
         ),
         "stream": True,
         "system": "\n\n".join(

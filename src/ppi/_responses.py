@@ -63,6 +63,7 @@ async def stream(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None = None,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -85,7 +86,7 @@ async def stream(
     """The JSON text of each tool call, by its position in the content."""
     try:
         async with aclosing(
-            _events(client, key, model, level, messages, prepare)
+            _events(client, key, model, level, messages, prepare, size)
         ) as replies:
             # Read past the last event to the end, so that the connection is reused.
             async for event in replies:
@@ -216,6 +217,7 @@ def _events(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None,
 ) -> AsyncGenerator[dict[str, Any]]:
     # shortcut: no prompt_cache_key, which could find more of the input in the cache, add
     # it when the cache is missed too often: a provider does not know the session ID.
@@ -236,7 +238,7 @@ def _events(
             {"type": "function", **tool, "strict": False} for tool in tools
         ]
     if model.max_tokens:
-        limit = output_limit(model.max_tokens, model.context_window, messages)
+        limit = output_limit(model.max_tokens, model.context_window, messages, size)
         # The API refuses less.
         request["max_output_tokens"] = max(16, limit)
     if level != "off":

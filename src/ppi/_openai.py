@@ -82,6 +82,7 @@ async def stream(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None = None,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
     """Stream one reply. As in pi, a failure ends it with an "error" message.
 
@@ -103,7 +104,7 @@ async def stream(
     details: list[dict[str, Any]] = []
     try:
         async with aclosing(
-            _chunks(client, key, model, level, messages, prepare)
+            _chunks(client, key, model, level, messages, prepare, size)
         ) as chunks:
             # Read past the finish reason to the end: the usage comes after it.
             async for chunk in chunks:
@@ -197,6 +198,7 @@ def _chunks(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None,
 ) -> AsyncGenerator[dict[str, Any]]:
     request: dict[str, object] = {
         "model": model.id,
@@ -216,7 +218,9 @@ def _chunks(
             host in model.base_url.lower() for host in OLD_LIMIT_HOSTS
         )
         name = "max_tokens" if old_name else "max_completion_tokens"
-        request[name] = output_limit(model.max_tokens, model.context_window, messages)
+        request[name] = output_limit(
+            model.max_tokens, model.context_window, messages, size
+        )
     # shortcut: services with a parameter of their own, such as z.ai and Together, ignore
     # or refuse this one, add theirs when somebody needs a level there.
     if level != "off":

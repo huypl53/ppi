@@ -29,6 +29,7 @@ from ppi._context import (
     Restored,
     conversation,
     history,
+    projected,
     request_system_message,
     restore,
     system_change,
@@ -60,8 +61,10 @@ from ppi._models import (
     Model,
     Models,
     check_level,
+    estimated_tokens,
     input_tokens,
     is_known,
+    request_size,
     thinking_levels,
     total_usage,
     usable_level,
@@ -500,6 +503,9 @@ class AgentSession:
         self._known_changes = _audit.KnownChanges()
         self._messages = restored.messages
         self._usage = restored.usage
+        self._removed: dict[str, int] = {}
+        """What `context` handlers took out of the request that gave the answer of an entry.
+        Only of this process: of a session that was continued, it is not known."""
         self._steering: list[_Queued] = []
         self._follow_up: list[_Queued] = []
         self._taken: list[_Queued] = []
@@ -2323,10 +2329,22 @@ class AgentSession:
 
     async def _compact_if_full(self) -> None:
         # Each try costs as much as a request, so the next prompt is soon enough.
-        if not self._has_failed_to_compact and _compaction.is_full(
-            self._messages, self._model, self._models.compaction(self._model)
-        ):
-            await self._compact("threshold")
+        if self._has_failed_to_compact:
+            return
+        settings = self._models.compaction(self._model)
+        if not _compaction.is_full(self._messages, self._model, settings):
+            return
+        if self._extensions.handles("context"):
+            # Past the point, but `context` handlers may make the request shorter than
+            # that. Ask them what they would send; nothing is recorded, as nothing changed.
+            sent, removed = await self._sent_messages(asking=True)
+            size = self._request_size(sent, removed)
+            if self._signal.cancelled or (
+                size is not None
+                and not _compaction.is_past(size, self._model, settings)
+            ):
+                return
+        await self._compact("threshold")
 
     def _request(self) -> Request:
         """For the present model, also if it is changed before the request is sent."""
@@ -2448,7 +2466,7 @@ class AgentSession:
             for message in messages:
                 await self._tell({"type": "message_start", "message": message})
                 await self._record(message)
-            others = await self._sent_messages()
+            others, removed = await self._sent_messages()
             if signal.cancelled:
                 # As in pi, a run that ends during its tools ends with an empty answer.
                 # The provider gives up at its first wait, before it sends anything.
@@ -2461,8 +2479,9 @@ class AgentSession:
             if self._repeats and not signal.cancelled:
                 self._note("request_retried", None, **self._repeats)
             self._repeats = None
+            size = self._request_size(others, removed)
             reply = stream(
-                self._client, key, model, level, system, others, self._prepare
+                self._client, key, model, level, system, others, self._prepare, size
             )
             entry_id, transient, overflow, is_empty = "", False, False, False
             async with _closing(reply):
@@ -2479,6 +2498,8 @@ class AgentSession:
                         _, entry_id = await self._record(
                             with_unique_ids(ended, self._messages)
                         )
+                        # The provider's count of this answer is of the request without it.
+                        self._removed[entry_id] = removed
                     else:
                         await self._tell(event)
                         if signal.cancelled:
@@ -2625,20 +2646,59 @@ class AgentSession:
         self._retries = 0
         self._emit(end)
 
-    async def _sent_messages(self) -> list[AgentMessage]:
-        """The conversation as extensions want it in the next request."""
+    async def _sent_messages(
+        self, *, asking: bool = False
+    ) -> tuple[list[AgentMessage], int]:
+        """The conversation as extensions want it in the next request, and how many tokens
+        their handlers took out of it, by the estimate. Negative if they added something.
+
+        With `asking`, nothing is recorded of what they would change, because nothing is
+        sent: ppi only wants to know how large the request would be.
+        """
         event: ContextEvent = {
             "type": "context",
             "messages": [
                 message for message in self._messages if message["role"] != "system"
             ],
         }
+        before = sum(map(estimated_tokens, event["messages"]))
         if self._extensions.handles("context") and not self._signal.cancelled:
             await self._supervisor.finish(
-                self._extensions.context(event, self._context())
+                self._extensions.context(event, self._context(), asking=asking)
             )
             self._supervisor.check()
-        return event["messages"]
+        after = sum(map(estimated_tokens, event["messages"]))
+        return event["messages"], before - after
+
+    def _removed_then(self) -> int | None:
+        """What the handlers took out of the request whose answer `input_tokens` starts
+        from, which is the last answer that the provider counted. 0 if there is none, as
+        after a compaction, and None if this process does not know, as after the session
+        was continued.
+        """
+        for entry, messages in reversed(projected(self._file.branch)):
+            for message in messages:
+                if message["role"] == "assistant" and message["usage"]["totalTokens"]:
+                    return self._removed.get(entry["id"])
+        return 0
+
+    def _request_size(self, sent: list[AgentMessage], removed: int) -> int | None:
+        """About how many tokens the next request has, with what the handlers make of it.
+
+        None without handlers, or if nobody knows what they removed before: the messages
+        that are sent then say it best.
+        """
+        if not self._extensions.handles("context"):
+            return None
+        if (removed_then := self._removed_then()) is None:
+            return None
+        system = request_system_message(self._messages)
+        if self._forced_prompt is not None:
+            system["sections"] = {"": self._forced_prompt}
+        # Not from what the handlers return: they may have lowered the usage themselves,
+        # and what they add after the last answer would count twice.
+        own = [message for message in self._messages if message["role"] != "system"]
+        return request_size([system, *own], [system, *sent], removed - removed_then)
 
     async def _prepare(self, payload: dict[str, Any]) -> dict[str, Any]:
         """The body of a request as extensions want it."""

@@ -951,11 +951,28 @@ def estimated_tokens(message: AgentMessage) -> int:
     return tools + sum(map(image_tokens, images)) + (sum(map(len, texts)) + 3) // 4
 
 
-def output_limit(limit: int, window: int | None, messages: list[Message]) -> int:
-    """Lower the limit to the room that the input leaves, by pi's rule."""
+def request_size(
+    messages: Iterable[AgentMessage], sent: Iterable[AgentMessage], removed: int
+) -> int:
+    """About how many tokens a request has if `context` handlers make `sent` of `messages`.
+
+    `removed` is what they take out beyond what they took out of the request that the
+    provider counted last, because its count never had that. It is negative if they add.
+    """
+    return max(input_tokens(messages) - removed, sum(map(estimated_tokens, sent)))
+
+
+def output_limit(
+    limit: int, window: int | None, messages: list[Message], size: int | None = None
+) -> int:
+    """Lower the limit to the room that the input leaves, by pi's rule.
+
+    `size` is how many tokens the input has, if that is known better than `input_tokens`
+    can tell from `messages`: see `request_size`.
+    """
     if window is None:
         return limit
-    input_ = input_tokens(messages)
+    input_ = input_tokens(messages) if size is None else size
     room = window - input_ - max(4096, math.ceil(input_ * 0.15))
     if room < 32_768:
         room = min(32_768, window - input_ - 4096)

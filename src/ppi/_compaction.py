@@ -168,10 +168,15 @@ def is_full(
     messages: list[AgentMessage], model: Model, settings: CompactionSettings
 ) -> bool:
     """Whether to compact before the next answer, if the size of the context is known."""
+    return is_past(input_tokens(messages), model, settings)
+
+
+def is_past(size: int, model: Model, settings: CompactionSettings) -> bool:
+    """Whether a request of `size` tokens is past the compaction point."""
     window = model.context_window
     if window is None or not settings["enabled"]:
         return False
-    return input_tokens(messages) > compaction_point(settings, window)
+    return size > compaction_point(settings, window)
 
 
 async def compact(

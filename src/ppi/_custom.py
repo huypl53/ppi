@@ -94,8 +94,12 @@ async def stream(
     level: ThinkingLevel,
     messages: list[Message],
     prepare: Prepare,
+    size: int | None = None,
 ) -> AsyncGenerator[MessageStart | MessageUpdate | ReplyEnd]:
-    """Stream one reply, and end it like the built-in providers whatever goes wrong."""
+    """Stream one reply, and end it like the built-in providers whatever goes wrong.
+
+    `size` is not used: the function of the extension gets its request as before.
+    """
     function = model._stream_simple
     assert function
     message: AssistantMessage = {
