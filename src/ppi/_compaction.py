@@ -94,15 +94,27 @@ different tasks.]
 - [Any data, examples, or references needed to continue]
 - [Or "(none)" if not applicable]
 
-Keep each section concise. Preserve exact file paths, function names, and error messages."""
+Keep each section concise. Preserve exact file paths, function names, and error messages.
+
+Rules of evidence:
+- Write what a tool result or a file says as a fact, with its source: "orders.csv line \
+14 says ...". Write what the assistant concluded, guessed or planned as such: "the \
+assistant assumed ...". A conclusion is not a fact because the assistant stated it.
+- Where the assistant's conclusion and a later message disagree, the later message wins: \
+say what it shows, and name the earlier conclusion as corrected or still open."""
 
 UPDATE_PROMPT = """\
 The messages above are NEW conversation messages to incorporate into the existing \
 summary provided in <previous-summary> tags.
 
 Update the existing structured summary with new information. RULES:
-- PRESERVE all existing information from the previous summary
+- KEEP the information of the previous summary that nothing since has contradicted
 - ADD new progress, decisions, and context from the new messages
+- When a new message contradicts the previous summary, write what the new message \
+shows, and say that the earlier statement was wrong or corrected. Do not keep both \
+as if both held.
+- A conclusion of the assistant is not a fact. Keep facts with their source, and \
+conclusions marked as the assistant's, unless a message since has confirmed them
 - UPDATE the Progress section: move items from "In Progress" to "Done" when completed
 - UPDATE "Next Steps" based on what was accomplished
 - PRESERVE exact file paths, function names, and error messages
@@ -127,7 +139,7 @@ Use this EXACT format:
 - [Current blockers - remove if resolved]
 
 ## Key Decisions
-- **[Decision]**: [Brief rationale] (preserve all previous, add new)
+- **[Decision]**: [Brief rationale] (preserve all previous that still hold, add new)
 
 ## Next Steps
 1. [Update based on current state]
