@@ -24,6 +24,7 @@ from typing import Any, Literal, Self, TypeGuard, cast, get_args
 import httpx
 
 from ppi import _audit, _changes, _compaction, _tools
+from ppi._compaction import Removed
 from ppi._context import (
     HistoryItem,
     Restored,
@@ -62,6 +63,8 @@ from ppi._models import (
     Models,
     check_level,
     estimated_tokens,
+    image_tokens,
+    images_in,
     input_tokens,
     is_known,
     request_size,
@@ -503,9 +506,10 @@ class AgentSession:
         self._known_changes = _audit.KnownChanges()
         self._messages = restored.messages
         self._usage = restored.usage
-        self._removed: dict[str, int] = {}
-        """What `context` handlers took out of the request that gave the answer of an entry.
-        Only of this process: of a session that was continued, it is not known."""
+        self._removed: dict[str, Removed] = {}
+        """What `context` handlers took out of the request that gave the answer of an entry,
+        its text and its images apart. Only of this process: of a session that was
+        continued, it is not known."""
         self._steering: list[_Queued] = []
         self._follow_up: list[_Queued] = []
         self._taken: list[_Queued] = []
@@ -2648,9 +2652,10 @@ class AgentSession:
 
     async def _sent_messages(
         self, *, asking: bool = False
-    ) -> tuple[list[AgentMessage], int]:
+    ) -> tuple[list[AgentMessage], Removed]:
         """The conversation as extensions want it in the next request, and how many tokens
-        their handlers took out of it, by the estimate. Negative if they added something.
+        their handlers took out of it, by the estimate: the text and the images apart,
+        either negative if they added something.
 
         With `asking`, nothing is recorded of what they would change, because nothing is
         sent: ppi only wants to know how large the request would be.
@@ -2661,28 +2666,34 @@ class AgentSession:
                 message for message in self._messages if message["role"] != "system"
             ],
         }
-        before = sum(map(estimated_tokens, event["messages"]))
+        before = _text_and_images(event["messages"])
         if self._extensions.handles("context") and not self._signal.cancelled:
             await self._supervisor.finish(
                 self._extensions.context(event, self._context(), asking=asking)
             )
             self._supervisor.check()
-        after = sum(map(estimated_tokens, event["messages"]))
-        return event["messages"], before - after
+        after = _text_and_images(event["messages"])
+        return event["messages"], (before[0] - after[0], before[1] - after[1])
 
-    def _removed_then(self) -> int | None:
+    def _removed_rate(self) -> Mapping[str, Removed | None] | None:
+        """What the handlers took out of the request of each answer, for the rate of a
+        compaction. None without handlers: then nothing was taken out, and a session that
+        was continued keeps its rate."""
+        return self._removed if self._extensions.handles("context") else None
+
+    def _removed_then(self) -> Removed | None:
         """What the handlers took out of the request whose answer `input_tokens` starts
-        from, which is the last answer that the provider counted. 0 if there is none, as
-        after a compaction, and None if this process does not know, as after the session
-        was continued.
+        from, which is the last answer that the provider counted. Nothing if there is
+        none, as after a compaction, and None if this process does not know, as after the
+        session was continued.
         """
         for entry, messages in reversed(projected(self._file.branch)):
             for message in messages:
                 if message["role"] == "assistant" and message["usage"]["totalTokens"]:
                     return self._removed.get(entry["id"])
-        return 0
+        return (0, 0)
 
-    def _request_size(self, sent: list[AgentMessage], removed: int) -> int | None:
+    def _request_size(self, sent: list[AgentMessage], removed: Removed) -> int | None:
         """About how many tokens the next request has, with what the handlers make of it.
 
         None without handlers, or if nobody knows what they removed before: the messages
@@ -2698,7 +2709,8 @@ class AgentSession:
         # Not from what the handlers return: they may have lowered the usage themselves,
         # and what they add after the last answer would count twice.
         own = [message for message in self._messages if message["role"] != "system"]
-        return request_size([system, *own], [system, *sent], removed - removed_then)
+        taken = sum(removed) - sum(removed_then)
+        return request_size([system, *own], [system, *sent], taken)
 
     async def _prepare(self, payload: dict[str, Any]) -> dict[str, Any]:
         """The body of a request as extensions want it."""
@@ -3347,3 +3359,14 @@ def _prompt_sections(
         **guidance.sections(tools),
         "cwd": f"<cwd>\n{cwd}\n</cwd>",
     }
+
+
+def _text_and_images(messages: list[AgentMessage]) -> Removed:
+    """The estimate of the text of the messages and of their images, apart."""
+    images = sum(
+        image_tokens(block)
+        for message in messages
+        if message["role"] in ("user", "toolResult", "custom")
+        for block in images_in(cast(list[Content], message["content"]))
+    )
+    return sum(map(estimated_tokens, messages)) - images, images

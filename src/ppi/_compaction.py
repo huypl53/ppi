@@ -52,6 +52,11 @@ MAX_RESULT_LENGTH = 2000
 LEAST_BETWEEN = 1000
 """Below this many estimated tokens between two answers, a rate says too little."""
 
+type Removed = tuple[int, int]
+"""What `context` handlers took out of a request, by the estimate: the text, which the
+provider counts at the rate of the conversation, and the images, which it does not. Either
+may be negative if they added."""
+
 SYSTEM_PROMPT = """\
 You are a context summarization assistant. Your task is to read a conversation between a \
 user and an AI assistant, then produce a structured summary following the exact format \
@@ -215,7 +220,9 @@ async def compact(
     """
     branch = [entry for entry in session._file.branch if entry["id"] != failed]
     settings = session._models.compaction(session._model)
-    preparation = prepare(branch, session._messages, reason, settings)
+    preparation = prepare(
+        branch, session._messages, reason, settings, session._removed_rate()
+    )
     if not preparation and reason != "manual":
         return None
     model, spent = session._model, list[Usage]()
@@ -319,8 +326,12 @@ def prepare(
     messages: list[AgentMessage],
     reason: CompactionReason,
     settings: CompactionSettings,
+    removed: Mapping[str, Removed | None] | None = None,
 ) -> CompactionPreparation | None:
-    """Choose what to summarize. `messages` is the conversation that the branch holds."""
+    """Choose what to summarize. `messages` is the conversation that the branch holds.
+    `removed` is what `context` handlers took out of the request of the answer of each
+    entry, by its ID, or None where this process does not know, as after the session was
+    continued. Without it, there are no handlers, or nothing was taken out."""
     # Who sent a message of the user is only in the audit, so read it before that is left out.
     sent = sent_on_their_own(branch)
     # They must not move the place where the conversation is cut.
@@ -334,7 +345,7 @@ def prepare(
     previous: Mapping[str, object] = {}
     if entries and entries[0][0].get("type") == "compaction":
         previous = entries.pop(0)[0]
-    rate = count_rate(entries)
+    rate = count_rate(entries, removed)
     entries = [
         (entry, [message for message in found if message["role"] != "system"])
         for entry, found in entries
@@ -499,7 +510,10 @@ def _request(
     return entry, _size(found, rate)
 
 
-def count_rate(entries: list[tuple[Entry, list[AgentMessage]]]) -> float:
+def count_rate(
+    entries: list[tuple[Entry, list[AgentMessage]]],
+    removed: Mapping[str, Removed | None] | None = None,
+) -> float:
     """How many tokens the provider counts for each one that ppi estimates.
 
     Unlike in pi. Four characters are about one token of English, but two of many other
@@ -516,22 +530,59 @@ def count_rate(entries: list[tuple[Entry, list[AgentMessage]]]) -> float:
     ends the row. A usage is one that could be what the provider counted for the turn
     since the answer before: at least half of what ppi estimates for it. A system
     message counts for what it changes. Images are taken out of both sides, at the
-    estimate of their own. The rate is at least 1 and at most 4, and 1 if there are
-    not two such answers or the estimate between them is below `LEAST_BETWEEN`.
+    estimate of their own.
+
+    What `context` handlers took out of the two requests is compared too: the provider
+    counted the requests without it. The text of it comes off the estimate between them,
+    and only the difference, because what they take out of every request alike cancels
+    out. The images of it come off what the provider is given credit for, not off the
+    estimate, because the rate does not scale them. `removed` says it for the answer of
+    each entry, text and images apart. With handlers, only answers whose entry is in it
+    count, as long as there are two; if not, or without `removed`, it is taken as
+    nothing, so a continued session without handlers keeps its rate.
+
+    The rate is at least 1 and at most 4, and 1 if there are not two such answers or
+    the estimate between them is below `LEAST_BETWEEN`.
     """
+    answers = _answers(entries, removed)
+    if len(answers) < 2 and removed is not None:
+        # Not two answers whose `removed` is known: as if nothing was taken out, as
+        # without handlers.
+        answers = _answers(entries, None)
+        removed = None
+    if len(answers) < 2:
+        return 1.0
+    return _rate(entries, answers, removed) or 1.0
+
+
+def _answers(
+    entries: list[tuple[Entry, list[AgentMessage]]],
+    removed: Mapping[str, Removed | None] | None,
+) -> list[tuple[int, AgentMessage]]:
+    """The answers with a usage that could be what the provider counted for the turn
+    since the answer before. With `removed`, only those whose entry is in it: what the
+    handlers took out of the others is not known."""
     answers = []
     start = 0
-    for index, (_, found) in enumerate(entries):
+    for index, (entry, found) in enumerate(entries):
         for message in found:
             if message["role"] != "assistant":
                 continue
             turn = [earlier for _, before in entries[start:index] for earlier in before]
             prompt = _prompt(message)
-            if prompt > 0 and 2 * prompt >= sum(map(_text, turn)):
+            known = removed is None or removed.get(entry["id"]) is not None
+            if prompt > 0 and known and 2 * prompt >= sum(map(_text, turn)):
                 answers.append((index, message))
             start = index + 1
-    if len(answers) < 2:
-        return 1.0
+    return answers
+
+
+def _rate(
+    entries: list[tuple[Entry, list[AgentMessage]]],
+    answers: list[tuple[int, AgentMessage]],
+    removed: Mapping[str, Removed | None] | None,
+) -> float | None:
+    """The rate from a row of answers, or None if it says too little."""
     last = answers[-1]
     first = last
     # An answer of another provider or model ends the row.
@@ -541,11 +592,19 @@ def count_rate(entries: list[tuple[Entry, list[AgentMessage]]]) -> float:
         first = answer
     counted = _prompt(last[1]) - _prompt(first[1])
     between = [message for _, found in entries[first[0] : last[0]] for message in found]
-    counted -= _images(between)
-    estimate = sum(_growing(entries)[first[0] : last[0]])
+    gone = _gone(removed, entries[first[0]][0]), _gone(removed, entries[last[0]][0])
+    # Only the images that the provider saw count against the text, so the ones that
+    # the handlers took out come off both sides, each at its own estimate.
+    counted -= _images(between) - (gone[1][1] - gone[0][1])
+    estimate = sum(_growing(entries)[first[0] : last[0]]) - (gone[1][0] - gone[0][0])
     if estimate < LEAST_BETWEEN:
-        return 1.0
+        return None
     return min(4.0, max(1.0, counted / estimate))
+
+
+def _gone(removed: Mapping[str, Removed | None] | None, entry: Entry) -> Removed:
+    """What the handlers took out of the request of an answer, or nothing."""
+    return (removed or {}).get(entry["id"]) or (0, 0)
 
 
 def _growing(entries: list[tuple[Entry, list[AgentMessage]]]) -> list[int]:
