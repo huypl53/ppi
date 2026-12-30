@@ -7,19 +7,22 @@ that the model still gets word for word.
 import asyncio
 import itertools
 import json
+import math
 import re
 import time
 from collections.abc import Mapping
 from contextlib import aclosing
-from typing import TYPE_CHECKING, Any
+from typing import TYPE_CHECKING, Any, cast
 
 from ppi._audit import is_audit
 from ppi._context import conversation, current_system_message, projected
 from ppi._extensions import CompactionDecision
+from ppi._images import image_tokens
 from ppi._models import (
     Model,
     compaction_point,
     estimated_tokens,
+    images_in,
     input_tokens,
     total_usage,
 )
@@ -32,6 +35,7 @@ from ppi._types import (
     CompactionReason,
     CompactionResult,
     CompactionSettings,
+    Content,
     SessionBeforeCompactEvent,
     SessionFileError,
     SystemMessage,
@@ -44,6 +48,9 @@ if TYPE_CHECKING:
 
 MAX_RESULT_LENGTH = 2000
 """How many characters of a tool's result the summary is made from."""
+
+LEAST_BETWEEN = 1000
+"""Below this many estimated tokens between two answers, a rate says too little."""
 
 SYSTEM_PROMPT = """\
 You are a context summarization assistant. Your task is to read a conversation between a \
@@ -310,13 +317,17 @@ def prepare(
     if reason != "overflow" and branch and branch[-1]["type"] == "compaction":
         return None
     entries: list[tuple[Entry, list[AgentMessage]]] = [
-        (entry, [message for message in found if message["role"] != "system"])
-        for entry, found in projected(branch)
+        (entry, list(found)) for entry, found in projected(branch)
     ]
     previous: Mapping[str, object] = {}
     if entries and entries[0][0].get("type") == "compaction":
         previous = entries.pop(0)[0]
-    sizes = [sum(map(estimated_tokens, found)) for _, found in entries]
+    rate = count_rate(entries)
+    entries = [
+        (entry, [message for message in found if message["role"] != "system"])
+        for entry, found in entries
+    ]
+    sizes = [_size(found, rate) for _, found in entries]
     usual = keep = settings["keepRecentTokens"]
     if reason == "overflow":
         # Unlike in pi. The model may be a small one, and then the usual amount would be
@@ -328,14 +339,17 @@ def prepare(
 
     # Not only in what the model still gets: an earlier compaction may have had no room.
     whole = projected([entry for entry in branch if entry["type"] != "compaction"])
-    request, size = _request(whole, entries[cut][0], sent)
+    request, size = _request(whole, entries[cut][0], sent, rate)
     if size > min(usual // 2, keep):
         # Left to the summary, or it would use up what the compaction frees.
         request = None
     elif request and reason == "overflow":
         # It takes its place out of what is kept, or it may still be too long.
         later = _cut(entries, sizes, keep - size, reason)
-        if later is not None and _request(whole, entries[later][0], sent)[0] is request:
+        if (
+            later is not None
+            and _request(whole, entries[later][0], sent, rate)[0] is request
+        ):
             cut = later
         elif size > keep // 2:
             request = None
@@ -437,7 +451,10 @@ def _unseen(entries: list[tuple[Entry, list[AgentMessage]]]) -> int:
 
 
 def _request(
-    whole: list[tuple[Entry, list[AgentMessage]]], first: Entry, sent: set[str]
+    whole: list[tuple[Entry, list[AgentMessage]]],
+    first: Entry,
+    sent: set[str],
+    rate: float,
 ) -> tuple[Entry | None, int]:
     """The user's request for the part that begins with the entry `first`, and its size.
 
@@ -467,7 +484,111 @@ def _request(
     if begins or not asked:
         return None, 0
     entry, found = (own or asked)[-1]
-    return entry, sum(map(estimated_tokens, found))
+    return entry, _size(found, rate)
+
+
+def count_rate(entries: list[tuple[Entry, list[AgentMessage]]]) -> float:
+    """How many tokens the provider counts for each one that ppi estimates.
+
+    Unlike in pi. Four characters are about one token of English, but two of many other
+    languages, and the kept part would be twice what `keepRecentTokens` says. The rate
+    comes from the growth between two answers, so a hidden prompt or a proxy that reports
+    more than was sent falls out of the difference:
+
+        (prompt of the last answer - prompt of the first answer) / estimate between them
+
+    The prompt of an answer is `totalTokens - output`, so reasoning that is not sent
+    again does not count. Between is from the first answer on, itself included, up to
+    the last answer, itself excluded. Only answers with a usage count, by the same
+    provider and model as the last one and without a break: an answer of another model
+    ends the row. A usage is one that could be what the provider counted for the turn
+    since the answer before: at least half of what ppi estimates for it. A system
+    message counts for what it changes. Images are taken out of both sides, at the
+    estimate of their own. The rate is at least 1 and at most 4, and 1 if there are
+    not two such answers or the estimate between them is below `LEAST_BETWEEN`.
+    """
+    answers = []
+    start = 0
+    for index, (_, found) in enumerate(entries):
+        for message in found:
+            if message["role"] != "assistant":
+                continue
+            turn = [earlier for _, before in entries[start:index] for earlier in before]
+            prompt = _prompt(message)
+            if prompt > 0 and 2 * prompt >= sum(map(_text, turn)):
+                answers.append((index, message))
+            start = index + 1
+    if len(answers) < 2:
+        return 1.0
+    last = answers[-1]
+    first = last
+    # An answer of another provider or model ends the row.
+    for answer in reversed(answers[:-1]):
+        if _maker(answer[1]) != _maker(last[1]):
+            break
+        first = answer
+    counted = _prompt(last[1]) - _prompt(first[1])
+    between = [message for _, found in entries[first[0] : last[0]] for message in found]
+    counted -= _images(between)
+    estimate = sum(_growing(entries)[first[0] : last[0]])
+    if estimate < LEAST_BETWEEN:
+        return 1.0
+    return min(4.0, max(1.0, counted / estimate))
+
+
+def _growing(entries: list[tuple[Entry, list[AgentMessage]]]) -> list[int]:
+    """The estimate of each entry's messages as the context grows. A system message
+    counts for what it changes: each run states the whole prompt again, and that adds
+    nothing between two answers. A session from elsewhere may state it only after its
+    first answer, which the provider counted with a prompt of its own."""
+    estimates: list[int] = []
+    stated: int | None = None
+    answered = False
+    for _, found in entries:
+        total = 0
+        for message in found:
+            if message["role"] == "system":
+                now = _text(message)
+                if stated is not None or not answered:
+                    total += max(0, now - (stated or 0))
+                stated = now
+            else:
+                total += _text(message)
+                answered |= message["role"] == "assistant"
+        estimates.append(total)
+    return estimates
+
+
+def _maker(message: AgentMessage) -> tuple[object, object]:
+    return message.get("provider"), message.get("model")
+
+
+def _prompt(message: AgentMessage) -> int:
+    """What the provider counted in the request of an answer. At most 0 is no count."""
+    usage = message.get("usage", {})
+    return usage.get("totalTokens", 0) - usage.get("output", 0)
+
+
+def _text(message: AgentMessage) -> int:
+    """The estimate of a message without its images."""
+    return estimated_tokens(message) - _images([message])
+
+
+def _images(messages: list[AgentMessage]) -> int:
+    """The estimate of the images in the messages, which the rate does not scale."""
+    total = 0
+    for message in messages:
+        content = message["content"]
+        if message["role"] in ("user", "toolResult", "custom"):
+            total += sum(map(image_tokens, images_in(cast(list[Content], content))))
+    return total
+
+
+def _size(messages: list[AgentMessage], rate: float) -> int:
+    """The estimate of messages, their text scaled by the rate and images not."""
+    return sum(math.ceil(_text(message) * rate) for message in messages) + _images(
+        messages
+    )
 
 
 def _starts_turn(messages: list[AgentMessage]) -> bool:
